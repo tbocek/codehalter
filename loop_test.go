@@ -2034,3 +2034,71 @@ func TestJobsStoppedBy(t *testing.T) {
 		}
 	}
 }
+
+// A gateway that added its own message after the prefill made every executor call come
+// back empty, and the step failed as "executor exited without calling respond". Two empty
+// replies in a row now say what they are; one is a slip the nudge fixes, and prose is the model's.
+func TestEmptyRepliesToThePrefillAreNamed(t *testing.T) {
+	const generic = "executor exited without calling respond"
+	const emptyTwice = "the LLM server returned an empty reply twice in a row: no text and no tool call"
+	done := sseToolCall("r1", respondToolName, `{"message":"done"}`)
+	cases := []struct {
+		name      string
+		noPrefill bool
+		resps     []string
+		reason    string
+		warned    bool
+	}{
+		{"empty twice on the prefill", false, []string{sseText(""), sseText("")}, emptyTwice, true},
+		{"empty once, then the call", false, []string{sseText(""), done}, "", false},
+		{"prose twice", false, []string{sseText("I am done."), sseText("Really done.")}, generic, false},
+		{"empty twice without the prefill", true, []string{sseText(""), sseText("")}, emptyTwice, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			mock := newMockLLM(t, c.resps...)
+			defer mock.Close()
+			a, s := newTestAgent(t)
+			a.settings = Settings{LLM: []LLMConnection{{Server: mock.ts.URL, Model: "m", noPrefill: c.noPrefill}}}
+
+			out := a.runExecutePhase(context.Background(), s.ID, subtask{Description: "do the thing"}, 0, 1)
+			if out.Reason != c.reason {
+				t.Errorf("reason = %q, want %q", out.Reason, c.reason)
+			}
+			// Pointed out, not worked around: no third request.
+			if got := mock.callCount(); got != len(c.resps) {
+				t.Errorf("%d LLM calls, want %d", got, len(c.resps))
+			}
+			log, _ := os.ReadFile(sessionPath(s.Cwd, s.ID, "log"))
+			warned := strings.Contains(string(log), "answered two calls in a row with nothing")
+			if warned != c.warned {
+				t.Errorf("prefill warning shown = %v, want %v\n%s", warned, c.warned, log)
+			}
+			if c.warned && !strings.Contains(string(log), `thinking_off = "enable_thinking"`) {
+				t.Errorf("the warning does not name the setting that avoids the prefill:\n%s", log)
+			}
+		})
+	}
+}
+
+// The count restarts on a reply with something in it, and a run of empty replies is reported once.
+func TestPrefillWarningCountsRepliesInARow(t *testing.T) {
+	mock := newMockLLM(t, sseText(""), sseText("ok"), sseText(""), sseText(""), sseText(""))
+	defer mock.Close()
+	a, s := newTestAgent(t)
+	a.settings = Settings{LLM: []LLMConnection{{Server: mock.ts.URL, Model: "m"}}}
+	conn := a.connFor("execute").withThinkingDisabled()
+	warnings := func() int {
+		log, _ := os.ReadFile(sessionPath(s.Cwd, s.ID, "log"))
+		return strings.Count(string(log), "answered two calls in a row with nothing")
+	}
+	for i, want := range []int{0, 0, 0, 1, 1} {
+		if _, _, _, err := a.llmStream(context.Background(), s.ID, conn,
+			[]llmMessage{{Role: "user", Content: "go"}}, nil, nil, nil, nil); err != nil {
+			t.Fatalf("llmStream %d: %v", i, err)
+		}
+		if got := warnings(); got != want {
+			t.Errorf("after reply %d: %d warnings, want %d", i+1, got, want)
+		}
+	}
+}

@@ -80,6 +80,11 @@ type agent struct {
 	// sync.Map so background llmStream calls don't queue behind a.mu.
 	ctkIgnored sync.Map
 
+	// prefillEmpty: replies in a row with nothing in them to a continued closed-think
+	// prefill, per Server+Model. Its own lock, for the same reason as ctkIgnored.
+	prefillMu    sync.Mutex
+	prefillEmpty map[string]int
+
 	// 0 means unknown, which ensureLLM treats like "below minSlotTokens". Atomic: a
 	// background llmStream reads it while the next turn's probe rewrites it.
 	mainSlotTokens atomic.Int64

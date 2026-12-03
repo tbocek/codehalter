@@ -370,6 +370,9 @@ func (a *agent) runExecutePhase(ctx context.Context, sid string, st subtask, idx
 	}
 	if res.Terminal != respondToolName {
 		out.Reason = "executor exited without calling respond"
+		if res.EmptyExit {
+			out.Reason = "the LLM server returned an empty reply twice in a row: no text and no tool call"
+		}
 		return out
 	}
 	// A non-zero exit is no verdict (a grep that finds nothing exits 1); the executor's own word is.
@@ -532,6 +535,9 @@ type toolLoopResult struct {
 	ToolUses []ToolUse
 	// "" when no terminal ended the loop: a failed subtask whatever Text says.
 	Terminal string
+	// The loop ended on two replies in a row with no text and no tool call: the server's
+	// doing or a hop's before it, where prose without a call is the model's.
+	EmptyExit bool
 }
 
 // failSoftCap > 0 ends the loop after that many FAILED rounds, 0 leaves only
@@ -1062,7 +1068,8 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 
 	var res toolLoopResult
 	var allText strings.Builder
-	nudged := false // the last reply was prose and got its contract nudge
+	nudged := false      // the last reply was prose and got its contract nudge
+	nudgedEmpty := false // and that reply had no text either
 	finish := func(err error) (toolLoopResult, error) {
 		res.Text = allText.String()
 		res.Content = res.Text
@@ -1174,10 +1181,12 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 
 		// Prose ends the loop where the phase allows it; elsewhere one nudge per slip.
 		if len(calls) == 0 {
+			empty := strings.TrimSpace(text) == ""
 			if policy.proseEnds || len(policy.terminals) == 0 || nudged {
+				res.EmptyExit = nudged && nudgedEmpty && empty
 				return finish(nil)
 			}
-			nudged = true
+			nudged, nudgedEmpty = true, empty
 			messages = append(messages, llmMessage{Role: "assistant", Content: text})
 			messages = a.addCorrective(sid, messages, contractNudge(policy, text))
 			a.say(ctx, sid, "\n⚠ The model replied without the tool call this step needs; asking it once more.\n")

@@ -231,6 +231,59 @@ func (a *agent) warnChatTemplateKwargsIgnored(ctx context.Context, sid string, c
 		"  Otherwise drop enable_thinking from params_execute: it is buying a second prompt rendering and nothing else.\n\n")
 }
 
+// A hop that rewrites the message list is invisible until the reply: a gateway appended
+// its own user message after the prefill, the server continued that message instead, and
+// every executor call came back as one end-of-turn token, which read as "executor exited
+// without calling respond". Two such replies in a row get named; nothing is retried, since
+// one empty reply is also what a model slip looks like and the tool loop's nudge fixes that.
+func (a *agent) warnPrefillEmpty(ctx context.Context, sid string, conn *LLMConnection, reqBody map[string]any, r *streamResult) {
+	if cont, _ := reqBody["continue_final_message"].(bool); !cont || sid == "" {
+		return
+	}
+	key := conn.Server + "\x00" + conn.Model
+	empty := strings.TrimSpace(r.text.String()) == "" && r.reasoning.Len() == 0 && len(r.calls) == 0
+	a.prefillMu.Lock()
+	if !empty {
+		delete(a.prefillEmpty, key)
+		a.prefillMu.Unlock()
+		return
+	}
+	if a.prefillEmpty == nil {
+		a.prefillEmpty = map[string]int{}
+	}
+	a.prefillEmpty[key]++
+	n := a.prefillEmpty[key]
+	a.prefillMu.Unlock()
+	// Once per run of empty replies: the count only restarts after a reply with something in it.
+	if n != 2 {
+		return
+	}
+	slog.Warn("two empty replies in a row to the thinking-off prefill",
+		"server", conn.Server, "model", conn.Model, "completion_tokens", r.completionTokens)
+	a.say(ctx, sid, "\n⚠ "+conn.Model+" answered two calls in a row with nothing: no text, no reasoning, no tool call.\n"+
+		"  The usual cause is a gateway or proxy between codehalter and the model that adds a message at the end of\n"+
+		"  the request.\n\n"+
+		"```\n"+
+		"codehalter sent:\n"+
+		"  [user: ...]\n"+
+		"  [assistant: <think></think>]    ← last, with continue_final_message: \"keep writing this message\"\n\n"+
+		"what probably reached the model:\n"+
+		"  [user: ...]\n"+
+		"  [assistant: <think></think>]\n"+
+		"  [user: added by the gateway]    ← now last, so the model keeps writing this one;\n"+
+		"                                    it is already complete, so nothing comes back\n\n"+
+		"what the gateway should send:\n"+
+		"  [user: ...]\n"+
+		"  [user: added by the gateway]    ← before the final assistant message\n"+
+		"  [assistant: <think></think>]    ← still last\n"+
+		"```\n\n"+
+		"  codehalter ends on a closed <think></think> to turn reasoning off without changing the prompt, so the\n"+
+		"  server keeps its prompt cache; enable_thinking = false re-renders the prompt and loses it.\n"+
+		"  This is a fault between codehalter and the model, not of the task, and a new plan will not fix it.\n"+
+		"  If the gateway cannot be changed, set thinking_off = \"enable_thinking\" on this [[llm]] entry\n"+
+		"  (see settings.toml for its cost).\n\n")
+}
+
 // What Qwen3's template emits for enable_thinking=false; a model with other
 // reasoning delimiters needs a different string.
 const noThinkPrefillContent = "<think>\n\n</think>\n\n"
@@ -777,6 +830,9 @@ func (a *agent) llmStreamOnce(ctx context.Context, sid string, conn *LLMConnecti
 	a.warnChatTemplateKwargsIgnored(ctx, sid, conn, reqBody, res.reasoning.Len())
 
 	err = a.streamOutcomeError(conn, reqBody, res)
+	if err == nil {
+		a.warnPrefillEmpty(ctx, sid, conn, reqBody, res)
+	}
 	// An unusable generation is already in the completion total; name it, or the
 	// Done line ranks the worst turns as the most productive.
 	if err != nil && res.completionTokens > 0 {
