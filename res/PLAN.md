@@ -19,7 +19,10 @@ One for a narrow request, several only for separately checkable parts. Each has:
 - `description`: opens with what to read first, then the exact change, naming files, functions, commands and packages. The executor copies what it is shown:
   `Read first: rust/src/ui/window.rs fn press_label_apply; rust/tests/label_widgets.rs lines 1-60; its callers: grep -rn "press_label_apply(" rust/src`
   A quoted line number, signature or existing snippet is a lead the executor must re-check, not an instruction: cite what to look at and say the change you want, rather than prescribing a patch you have not verified.
-- Order, when the work builds on itself: the first subtask makes the simplest version that runs and passes its check, and each later one improves it and leaves it passing. Never open with the hardest part. A part too big to check as a whole (a new algorithm, a new subsystem) gets a subtask of its own with a check that runs that part alone.
+- Order, for work bigger than one step. Decide by one question: can a simple version of the WHOLE thing run early?
+  - Yes (it gets better step by step: quality, speed, coverage): grow it. The first subtask makes the simplest version that runs and passes its check; each later one improves it and leaves it passing.
+  - No (the parts only work once joined: a parser and its evaluator, a client and its server): split it. Each part is a subtask with a check that runs that part alone, and a last subtask joins them and checks the whole.
+  - Either way, a part that may not work at all is tried early, as a small experiment with its own check, beside what already works and never in place of it.
 - `verify`: the commands it must run. Changed behaviour: the project's test target, and a new test when none covers it. A value, text or config change needs no new test. A pure lookup has none.
 
 ## Replanning
