@@ -445,8 +445,14 @@ func (a *agent) runExecutePhase(ctx context.Context, sid string, st subtask, idx
 	}
 	if res.Terminal != respondToolName {
 		out.Reason = "executor exited without calling respond"
-		if res.EmptyExit {
+		switch {
+		case res.EmptyExit:
 			out.Reason = "the LLM server returned an empty reply twice in a row: no text and no tool call"
+		case res.FailCapExit:
+			out.Reason = fmt.Sprintf("codehalter stopped the step after %d of its tool calls had failed", executeFailCap)
+			if last := lastFailedCall(res.ToolUses); last != "" {
+				out.Reason += "; the last one: " + last
+			}
 		}
 		return out
 	}
@@ -593,6 +599,16 @@ func throttledStream(emit func(string)) (sink func(string), flush func()) {
 	return sink, send
 }
 
+// lastFailedCall names the step's last failed tool call and what it got back, for the replan.
+func lastFailedCall(uses []ToolUse) string {
+	for i := len(uses) - 1; i >= 0; i-- {
+		if u := uses[i]; u.Failed {
+			return u.Name + " → " + truncate(strings.TrimSpace(u.Output), 200)
+		}
+	}
+	return ""
+}
+
 // Counts FAILED rounds only; past it the subtask bounces to a replan.
 const executeFailCap = 8
 
@@ -613,6 +629,9 @@ type toolLoopResult struct {
 	// The loop ended on two replies in a row with no text and no tool call: the server's
 	// doing or a hop's before it, where prose without a call is the model's.
 	EmptyExit bool
+	// FailCapExit: the loop ended on failSoftCap failed rounds. Reported as "exited without
+	// calling respond", the replan read it as the model stopping, not as calls failing.
+	FailCapExit bool
 }
 
 // failSoftCap > 0 ends the loop after that many FAILED rounds, 0 leaves only
@@ -1397,6 +1416,7 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 		if failedThisRound && failSoftCap > 0 {
 			failedRounds++
 			if failedRounds >= failSoftCap {
+				res.FailCapExit = true
 				return finish(nil)
 			}
 		}

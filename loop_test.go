@@ -2157,3 +2157,28 @@ func TestPlanSurvivesRepeatedBadSubmissions(t *testing.T) {
 		t.Errorf("%d LLM calls, want %d", got, 1+maxPlanCorrectives)
 	}
 }
+
+// A step ended by the failed-calls limit said "executor exited without calling respond",
+// and the replan read that as the model stopping. It now names the limit and the last failure.
+func TestExecuteFailCapIsNamed(t *testing.T) {
+	var resps []string
+	for i := 0; i < executeFailCap; i++ {
+		resps = append(resps, sseToolCall(fmt.Sprintf("e%d", i), "edit_it", fmt.Sprintf(`{"n":%d}`, i)))
+	}
+	mock := newMockLLM(t, resps...)
+	defer mock.Close()
+	a, s := newTestAgent(t)
+	a.settings = Settings{LLM: []LLMConnection{{Server: mock.ts.URL, Model: "m"}}}
+	a.tools.add(fakeTool("edit_it", func(args string) (string, bool) {
+		return "error: old_text not found " + args, true
+	}))
+
+	out := a.runExecutePhase(context.Background(), s.ID, subtask{Description: "change a.c"}, 0, 1)
+	want := fmt.Sprintf("codehalter stopped the step after %d of its tool calls had failed; the last one: edit_it → error: old_text not found", executeFailCap)
+	if !strings.HasPrefix(out.Reason, want) {
+		t.Errorf("reason = %q, want it to start with %q", out.Reason, want)
+	}
+	if got := mock.callCount(); got != executeFailCap {
+		t.Errorf("%d LLM calls, want %d", got, executeFailCap)
+	}
+}
