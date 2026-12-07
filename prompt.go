@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -24,6 +25,49 @@ const (
 	maxReplans     = 5
 	maxSameFailure = 3
 )
+
+// completionCheckMark opens the question the planner gets before "Done". A plan that
+// arrived with one of its five subtasks ended a turn after three minutes on "Next step
+// (not yet done)", and an executor that wrote "Task 3 was not completed" without `failed`
+// ended another. No count ends the asking: an open-ended request ("as well as possible")
+// is worked on while the planner can tie more work to the request's own words, the work
+// is not what an earlier check already named, and the last round changed something.
+const completionCheckMark = "COMPLETION CHECK"
+
+// The request is quoted in full: a long turn may have folded it out of the history.
+func completionCheckText(request string) string {
+	return completionCheckMark + ": every subtask passed and the turn is about to end. The user's request, word for word:\n\n" +
+		"<request>\n" + request + "\n</request>\n\n" +
+		"Read it once more, and what the executor reported above.\n" +
+		"- Something the request asks for is not done, or the executor named work as not done, not completed or a next step: call `submit_plan` with the `subtasks` for exactly that, without redoing what is done, and with `request_quote`: the words of the request this work serves, copied exactly. codehalter checks that they are there.\n" +
+		"- The request is fulfilled: call `submit_plan` with no subtasks and `answer` set to \"done\".\n" +
+		"Plan nothing the request does not ask for: work with no words of the request behind it is not run."
+}
+
+const completionQuoteCorrective = completionCheckMark + ": your `request_quote` is not in the user's request, so the subtasks were not run. Call `submit_plan` again: the same subtasks with `request_quote` copied exactly from the request (at least three words in a row), or no subtasks and `answer` set to \"done\" if the request does not ask for this work."
+
+const completionVerdictCorrective = completionCheckMark + ": your `submit_plan` had no subtasks and its `answer` was not \"done\", so it decided nothing; `answer` is not a place for notes or for what you will do next. Look first with your tools if you need to, then call `submit_plan` once more: the `subtasks` for what the request still asks for, with `request_quote`, or no subtasks and `answer` set to exactly \"done\"."
+
+// saysDone reads the check's verdict: "done", whatever the case, quotes or full stop.
+func saysDone(answer string) bool {
+	a := strings.ToLower(strings.Trim(strings.TrimSpace(answer), "\"'`.! "))
+	return a == "done" || strings.HasPrefix(a, "done ") || strings.HasPrefix(a, "done.") || strings.HasPrefix(a, "done:") || strings.HasPrefix(a, "done,")
+}
+
+// quoteInRequest compares by words and without case, as findSpecQuote does. Fewer than
+// three words in a row prove nothing: "the" is in every request.
+func quoteInRequest(request, quote string) bool {
+	// Punctuation is not part of a word: "possible." in the request is "possible" in a quote.
+	words := func(t string) []string {
+		return strings.FieldsFunc(strings.ToLower(t), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+	}
+	q := words(quote)
+	r := words(request)
+	if len(q) == 0 || len(q) < min(3, len(r)) {
+		return false
+	}
+	return strings.Contains(" "+strings.Join(r, " ")+" ", " "+strings.Join(q, " ")+" ")
+}
 
 // maxUpserts caps mid-run submit_plan revisions, separately from maxReplans.
 const maxUpserts = 20
@@ -638,6 +682,7 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 	sess.rt.stuckCalls, sess.rt.stuckOutputs = nil, nil // a new request may need any call again
 	sess.rt.mu.Unlock()
 
+	request := sess.lastUserText() // before planning adds its own user messages
 	a.sendPhase(ctx, sid, 0, false)
 	p, err := a.runPlanPhase(ctx, sid, "")
 	if err != nil {
@@ -670,6 +715,9 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 	var failureBags []map[string]bool
 	replans := 0
 	upserts := 0
+	checks := 0 // completion checks that added work
+	roundChanged := false
+	var followBags []map[string]bool // what earlier checks named as remaining
 	changed := false
 
 	for {
@@ -693,7 +741,9 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 			execFrom := sess.messageCount()
 			outcome := a.runExecutePhase(ctx, sid, st, i, len(plan.Subtasks))
 			lastResult = outcome.Result
-			changed = changed || changedProject(outcome.Result.ToolUses)
+			if changedProject(outcome.Result.ToolUses) {
+				changed, roundChanged = true, true
+			}
 
 			if outcome.Upsert != nil {
 				plan = outcome.Upsert
@@ -722,7 +772,58 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 		}
 
 		if allOk {
-			break
+			// A /spec round has its own gates, and a turn that changed nothing was a lookup.
+			if !changed || sess.specFence() != "" {
+				break
+			}
+			if checks > 0 && !roundChanged {
+				a.say(ctx, sid, "ℹ The last round of remaining work changed no file: ending the turn here.\n")
+				break
+			}
+			a.sendPhase(ctx, sid, 0, false)
+			more, err := a.runPlanPhase(ctx, sid, completionCheckText(request))
+			switch {
+			case err != nil:
+			case len(more.Subtasks) > 0 && !quoteInRequest(request, more.RequestQuote):
+				more, err = a.runPlanPhase(ctx, sid, completionQuoteCorrective)
+			case len(more.Subtasks) == 0 && !saysDone(more.answer):
+				// "Let me inspect the directory first" in `answer` is not a verdict, and ended the turn as one.
+				more, err = a.runPlanPhase(ctx, sid, completionVerdictCorrective)
+			}
+			if err != nil {
+				if ctx.Err() != nil {
+					return lastResult, err
+				}
+				// The work is done and checked; a check that could not run must not lose it.
+				a.say(ctx, sid, fmt.Sprintf("⚠ Could not check the result against the request (%v); ending the turn on what passed.\n", err))
+				break
+			}
+			if len(more.Subtasks) == 0 {
+				break
+			}
+			if !quoteInRequest(request, more.RequestQuote) {
+				a.say(ctx, sid, "ℹ The planner named more work but no words of the request that ask for it: not run.\n")
+				break
+			}
+			var descs []string
+			for _, st := range more.Subtasks {
+				descs = append(descs, st.Description)
+			}
+			bag, repeated := issueBag(descs), false
+			for _, prev := range followBags {
+				repeated = repeated || jaccard(bag, prev) >= failureSimilarityThreshold
+			}
+			if repeated {
+				a.say(ctx, sid, "ℹ The planner named the same remaining work as after an earlier round, which did not get it done: ending the turn here.\n")
+				break
+			}
+			followBags = append(followBags, bag)
+			checks++
+			// A fresh plan: what failed and was solved rounds ago must not end this one.
+			roundChanged, replans, failureBags = false, 0, nil
+			a.renderPlan(ctx, sid, fmt.Sprintf("\n🔎 The request asks for more (\"%s\"), remaining:", truncate(strings.TrimSpace(more.RequestQuote), 80)), more.Subtasks)
+			plan = more
+			continue
 		}
 
 		// Out of calls is the same sentence for any step, whatever it did: three different

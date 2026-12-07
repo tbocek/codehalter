@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -25,6 +26,44 @@ import (
 type subtask struct {
 	Description string   `json:"description"`
 	Verify      []string `json:"verify,omitempty"`
+}
+
+// Also accepts `verify` as one string, which planners send for a single check: the
+// rejection ended a run, with a corrective that called well-formed JSON invalid.
+func (st *subtask) UnmarshalJSON(b []byte) error {
+	type plain subtask
+	var raw struct {
+		plain
+		Verify json.RawMessage `json:"verify"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	*st = subtask(raw.plain)
+	st.Verify = nil
+	if len(raw.Verify) == 0 || string(raw.Verify) == "null" {
+		return nil
+	}
+	if raw.Verify[0] == '"' {
+		var one string
+		if err := json.Unmarshal(raw.Verify, &one); err != nil {
+			return err
+		}
+		if strings.TrimSpace(one) != "" {
+			st.Verify = []string{one}
+		}
+		return nil
+	}
+	return inField("verify", json.Unmarshal(raw.Verify, &st.Verify))
+}
+
+// inField puts back the path a nested decode loses, so a type error can name its field.
+func inField(name string, err error) error {
+	var te *json.UnmarshalTypeError
+	if errors.As(err, &te) {
+		te.Field = strings.TrimSuffix(name+"."+strings.TrimPrefix(te.Field, "."), ".")
+	}
+	return err
 }
 
 // Also accepts `subtasks` serialised into a string, which planners send; a
@@ -51,7 +90,7 @@ func (p *planResult) UnmarshalJSON(b []byte) error {
 		// /spec rounds in a row, which stopped two items).
 		raw.Subtasks = json.RawMessage(repairJSON(trimJSONArray(inner)))
 	}
-	return json.Unmarshal(raw.Subtasks, &p.Subtasks)
+	return inField("subtasks", json.Unmarshal(raw.Subtasks, &p.Subtasks))
 }
 
 type planResult struct {
@@ -60,8 +99,10 @@ type planResult struct {
 	Question string    `json:"question"`
 	Subtasks []subtask `json:"subtasks"`
 	// A /spec round's question: the spec text that comes closest, and options with examples.
-	SpecQuote string       `json:"spec_quote"`
-	Options   []specOption `json:"options"`
+	SpecQuote string `json:"spec_quote"`
+	// The completion check's proof that remaining work is asked for: words of the request.
+	RequestQuote string       `json:"request_quote"`
+	Options      []specOption `json:"options"`
 	// The /spec redo audit's answer: the items that fall short. Refused anywhere else.
 	Redo []string `json:"redo"`
 	// An argument because a server that forces the tool call (Halogen) returns no
@@ -80,6 +121,13 @@ func planProblem(res toolLoopResult, p *planResult, parseErr error, audit, verif
 	case parseErr != nil && res.Terminal == "":
 		return "the planner replied in prose instead of calling submit_plan",
 			"Call the `submit_plan` tool with your plan as its arguments. Do not reply in prose."
+	case parseErr != nil && errors.As(parseErr, new(*json.UnmarshalTypeError)):
+		// Well-formed JSON with a field of the wrong kind: "not valid JSON" names nothing to change.
+		var te *json.UnmarshalTypeError
+		errors.As(parseErr, &te)
+		field := orElse(te.Field, "a field")
+		return fmt.Sprintf("submit_plan's `%s` had the JSON type %s and must be %s", field, te.Value, jsonKindName(te.Type)),
+			fmt.Sprintf("Your `submit_plan` arguments are well-formed JSON, but `%s` has the JSON type %s and must be %s. Call it again with only that corrected.", field, te.Value, jsonKindName(te.Type))
 	case parseErr != nil:
 		return fmt.Sprintf("submit_plan's arguments were not valid JSON (%v)", parseErr),
 			fmt.Sprintf("Your `submit_plan` arguments were not valid JSON (%v). Call it again, emitting the arguments as one well-formed JSON object.", parseErr)
@@ -124,6 +172,26 @@ func unwrapPlan(raw string) string {
 	}
 	return raw
 }
+
+// jsonKindName says in schema words what a Go type decodes from.
+func jsonKindName(t reflect.Type) string {
+	switch t.Kind() {
+	case reflect.Slice, reflect.Array:
+		return "a list"
+	case reflect.String:
+		return "a string"
+	case reflect.Bool:
+		return "true or false"
+	case reflect.Struct, reflect.Map:
+		return "an object"
+	default:
+		return "a number"
+	}
+}
+
+// A planner that misses the format again gets this many correctives before the turn
+// ends: one was the limit, and an unattended run lost its whole budget to a second slip.
+const maxPlanCorrectives = 3
 
 // respond as the plan terminal is a direct answer: a plan with no subtasks.
 func planFrom(res toolLoopResult) (*planResult, error) {
@@ -179,16 +247,23 @@ func (a *agent) runPlanPhase(ctx context.Context, sid string, replanContext stri
 	// Planning does not stream, so the warning is all that shows during the extra round trip.
 	retry := func(warning, corrective string) (*planResult, error) {
 		a.say(ctx, sid, warning)
-		res, err := a.runToolLoop(ctx, sid, thinking, policy, "plan", false, 0, corrective)
-		if err != nil {
-			return nil, err
+		for try := 1; ; try++ {
+			res, err := a.runToolLoop(ctx, sid, thinking, policy, "plan", false, 0, corrective)
+			if err != nil {
+				return nil, err
+			}
+			plan, err := planFrom(res)
+			if err == nil {
+				return plan, nil
+			}
+			if try >= maxPlanCorrectives {
+				a.say(ctx, sid, fmt.Sprintf("\n⚠ Planning failed! After %d corrections the planner's answer was still not a valid plan (%v). Nothing will run.\n", try, err))
+				return nil, fmt.Errorf("plan not valid JSON: %w", err)
+			}
+			var wrong string
+			wrong, corrective = planProblem(res, nil, err, false, false)
+			a.say(ctx, sid, fmt.Sprintf("\n⚠ Still not a valid plan: %s. Asking again (%d of %d).\n", wrong, try+1, maxPlanCorrectives))
 		}
-		plan, err := planFrom(res)
-		if err != nil {
-			a.say(ctx, sid, fmt.Sprintf("\n⚠ Planning failed! The planner's corrected answer was not a valid plan either (%v). Nothing will run.\n", err))
-			return nil, fmt.Errorf("plan not valid JSON: %w", err)
-		}
-		return plan, nil
 	}
 
 	answerChecked := false
@@ -227,7 +302,7 @@ func (a *agent) runPlanPhase(ctx context.Context, sid string, replanContext stri
 		}
 
 		// An answer alone ends the turn with nothing done, and the planner has called that a plan.
-		if !answerChecked && len(plan.Subtasks) == 0 && plan.answer != "" && strings.TrimSpace(plan.Question) == "" && !audit && !verify && sess.specFence() == "" {
+		if !answerChecked && !strings.HasPrefix(replanContext, completionCheckMark) && len(plan.Subtasks) == 0 && plan.answer != "" && strings.TrimSpace(plan.Question) == "" && !audit && !verify && sess.specFence() == "" {
 			answerChecked = true
 			kept := plan.answer
 			if plan, err = retry("", answerCheckText); err != nil {

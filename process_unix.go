@@ -89,3 +89,10 @@ func ownProcessGroup(c *exec.Cmd) {
 func processAlive(pid int) bool {
 	return syscall.Kill(pid, 0) == nil
 }
+
+// oomVictim opens a shell script that runs a command of the model's. When the container
+// runs out of memory the kernel kills the process that scores highest, which may be
+// codehalter: a run ended on exit 137 right after its compressor's memory test. Raising a
+// score needs no privilege and children inherit it, so the command dies and the turn goes
+// on. Quiet where /proc has no such file.
+const oomVictim = "{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null;"

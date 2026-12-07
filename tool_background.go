@@ -151,11 +151,12 @@ func (a *agent) launchJob(ctx context.Context, sid, rawArgs string, kind jobKind
 		redirects: redirectTargets(cmdStr, sess.Cwd),
 		exited:    make(chan jobExit, 1),
 	}
+	// oomVictim marks the command, not this wrapper, which has to outlive it to report.
 	// pipefail + wait: the exit status is the command's, not tee's. Leftovers are
 	// swept on every exit, by group and by session (timeout moves its command out
 	// of the group; an xvfb-run suite left its Xvfb behind).
 	quoted := "'" + strings.ReplaceAll(cmdStr, "'", `'\''`) + "'"
-	script := fmt.Sprintf("echo $$ > %s\nset -o pipefail\n%s\ntrap 'trap - TERM INT HUP; sweep TERM; exit 143' TERM INT HUP\n( exec bash -c %s ) 2>&1 | tee %s &\nwait $!\nrc=$?\ntrap '' TERM\nif sweep TERM; then sleep 3; sweep KILL; fi\nexit $rc",
+	script := fmt.Sprintf("echo $$ > %s\nset -o pipefail\n%s\ntrap 'trap - TERM INT HUP; sweep TERM; exit 143' TERM INT HUP\n( "+oomVictim+" exec bash -c %s ) 2>&1 | tee %s &\nwait $!\nrc=$?\ntrap '' TERM\nif sweep TERM; then sleep 3; sweep KILL; fi\nexit $rc",
 		job.pidPath, jobSweepFn, quoted, job.logPath)
 	tid, err := a.terminalCreate(ctx, sid, "bash", []string{"-c", script}, sess.Cwd)
 	if err != nil {

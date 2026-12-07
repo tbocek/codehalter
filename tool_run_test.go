@@ -503,3 +503,21 @@ func TestRunCommandSweepsWhatItLeftBehind(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 }
+
+// A command of the model's is what the kernel kills first when memory runs out, and so
+// is what it starts; codehalter's own score stays as it was.
+func TestRunCommandIsThePreferredOOMVictim(t *testing.T) {
+	own, err := os.ReadFile("/proc/self/oom_score_adj")
+	if err != nil {
+		t.Skip("no /proc/self/oom_score_adj here")
+	}
+	h := newTerminalHarness(t)
+	result, _ := runCmdExecute(context.Background(), h.agent, h.sess.ID,
+		`{"command":"cat /proc/self/oom_score_adj; sh -c 'cat /proc/self/oom_score_adj'"}`)
+	if strings.Count(result, "1000") != 2 {
+		t.Errorf("result = %q, want 1000 for the command and for its child", result)
+	}
+	if now, _ := os.ReadFile("/proc/self/oom_score_adj"); string(now) != string(own) {
+		t.Errorf("codehalter's own score went from %q to %q", own, now)
+	}
+}

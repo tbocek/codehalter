@@ -2102,3 +2102,58 @@ func TestPrefillWarningCountsRepliesInARow(t *testing.T) {
 		}
 	}
 }
+
+// A single check sent as a string is the plan's verify list, with no retry: the
+// rejection ended a run, under a corrective that called well-formed JSON invalid.
+func TestPlanAcceptsVerifyAsOneString(t *testing.T) {
+	a, s, mock := planPhaseAgent(t, sseToolCall("c1", submitPlanToolName,
+		`{"subtasks":[{"description":"do the thing","verify":"go build ./..."},{"description":"look","verify":""}]}`))
+	plan, err := a.runPlanPhase(context.Background(), s.ID, "")
+	if err != nil {
+		t.Fatalf("runPlanPhase: %v", err)
+	}
+	if got := mock.callCount(); got != 1 {
+		t.Errorf("%d LLM calls, want 1 (no corrective)", got)
+	}
+	if len(plan.Subtasks) != 2 || len(plan.Subtasks[0].Verify) != 1 || plan.Subtasks[0].Verify[0] != "go build ./..." || len(plan.Subtasks[1].Verify) != 0 {
+		t.Fatalf("plan = %+v, want the string as the one verify entry and the empty one dropped", plan)
+	}
+}
+
+// A field of the wrong kind is named as that, not as invalid JSON.
+func TestPlanProblemNamesAWrongFieldType(t *testing.T) {
+	var p planResult
+	err := json.Unmarshal([]byte(`{"subtasks":[{"description":"x","verify":[1]}]}`), &p)
+	if err == nil {
+		t.Fatal("a number in verify decoded")
+	}
+	wrong, corrective := planProblem(toolLoopResult{Terminal: submitPlanToolName}, nil, err, false, false)
+	for _, text := range []string{wrong, corrective} {
+		if strings.Contains(text, "not valid JSON") || !strings.Contains(text, "verify") || !strings.Contains(text, "number") {
+			t.Errorf("does not name the field and what it held: %q", text)
+		}
+	}
+}
+
+// One slip after the corrective used to end the turn; the planner now gets maxPlanCorrectives.
+func TestPlanSurvivesRepeatedBadSubmissions(t *testing.T) {
+	bad := sseToolCall("c", submitPlanToolName, `{"subtasks":[{"description":5}]}`)
+	good := sseToolCall("g", submitPlanToolName, `{"subtasks":[{"description":"do the thing"}]}`)
+
+	a, s, mock := planPhaseAgent(t, bad, bad, bad, good)
+	plan, err := a.runPlanPhase(context.Background(), s.ID, "")
+	if err != nil || plan == nil || len(plan.Subtasks) != 1 {
+		t.Fatalf("plan = %+v, err = %v; want the fourth submission", plan, err)
+	}
+	if got := mock.callCount(); got != 4 {
+		t.Errorf("%d LLM calls, want 4", got)
+	}
+
+	a, s, mock = planPhaseAgent(t, bad, bad, bad, bad)
+	if _, err := a.runPlanPhase(context.Background(), s.ID, ""); err == nil {
+		t.Fatal("four bad submissions in a row still produced a plan")
+	}
+	if got := mock.callCount(); got != 1+maxPlanCorrectives {
+		t.Errorf("%d LLM calls, want %d", got, 1+maxPlanCorrectives)
+	}
+}

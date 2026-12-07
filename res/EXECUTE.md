@@ -20,6 +20,7 @@ Run every `verify` check not already shown.
 - Caused by your change: fix the cause. A missing tool: install it, re-run, persist it.
 - Already failing, or not about this task: leave it, and say so in `message`, without `failed`.
 - With `failed: true`, say why, and stop rather than improvise.
+- The task's goal not reached (an approach given up, a target missed, a part left for later): `failed: true`, even when the project builds and its tests pass. Example: "Move the cache to Redis" ends with the old in-memory cache still in place and green tests: that is `failed: true`.
 - A change the user asked for earlier stands: never undo it to make a check pass. Solve the other side, or report the conflict with `failed: true`.
 
 ## Git

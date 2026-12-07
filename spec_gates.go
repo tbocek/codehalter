@@ -855,7 +855,7 @@ var (
 func specLint(ctx context.Context, outAbs, cmd string, ch specChanges) (findings []string, missing string) {
 	tctx, cancel := context.WithTimeout(ctx, specTestTimeout)
 	defer cancel()
-	c := exec.CommandContext(tctx, specShell(), "-lc", cmd)
+	c := exec.CommandContext(tctx, specShell(), "-lc", oomVictim+"\n"+cmd)
 	c.Dir = outAbs
 	raw, err := c.CombinedOutput()
 	out := string(raw)

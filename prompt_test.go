@@ -407,12 +407,15 @@ func TestOrchestrateRepeatedFailureAndReplanBudget(t *testing.T) {
 // Inside a /spec round the documenter does not run: the round plans its own docs step.
 func TestSpecRoundSkipsTheDocumenter(t *testing.T) {
 	for _, fenced := range []bool{false, true} {
-		a, s, mock := planPhaseAgent(t,
+		resp := []string{
 			sseToolCall("p1", submitPlanToolName, `{"clear":true,"subtasks":[{"description":"change a.rs"}]}`),
 			sseToolCall("w1", "write_file", `{"path":"a.rs","content":"fn main() {}\n"}`),
 			sseToolCall("e1", respondToolName, `{"message":"changed"}`),
-			sseText("nothing to document"),
-		)
+		}
+		if !fenced { // the completion check, then the documenter
+			resp = append(resp, sseToolCall("c1", submitPlanToolName, `{"answer":"done"}`), sseText("nothing to document"))
+		}
+		a, s, mock := planPhaseAgent(t, resp...)
 		if fenced {
 			s.setSpecFence(filepath.Join(s.Cwd, "spec"))
 		}
@@ -420,7 +423,7 @@ func TestSpecRoundSkipsTheDocumenter(t *testing.T) {
 		if _, err := a.orchestrate(context.Background(), s.ID); err != nil {
 			t.Fatal(err)
 		}
-		if want := map[bool]int{false: 4, true: 3}[fenced]; mock.callCount() != want {
+		if want := map[bool]int{false: 5, true: 3}[fenced]; mock.callCount() != want {
 			t.Errorf("fenced=%v: %d model calls, want %d", fenced, mock.callCount(), want)
 		}
 	}
@@ -714,9 +717,9 @@ func TestDocumenterRunsOnlyAfterAChange(t *testing.T) {
 		}
 		resp = append(resp, sseToolCall("r", respondToolName, `{"message":"done"}`))
 		want := len(resp)
-		if wrote {
-			want++
-			resp = append(resp, sseText("No documentation change needed."))
+		if wrote { // the completion check, then the documenter
+			want += 2
+			resp = append(resp, sseToolCall("c", submitPlanToolName, `{"answer":"done"}`), sseText("No documentation change needed."))
 		}
 		a, s, mock := planPhaseAgent(t, resp...)
 		s.AddUser("x")
@@ -764,5 +767,171 @@ func TestOrchestrateFoldsALongFailedAttempt(t *testing.T) {
 		if archives, _ = filepath.Glob(filepath.Join(s.Cwd, sessionDir, "*archive*")); len(archives) == 0 {
 			t.Errorf("no archive of the folded history")
 		}
+	}
+}
+
+// "Done" used to follow the last passed subtask, whatever the request: a plan that arrived
+// with one of its five subtasks ended a turn on "Next step (not yet done)". The planner is
+// now asked first, and what it names as missing runs.
+func TestCompletionCheckRunsWhatIsMissing(t *testing.T) {
+	write := func(id string) string {
+		return sseToolCall(id, "write_file", `{"path":"a.txt","content":"x"}`)
+	}
+	a, s, mock := planPhaseAgent(t,
+		sseToolCall("p", submitPlanToolName, `{"subtasks":[{"description":"baseline"}]}`),
+		write("w1"), sseToolCall("r1", respondToolName, `{"message":"Baseline done. Next step (not yet done): the codec."}`),
+		sseToolCall("c1", submitPlanToolName, `{"subtasks":[{"description":"the codec"}],"request_quote":"build the codec"}`),
+		write("w2"), sseToolCall("r2", respondToolName, `{"message":"codec done"}`),
+		sseToolCall("c2", submitPlanToolName, `{"answer":"done"}`),
+		sseText("No documentation change needed."))
+	a.tools.add(fakeTool("write_file", func(string) (string, bool) { return "file written successfully", false }))
+	s.AddUser("build the codec")
+	if _, err := a.orchestrate(context.Background(), s.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := mock.callCount(); got != 8 {
+		t.Errorf("%d model calls, want 8", got)
+	}
+	check := fmt.Sprint(mock.request(3)["messages"])
+	if !strings.Contains(check, completionCheckMark) || !strings.Contains(check, "Next step (not yet done)") {
+		t.Errorf("the check does not carry its question and the executor's report")
+	}
+	// "done" is not an answer to check: no answer-check round trip followed it.
+	if last := fmt.Sprint(mock.request(7)["messages"]); strings.Contains(last, "so nothing will run and the turn ends now") {
+		t.Errorf("the completion check's answer went through the answer check")
+	}
+}
+
+// No count ends the asking. What ends it: the planner names the work an earlier check
+// already named, names work with no words of the request behind it, or the last round
+// of remaining work changed no file.
+func TestCompletionCheckEndsOnRepeatsPolishAndIdleRounds(t *testing.T) {
+	first := sseToolCall("p", submitPlanToolName, `{"subtasks":[{"description":"write the baseline copy program"}]}`)
+	write := sseToolCall("w", "write_file", `{"path":"a.txt","content":"x"}`)
+	ok := sseToolCall("r", respondToolName, `{"message":"ok"}`)
+	doc := sseText("No documentation change needed.")
+	more := func(desc, quote string) string {
+		args, _ := json.Marshal(map[string]any{"subtasks": []map[string]string{{"description": desc}}, "request_quote": quote})
+		return sseToolCall("c", submitPlanToolName, string(args))
+	}
+	const request = "Build a compressor that compresses as well as possible."
+	cases := []struct {
+		name  string
+		resps []string
+		said  string
+	}{
+		{"different work each round goes on, the same work again ends it", []string{first, write, ok,
+			more("add an order-2 context model to src/cm.c", "as well as possible"), write, ok,
+			more("add a match model for long repeats in src/match.c", "as well as possible"), write, ok,
+			more("add a match model for long repeats in src/match.c", "as well as possible"), doc},
+			"the same remaining work"},
+		{"a quote that is not in the request gets one corrective, then the work is not run", []string{first, write, ok,
+			more("add a README and tidy the Makefile", "document the project"),
+			more("add a README and tidy the Makefile", "keep it tidy"), doc},
+			"no words of the request"},
+		{"a corrected quote runs the work", []string{first, write, ok,
+			more("add an order-2 context model", "compress better"),
+			more("add an order-2 context model", "compresses as well as possible"), write, ok,
+			sseToolCall("d", submitPlanToolName, `{"answer":"done"}`), doc},
+			""},
+		{"a round that changed no file ends it", []string{first, write, ok,
+			more("measure against gzip and xz", "as well as possible"), ok, doc},
+			"changed no file"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			a, s, mock := planPhaseAgent(t, c.resps...)
+			a.tools.add(fakeTool("write_file", func(string) (string, bool) { return "file written successfully", false }))
+			s.AddUser(request)
+			if _, err := a.orchestrate(context.Background(), s.ID); err != nil {
+				t.Fatal(err)
+			}
+			if got := mock.callCount(); got != len(c.resps) {
+				t.Errorf("%d model calls, want %d", got, len(c.resps))
+			}
+			log, _ := os.ReadFile(sessionPath(s.Cwd, s.ID, "log"))
+			if c.said != "" && !strings.Contains(string(log), c.said) {
+				t.Errorf("the turn did not say why it ended (%q)", c.said)
+			}
+			if check := fmt.Sprint(mock.request(3)["messages"]); !strings.Contains(check, "<request>\n"+request) {
+				t.Errorf("the check does not quote the request")
+			}
+		})
+	}
+}
+
+// Failures of an earlier round are solved history: each round of remaining work gets
+// the full replan allowance.
+func TestCompletionCheckRoundGetsItsOwnReplans(t *testing.T) {
+	write := sseToolCall("w", "write_file", `{"path":"a.txt","content":"x"}`)
+	ok := sseToolCall("r", respondToolName, `{"message":"ok"}`)
+	fail := func(why string) string {
+		args, _ := json.Marshal(map[string]any{"message": why, "failed": true})
+		return sseToolCall("f", respondToolName, string(args))
+	}
+	plan := func(desc string) string {
+		args, _ := json.Marshal(map[string]any{"subtasks": []map[string]string{{"description": desc}}, "request_quote": "as well as possible"})
+		return sseToolCall("p", submitPlanToolName, string(args))
+	}
+	resps := []string{plan("write the baseline")}
+	// Round one: maxReplans-1 different failures, then it passes.
+	for i := 0; i < maxReplans-1; i++ {
+		why := []string{"undefined reference to crc32 while linking", "the header stdint.h was not found by gcc",
+			"round trip differs on the empty input file", "timeout after sixty seconds on big.bin", "permission denied writing /app/compress"}[i%5]
+		resps = append(resps, fail(why), plan(fmt.Sprintf("baseline attempt %d", i)))
+	}
+	resps = append(resps, write, ok, plan("add a context model"))
+	// Round two fails once more: with a turn-wide count this would be one too many.
+	resps = append(resps, fail("segfault in the mixer"), plan("fix the mixer"), write, ok,
+		sseToolCall("d", submitPlanToolName, `{"answer":"done"}`), sseText("No documentation change needed."))
+	a, s, mock := planPhaseAgent(t, resps...)
+	a.tools.add(fakeTool("write_file", func(string) (string, bool) { return "file written successfully", false }))
+	s.AddUser("Build a compressor that compresses as well as possible.")
+	if _, err := a.orchestrate(context.Background(), s.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := mock.callCount(); got != len(resps) {
+		t.Errorf("%d model calls, want %d: the second round was cut short", got, len(resps))
+	}
+}
+
+// A note in `answer` is not a verdict: the planner wrote "Let me inspect the directory
+// first" there, with the work plainly unfinished, and the turn ended as done.
+func TestCompletionCheckAsksAgainForAVerdict(t *testing.T) {
+	a, s, mock := planPhaseAgent(t,
+		sseToolCall("p", submitPlanToolName, `{"subtasks":[{"description":"write the baseline"}]}`),
+		sseToolCall("w", "write_file", `{"path":"a.txt","content":"x"}`), sseToolCall("r", respondToolName, `{"message":"baseline only"}`),
+		sseToolCall("c1", submitPlanToolName, `{"answer":"Let me inspect the current directory state before planning."}`),
+		sseToolCall("c2", submitPlanToolName, `{"subtasks":[{"description":"build the codec"}],"request_quote":"as well as possible"}`),
+		sseToolCall("w", "write_file", `{"path":"a.txt","content":"y"}`), sseToolCall("r", respondToolName, `{"message":"codec built"}`),
+		sseToolCall("c3", submitPlanToolName, `{"answer":"Done."}`),
+		sseText("No documentation change needed."))
+	a.tools.add(fakeTool("write_file", func(string) (string, bool) { return "file written successfully", false }))
+	s.AddUser("Build a compressor that compresses as well as possible.")
+	if _, err := a.orchestrate(context.Background(), s.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := mock.callCount(); got != 9 {
+		t.Errorf("%d model calls, want 9", got)
+	}
+}
+
+func TestQuoteInRequest(t *testing.T) {
+	const request = "Build a lossless compressor that compresses as well as\npossible. Provide two executables."
+	for quote, want := range map[string]bool{
+		"compresses as well as possible":        true,
+		"\"Compresses  as well\nas possible.\"": true,
+		"as well as possible":                   true,
+		"compress as good as possible":          false,
+		"possible":                              false, // fewer than three words prove nothing
+		"":                                      false,
+		"document the project":                  false,
+	} {
+		if got := quoteInRequest(request, quote); got != want {
+			t.Errorf("quoteInRequest(%q) = %v, want %v", quote, got, want)
+		}
+	}
+	if !quoteInRequest("fix it", "fix it") {
+		t.Error("a request shorter than three words cannot be quoted at all")
 	}
 }

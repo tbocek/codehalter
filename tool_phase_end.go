@@ -33,6 +33,10 @@ var submitPlanTool = Tool{Def: map[string]any{
 					"type":        "string",
 					"description": "Only in a /spec round, when asking: the spec text that comes closest to deciding the question, copied exactly from a spec file. codehalter checks that it is there.",
 				},
+				"request_quote": map[string]any{
+					"type":        "string",
+					"description": "Only in a COMPLETION CHECK, with subtasks: the words of the user's request that the remaining work serves, copied exactly. codehalter checks that they are there.",
+				},
 				"options": map[string]any{
 					"type":        "array",
 					"description": "Only in a /spec round, when asking, instead of choices: 2 or 3 ways to decide the question, your pick first.",

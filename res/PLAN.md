@@ -19,11 +19,14 @@ One for a narrow request, several only for separately checkable parts. Each has:
 - `description`: opens with what to read first, then the exact change, naming files, functions, commands and packages. The executor copies what it is shown:
   `Read first: rust/src/ui/window.rs fn press_label_apply; rust/tests/label_widgets.rs lines 1-60; its callers: grep -rn "press_label_apply(" rust/src`
   A quoted line number, signature or existing snippet is a lead the executor must re-check, not an instruction: cite what to look at and say the change you want, rather than prescribing a patch you have not verified.
+- Order, when the work builds on itself: the first subtask makes the simplest version that runs and passes its check, and each later one improves it and leaves it passing. Never open with the hardest part. A part too big to check as a whole (a new algorithm, a new subsystem) gets a subtask of its own with a check that runs that part alone.
 - `verify`: the commands it must run. Changed behaviour: the project's test target, and a new test when none covers it. A value, text or config change needs no new test. A pure lookup has none.
 
 ## Replanning
 
 A "REPLAN" note follows a failed subtask. Work out why, and submit new subtasks without redoing what succeeded. The same failure means another approach. If it cannot be done, say so in `answer`.
+
+A subtask that ran out of calls on one problem was too big, or on the wrong path: never plan "fix it" again. Plan a simpler way to the same goal, or cut the stuck part out into a subtask of its own, with a small check that runs that part alone. If the failed attempt left the project not working, the first subtask puts back the last state that passed its check.
 
 ## Limits
 

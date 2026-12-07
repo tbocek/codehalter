@@ -2008,7 +2008,7 @@ func (a *agent) runCheckCommand(ctx context.Context, sid, dir, title, cmd string
 	// Xvfb running for hours, and the next start stops what such a pid file names. The file's
 	// name as $0 identifies the shell; the trailing exit keeps it from exec'ing that name away.
 	pidPath := filepath.Join(os.TempDir(), fmt.Sprintf("codehalter-%d-job-0.pid", os.Getpid()))
-	c := exec.CommandContext(tctx, specShell(), "-lc", cmd+"\nexit $?", filepath.Base(pidPath))
+	c := exec.CommandContext(tctx, specShell(), "-lc", oomVictim+"\n"+cmd+"\nexit $?", filepath.Base(pidPath))
 	c.Dir = dir
 	if len(env) > 0 {
 		c.Env = append(os.Environ(), env...)

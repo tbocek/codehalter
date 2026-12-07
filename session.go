@@ -699,6 +699,18 @@ func (s *Session) drainShadow() string {
 	return out
 }
 
+// lastUserText is the newest user message: at the start of a turn, the request.
+func (s *Session) lastUserText() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.Messages) - 1; i >= 0; i-- {
+		if s.Messages[i].Role == "user" {
+			return s.Messages[i].Content
+		}
+	}
+	return ""
+}
+
 func (s *Session) markTurnStart() {
 	s.mu.Lock()
 	defer s.mu.Unlock()

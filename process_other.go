@@ -34,3 +34,6 @@ func processAlive(pid int) bool {
 	_, err := os.FindProcess(pid)
 	return err == nil
 }
+
+// oomVictim: no kernel score to raise here.
+const oomVictim = ""
