@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -148,42 +149,210 @@ func (a *agent) elicitForm(ctx context.Context, sid, tcId, message string, props
 	return resp.Action, resp.Content, nil
 }
 
+// askQuestion is one entry of ask_user's `questions`.
+type askQuestion struct {
+	Question  string   `json:"question"`
+	Options   []string `json:"options"`
+	Multiple  bool     `json:"multiple"`
+	AllowText bool     `json:"allow_text"`
+}
+
+// askKey names question i's field. Zero-padded, so the alphabetical order a Go map is
+// marshalled in is the order asked; a question's own text box sorts right after it.
+func askKey(i int) string     { return fmt.Sprintf("q%02d", i+1) }
+func askTextKey(i int) string { return askKey(i) + "_text" }
+
+// askQuestionsForm puts every question into ONE form, a field each: a pick-one list, a
+// checkbox list (`multiple`), a text box, or a list plus a text box. No field is
+// required: a required pick-one is pre-selected by Zed, which would answer for the user.
+// The answers come back in question order, "(no answer)" where a field was left empty.
+func (a *agent) askQuestionsForm(ctx context.Context, sid, tcId, intro string, qs []askQuestion) ([]string, error) {
+	start := time.Now()
+	defer func() {
+		if sess := a.getSession(sid); sess != nil {
+			sess.addHumanWait(time.Since(start))
+			sess.addInput()
+		}
+	}()
+	props := map[string]any{}
+	for i, q := range qs {
+		title := fmt.Sprintf("%d. %s", i+1, strings.TrimSpace(q.Question))
+		if len(q.Options) == 0 {
+			props[askKey(i)] = map[string]any{"type": "string", "title": title}
+			continue
+		}
+		values := make([]map[string]any, 0, len(q.Options))
+		for _, o := range q.Options {
+			values = append(values, map[string]any{"const": o, "title": o})
+		}
+		if q.Multiple {
+			props[askKey(i)] = map[string]any{"type": "array", "title": title, "items": map[string]any{"anyOf": values}}
+		} else {
+			props[askKey(i)] = map[string]any{"type": "string", "title": title, "oneOf": values}
+		}
+		if q.AllowText {
+			props[askTextKey(i)] = map[string]any{"type": "string", "title": fmt.Sprintf("%d. Or in your own words", i+1)}
+		}
+	}
+	message := strings.TrimSpace(intro)
+	if message == "" {
+		message = "Answer what you can; a field left empty counts as no answer."
+	}
+	action, content, err := a.elicitForm(ctx, sid, tcId, message, props, []string{})
+	if err != nil {
+		return nil, err
+	}
+	if action != "accept" {
+		return nil, errPermissionCancelled
+	}
+	answers := make([]string, len(qs))
+	for i := range qs {
+		var parts []string
+		switch v := content[askKey(i)].(type) {
+		case string:
+			if t := strings.TrimSpace(v); t != "" {
+				parts = append(parts, t)
+			}
+		case []any:
+			for _, x := range v {
+				if t, ok := x.(string); ok && t != "" {
+					parts = append(parts, t)
+				}
+			}
+		}
+		if t, _ := content[askTextKey(i)].(string); strings.TrimSpace(t) != "" {
+			parts = append(parts, strings.TrimSpace(t))
+		}
+		answers[i] = strings.Join(parts, "; ")
+	}
+	return answers, nil
+}
+
 var askUserTool = Tool{Def: map[string]any{
 	"type": "function",
 	"function": map[string]any{
-		"name":        "ask_user",
-		"description": "Ask the user a question. Pass `options` for a pick-one list, set `allow_text` for a typed answer, or both (the options plus an \"or type your own\" box). With neither, the user gets a plain text box.",
+		"name": "ask_user",
+		"description": "Ask the user. Several things to ask: put them ALL in `questions` in one call, one entry each; the user gets one form with a field per question and answers each on its own. " +
+			"Per question: `options` for a pick-one list, `multiple` to let the user tick several of them, `allow_text` for a text box beside the options; with no options the user gets a text box. " +
+			"A single question may also go in `question`/`options`/`allow_text` directly.",
 		"parameters": map[string]any{
 			"type":     "object",
-			"required": []string{"question"},
+			"required": []string{},
 			"properties": map[string]any{
-				"question":   map[string]any{"type": "string", "description": "The question to display"},
-				"options":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Answers to offer as buttons. Each string is both the label and the answer you get back. Two options ([\"Yes\", \"No\"]) is a yes/no question."},
-				"allow_text": map[string]any{"type": "boolean", "description": "Let the user type their own answer instead of picking an option."},
+				"questions": map[string]any{
+					"type":        "array",
+					"description": "One entry per question, all shown in one form. Use it for two or more questions instead of packing them into one text.",
+					"items": map[string]any{
+						"type":     "object",
+						"required": []string{"question"},
+						"properties": map[string]any{
+							"question":   map[string]any{"type": "string", "description": "One question, on its own."},
+							"options":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Answers to pick from. Each string is both the label and the answer you get back."},
+							"multiple":   map[string]any{"type": "boolean", "description": "The user may tick several options."},
+							"allow_text": map[string]any{"type": "boolean", "description": "A text box beside the options, for an answer they do not cover."},
+						},
+					},
+				},
+				"intro":      map[string]any{"type": "string", "description": "With `questions`: one or two sentences shown above them, such as the draft the questions are about."},
+				"question":   map[string]any{"type": "string", "description": "A single question, when there is only one."},
+				"options":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "With `question`: answers to offer as buttons. Each string is both the label and the answer you get back. Two options ([\"Yes\", \"No\"]) is a yes/no question."},
+				"allow_text": map[string]any{"type": "boolean", "description": "With `question`: let the user type their own answer instead of picking an option."},
 			},
 		},
 	},
 }, Execute: func(ctx context.Context, a *agent, sid string, rawArgs string) (string, bool) {
 	var args struct {
-		Question  string   `json:"question"`
-		Options   []string `json:"options"`
-		AllowText bool     `json:"allow_text"`
+		Questions []askQuestion `json:"questions"`
+		Intro     string        `json:"intro"`
+		Question  string        `json:"question"`
+		Options   []string      `json:"options"`
+		AllowText bool          `json:"allow_text"`
 	}
 	if err := json.Unmarshal([]byte(rawArgs), &args); err != nil {
 		return "error: invalid JSON: " + err.Error(), false
 	}
-	if args.Question == "" {
-		return "error: question is required", false
+	qs := args.Questions
+	if len(qs) == 0 && args.Question != "" {
+		qs = []askQuestion{{Question: args.Question, Options: args.Options, AllowText: args.AllowText}}
+	}
+	if len(qs) == 0 {
+		return "error: no question: put them in `questions`, one entry each", false
+	}
+	for i, q := range qs {
+		if strings.TrimSpace(q.Question) == "" {
+			return fmt.Sprintf("error: question %d of %d is empty", i+1, len(qs)), false
+		}
 	}
 	// Nobody waits by a running /spec loop: a question here stalled it until someone came back.
 	if sess := a.getSession(sid); sess != nil && sess.specFence() != "" {
 		return "refused: during /spec nobody is there to answer, and an answer given here would be lost to later rounds. If the spec decides it anywhere (the chapter's screen description, its picture, a table, another item), follow that. " +
 			"If it truly does not, decide in its spirit and write the decision in a code comment, or end this step with `respond` naming exactly what must be decided: the planner then asks it in the spec's QUESTIONS.md, and the user answers it when /spec starts next.", false
 	}
-	allowText := args.AllowText || len(args.Options) == 0
+	if len(qs) == 1 && !qs[0].Multiple {
+		return a.askOne(ctx, sid, qs[0])
+	}
 
-	tcId := a.StartToolCall(ctx, sid, args.Question, "think", nil)
-	answer, err := a.askFormAuto(ctx, sid, tcId, args.Question, args.Options, allowText)
+	title := strings.TrimSpace(args.Intro)
+	if title == "" {
+		title = fmt.Sprintf("%d questions", len(qs))
+	}
+	tcId := a.StartToolCall(ctx, sid, truncate(title, 120), "think", nil)
+	var answers []string
+	var err error
+	if a.clientCan("elicitation") {
+		answers, err = a.askQuestionsForm(ctx, sid, tcId, args.Intro, qs)
+	} else {
+		// Buttons only: one card per question, a ticked list as a pick-one.
+		for _, q := range qs {
+			ans, qerr := a.askFormAuto(ctx, sid, tcId, q.Question, q.Options, q.AllowText || len(q.Options) == 0)
+			if errors.Is(qerr, errNoFreeText) {
+				ans, qerr = "", nil
+			}
+			if qerr != nil {
+				err = qerr
+				break
+			}
+			if ans == "abort" {
+				ans = ""
+			}
+			answers = append(answers, ans)
+		}
+	}
+	switch {
+	case errors.Is(err, errPermissionCancelled):
+		a.CompleteToolCall(ctx, sid, tcId, []ToolCallContent{TextContent("No answer")})
+		return "user dismissed the questions without answering", false
+	case err != nil:
+		a.FailToolCall(ctx, sid, tcId, err.Error())
+		return "error: " + err.Error(), false
+	}
+	var b strings.Builder
+	answered := 0
+	for i, q := range qs {
+		ans := ""
+		if i < len(answers) {
+			ans = answers[i]
+		}
+		if ans == "" {
+			ans = "(no answer)"
+		} else {
+			answered++
+		}
+		fmt.Fprintf(&b, "%d. %s\n   → %s\n", i+1, strings.TrimSpace(q.Question), ans)
+	}
+	if answered == 0 {
+		a.CompleteToolCall(ctx, sid, tcId, []ToolCallContent{TextContent("No answer")})
+		return "no answer given to any of the questions; use your own judgement and continue", false
+	}
+	a.CompleteToolCall(ctx, sid, tcId, []ToolCallContent{TextContent(b.String())})
+	return "user answered:\n" + b.String() + "\nA question with no answer is yours to decide; do not ask it again.", false
+}}
+
+// askOne is the single question: buttons where the editor has no forms.
+func (a *agent) askOne(ctx context.Context, sid string, q askQuestion) (string, bool) {
+	allowText := q.AllowText || len(q.Options) == 0
+	tcId := a.StartToolCall(ctx, sid, q.Question, "think", nil)
+	answer, err := a.askFormAuto(ctx, sid, tcId, q.Question, q.Options, allowText)
 	switch {
 	case errors.Is(err, errNoFreeText):
 		a.CompleteToolCall(ctx, sid, tcId, []ToolCallContent{TextContent("This editor has no free-text prompt")})
@@ -202,7 +371,7 @@ var askUserTool = Tool{Def: map[string]any{
 	}
 	a.CompleteToolCall(ctx, sid, tcId, []ToolCallContent{TextContent("User answered: " + answer)})
 	return "user answered: " + answer, false
-}}
+}
 
 type permissionOption struct {
 	OptionId string `json:"optionId"`

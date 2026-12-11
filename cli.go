@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -995,21 +996,36 @@ func blockText(b ContentBlock) string {
 
 // Only the choice and text fields codehalter sends are supported; any other form is declined
 // so the agent gets an answer instead of a hang.
+// elicitOption is a pick-one or tick-several entry of an elicitation schema.
+type elicitOption struct {
+	Const string `json:"const"`
+	Title string `json:"title"`
+}
+
+type elicitProperty struct {
+	Type  string         `json:"type"`
+	Title string         `json:"title"`
+	OneOf []elicitOption `json:"oneOf"`
+	Items struct {
+		AnyOf []elicitOption `json:"anyOf"`
+		Enum  []string       `json:"enum"`
+	} `json:"items"`
+}
+
 func (c *cliClient) elicit(params json.RawMessage) (any, error) {
 	var p struct {
 		Message         string `json:"message"`
 		RequestedSchema struct {
-			Properties map[string]struct {
-				Title string `json:"title"`
-				OneOf []struct {
-					Const string `json:"const"`
-					Title string `json:"title"`
-				} `json:"oneOf"`
-			} `json:"properties"`
+			Properties map[string]elicitProperty `json:"properties"`
 		} `json:"requestedSchema"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, err
+	}
+	if _, legacy := p.RequestedSchema.Properties[elicitChoiceKey]; !legacy {
+		if _, legacy = p.RequestedSchema.Properties[elicitTextKey]; !legacy && len(p.RequestedSchema.Properties) > 0 {
+			return c.elicitFields(p.Message, p.RequestedSchema.Properties)
+		}
 	}
 	choice, hasChoice := p.RequestedSchema.Properties[elicitChoiceKey]
 	_, hasText := p.RequestedSchema.Properties[elicitTextKey]
@@ -1039,7 +1055,79 @@ func (c *cliClient) elicit(params json.RawMessage) (any, error) {
 
 // No context: a blocked stdin read cannot be abandoned without handing the half-typed line to
 // the next reader, so a cancelled question stays until Enter (the agent has stopped waiting).
+// elicitFields asks a form's fields one after another, in key order (ask_user names
+// them so that this is question order). A field's own "_text" box is offered with it.
+func (c *cliClient) elicitFields(message string, props map[string]elicitProperty) (any, error) {
+	keys := make([]string, 0, len(props))
+	for k, f := range props {
+		// A number or a yes/no needs a typed value this prompt cannot give.
+		if f.Type != "string" && f.Type != "array" {
+			return map[string]any{"action": "decline"}, nil
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if m := strings.TrimSpace(message); m != "" {
+		c.ui.Note(ansiBold, "\n"+m)
+	}
+	content := map[string]any{}
+	for _, k := range keys {
+		if strings.HasSuffix(k, "_text") {
+			if _, paired := props[strings.TrimSuffix(k, "_text")]; paired {
+				continue
+			}
+		}
+		f := props[k]
+		title := orElse(f.Title, k)
+		var opts []elicitOption
+		switch {
+		case f.Type == "array" && len(f.Items.AnyOf) > 0:
+			opts = f.Items.AnyOf
+		case f.Type == "array":
+			for _, e := range f.Items.Enum {
+				opts = append(opts, elicitOption{Const: e})
+			}
+		default:
+			opts = f.OneOf
+		}
+		labels := make([]string, len(opts))
+		for i, o := range opts {
+			labels[i] = orElse(o.Title, o.Const)
+		}
+		textKey := k + "_text"
+		_, hasText := props[textKey]
+		if len(opts) == 0 && f.Type != "array" {
+			hasText = true
+			textKey = k
+		}
+		picked, typed := c.askChoicesOrText(title, labels, hasText, f.Type == "array")
+		switch {
+		case f.Type == "array" && len(picked) > 0:
+			vals := make([]string, len(picked))
+			for i, n := range picked {
+				vals[i] = opts[n].Const
+			}
+			content[k] = vals
+		case len(picked) > 0:
+			content[k] = opts[picked[0]].Const
+		}
+		if typed != "" {
+			content[textKey] = typed
+		}
+	}
+	return map[string]any{"action": "accept", "content": content}, nil
+}
+
 func (c *cliClient) askChoiceOrText(question string, labels []string, allowText bool) (int, string) {
+	picked, typed := c.askChoicesOrText(question, labels, allowText, false)
+	if len(picked) > 0 {
+		return picked[0], ""
+	}
+	return -1, typed
+}
+
+// askChoicesOrText is askChoiceOrText that, with multi, takes several numbers ("1,3").
+func (c *cliClient) askChoicesOrText(question string, labels []string, allowText, multi bool) ([]int, string) {
 	c.askMu.Lock()
 	defer c.askMu.Unlock()
 
@@ -1050,12 +1138,16 @@ func (c *cliClient) askChoiceOrText(question string, labels []string, allowText 
 	for i, l := range labels {
 		c.ui.Note("", fmt.Sprintf("  %d) %s", i+1, l))
 	}
-	hint := "  [1-" + strconv.Itoa(len(labels)) + ", Enter to dismiss] "
+	nums := "1-" + strconv.Itoa(len(labels))
+	if multi {
+		nums = "one or more of 1-" + strconv.Itoa(len(labels)) + " (1,3)"
+	}
+	hint := "  [" + nums + ", Enter to dismiss] "
 	switch {
 	case len(labels) == 0:
 		hint = "  [type an answer, Enter to dismiss] "
 	case allowText:
-		hint = "  [1-" + strconv.Itoa(len(labels)) + ", or type an answer, Enter to dismiss] "
+		hint = "  [" + nums + ", or type an answer, Enter to dismiss] "
 	}
 
 	// With the repl running, its reader owns stdin and hands this question the next line.
@@ -1100,21 +1192,21 @@ func (c *cliClient) askChoiceOrText(question string, labels []string, allowText 
 	// first, said aloud, rather than a dismissal that ends the work. Not asked again: a retry
 	// would spend the lines the script wrote for what comes next.
 	scripted := !c.interactive && len(labels) > 0
-	first := func(why string) (int, string) {
+	first := func(why string) ([]int, string) {
 		c.ui.Note(ansiDim, "  no one to answer ("+why+"): took 1) "+labels[0])
-		return 0, ""
+		return []int{0}, ""
 	}
 	for attempt := 0; attempt < 3; attempt++ {
 		c.ui.Ask(hint)
 		line, err := next()
 		ans := strings.TrimSpace(line)
 		c.ui.Submitted(ans)
-		if n, err := strconv.Atoi(ans); err == nil && n >= 1 && n <= len(labels) {
-			return n - 1, ""
+		if picked := pickNumbers(ans, len(labels), multi); picked != nil {
+			return picked, ""
 		}
 		switch {
 		case ans != "" && (allowText || len(labels) == 0):
-			return -1, ans
+			return nil, ans
 		case scripted && ans == "" && err != nil:
 			return first("input ended")
 		case scripted && ans == "":
@@ -1122,11 +1214,34 @@ func (c *cliClient) askChoiceOrText(question string, labels []string, allowText 
 		case scripted:
 			return first(strconv.Quote(ans) + " is not one of them")
 		case err != nil || ans == "":
-			return -1, ""
+			return nil, ""
 		}
 		c.ui.Note(ansiRed, "  pick a number between 1 and "+strconv.Itoa(len(labels)))
 	}
-	return -1, ""
+	return nil, ""
+}
+
+// pickNumbers reads "2", or with multi "1,3" / "1 3", as 0-based picks; nil unless every
+// number is an option.
+func pickNumbers(ans string, n int, multi bool) []int {
+	fields := []string{ans}
+	if multi {
+		fields = strings.FieldsFunc(ans, func(r rune) bool { return r == ',' || r == ' ' })
+	}
+	var picked []int
+	for _, f := range fields {
+		k, err := strconv.Atoi(f)
+		if err != nil || k < 1 || k > n {
+			return nil
+		}
+		if !slices.Contains(picked, k-1) {
+			picked = append(picked, k-1)
+		}
+	}
+	if len(picked) == 0 {
+		return nil
+	}
+	return picked
 }
 
 type cliTerminal struct {

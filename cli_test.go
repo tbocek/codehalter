@@ -477,8 +477,9 @@ func TestElicitAcceptsTypedText(t *testing.T) {
 func TestElicitDeclinesSchemasItCannotRender(t *testing.T) {
 	c, _, _ := newCLIHarness(t, "")
 	params, _ := json.Marshal(map[string]any{
-		"sessionId":       "s1",
-		"requestedSchema": map[string]any{"properties": map[string]any{"colour": map[string]any{"type": "string"}}},
+		"sessionId": "s1",
+		"requestedSchema": map[string]any{"properties": map[string]any{
+			"colour": map[string]any{"type": "string"}, "count": map[string]any{"type": "integer"}}},
 	})
 	res, err := c.elicit(params)
 	if err != nil {
@@ -1143,5 +1144,42 @@ func TestCLITerminalLeadsItsOwnGroup(t *testing.T) {
 	}
 	if _, err := c.terminalRelease(idParams(id)); err != nil {
 		t.Error(err)
+	}
+}
+
+// A form of several fields is asked field by field, in key order: a pick-one with its own
+// text box, a tick-several list, and a text box.
+func TestElicitAsksEveryField(t *testing.T) {
+	c, _, buf := newCLIHarness(t, "2\n1, 3\nfor me only\n")
+	c.interactive = true
+	opts := func(names ...string) []map[string]any {
+		var o []map[string]any
+		for _, n := range names {
+			o = append(o, map[string]any{"const": n, "title": n})
+		}
+		return o
+	}
+	params, _ := json.Marshal(map[string]any{
+		"sessionId": "s1",
+		"message":   "Draft: a Firefox extension.",
+		"requestedSchema": map[string]any{"properties": map[string]any{
+			"q01":      map[string]any{"type": "string", "title": "1. Which is right?", "oneOf": opts("README", "sync.js")},
+			"q01_text": map[string]any{"type": "string", "title": "1. Or in your own words"},
+			"q02":      map[string]any{"type": "array", "title": "2. Which hold?", "items": map[string]any{"anyOf": opts("Firefox only", "no bundler", "no new permissions")}},
+			"q03":      map[string]any{"type": "string", "title": "3. Anything to add?"},
+		}},
+	})
+	res, err := c.elicit(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := json.Marshal(res)
+	want := `{"action":"accept","content":{"q01":"sync.js","q02":["Firefox only","no new permissions"],"q03":"for me only"}}`
+	if string(got) != want {
+		t.Errorf("result = %s\nwant     %s", got, want)
+	}
+	out := buf.String()
+	if a, b := strings.Index(out, "Which is right?"), strings.Index(out, "Anything to add?"); a < 0 || b < a {
+		t.Errorf("the fields were not asked in order:\n%s", out)
 	}
 }

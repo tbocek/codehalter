@@ -297,3 +297,91 @@ func TestAskUserDuringSpecIsParked(t *testing.T) {
 		t.Errorf("ask_user during /spec: %q", tu.Output)
 	}
 }
+
+// Several questions are one form with a field each, in order, none required; the model
+// gets every answer back under its question, and "(no answer)" for a field left empty.
+func TestAskUserSeveralQuestionsInOneForm(t *testing.T) {
+	a, s, br, peerW := elicitingAgent(t)
+
+	res := make(chan string, 1)
+	go func() {
+		var tc toolCall
+		tc.Function.Name = "ask_user"
+		tc.Function.Arguments = `{"intro":"Draft: a Firefox extension that syncs bookmarks over WebDAV.","questions":[
+			{"question":"Which matching is current?","options":["README: 4-of-4","sync.js: 3-of-3"],"allow_text":true},
+			{"question":"Which of these hold?","options":["Firefox only","no bundler","no new permissions"],"multiple":true},
+			{"question":"Anything to add?"}]}`
+		tu, _ := a.runToolCall(context.Background(), s.ID, tc)
+		res <- tu.Output
+	}()
+
+	line, err := br.ReadString('\n')
+	for err == nil && !strings.Contains(line, `"elicitation/create"`) {
+		line, err = br.ReadString('\n')
+	}
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	var req struct {
+		ID     *json.RawMessage `json:"id"`
+		Params struct {
+			Message         string `json:"message"`
+			RequestedSchema struct {
+				Properties map[string]struct {
+					Type  string           `json:"type"`
+					Title string           `json:"title"`
+					OneOf []map[string]any `json:"oneOf"`
+					Items struct {
+						AnyOf []map[string]any `json:"anyOf"`
+					} `json:"items"`
+				} `json:"properties"`
+				Required []string `json:"required"`
+			} `json:"requestedSchema"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal([]byte(line), &req); err != nil {
+		t.Fatal(err)
+	}
+	props := req.Params.RequestedSchema.Properties
+	if req.Params.Message != "Draft: a Firefox extension that syncs bookmarks over WebDAV." {
+		t.Errorf("message = %q, want the intro", req.Params.Message)
+	}
+	if p := props["q01"]; p.Type != "string" || len(p.OneOf) != 2 || p.Title != "1. Which matching is current?" {
+		t.Errorf("q01 = %+v, want a titled pick-one of two", p)
+	}
+	if p, ok := props["q01_text"]; !ok || p.Type != "string" {
+		t.Errorf("q01 has no text box of its own")
+	}
+	if p := props["q02"]; p.Type != "array" || len(p.Items.AnyOf) != 3 {
+		t.Errorf("q02 = %+v, want a tick-several list of three", p)
+	}
+	if p := props["q03"]; p.Type != "string" || len(p.OneOf) != 0 {
+		t.Errorf("q03 = %+v, want a text box", p)
+	}
+	if len(props) != 4 || len(req.Params.RequestedSchema.Required) != 0 {
+		t.Errorf("%d fields, required %v; want 4 fields, none required", len(props), req.Params.RequestedSchema.Required)
+	}
+
+	reply := jsonrpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{
+		"action":  "accept",
+		"content": map[string]any{"q01": "sync.js: 3-of-3", "q02": []string{"Firefox only", "no new permissions"}, "q03": " "},
+	}}
+	b, _ := json.Marshal(reply)
+	if _, err := peerW.Write(append(b, '\n')); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case out := <-res:
+		for _, want := range []string{
+			"1. Which matching is current?\n   → sync.js: 3-of-3",
+			"2. Which of these hold?\n   → Firefox only; no new permissions",
+			"3. Anything to add?\n   → (no answer)",
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("tool result lacks %q:\n%s", want, out)
+			}
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ask_user did not return")
+	}
+}

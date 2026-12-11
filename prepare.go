@@ -43,7 +43,7 @@ const (
 		"\n" +
 		"PLAN ONLY → produce execute-phase steps that:\n" +
 		"1. Read enough of the tree to answer for yourself: what this project IS in one sentence, its language and version, the frameworks and notable libraries, how it is built / run / tested, which directory holds what, and any convention the code plainly follows that no file states.\n" +
-		"2. Use `ask_user` ONCE, as a single free-text box, to put those draft answers to the user: they correct what is wrong and add what cannot be read off the tree (who it is for, what it must never do, decisions already settled). Do not ask what the tree already answers.\n" +
+		"2. Use `ask_user` ONCE, with one entry in `questions` per point to settle, and your draft answers in `intro`. Where the tree contradicts itself (the README against the code, two configs), ask a pick-one with `options` naming each side and `allow_text`. Last, one open text question for what cannot be read off the tree (who it is for, what it must never do, decisions already settled). Do not ask what the tree already answers.\n" +
 		"3. Compose the whole file, write it in ONE `write_file` call, and stop. It is prose, not code: there is nothing to verify, so do not read it back, count its lines, grep it for words you were told to avoid, or edit it into shape a line at a time. Short enough to read in a minute, and you are the judge of that.\n" +
 		"4. It holds ONLY what stays true between sessions: purpose, stack, layout, the build and test commands, standing constraints. NO task list, NO status, NO roadmap, NO \"currently working on\". A line that expires is worse than no line, because the next session believes it.\n" +
 		"5. Name no command you have not run: a build or test line goes in only once it worked.\n" +
