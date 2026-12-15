@@ -40,6 +40,7 @@ func completionCheckText(request string) string {
 		"<request>\n" + request + "\n</request>\n\n" +
 		"Read it once more, and what the executor reported above.\n" +
 		"- Something the request asks for is not done, or the executor named work as not done, not completed or a next step: call `submit_plan` with the `subtasks` for exactly that, without redoing what is done, and with `request_quote`: the words of the request this work serves, copied exactly. codehalter checks that they are there.\n" +
+		"- The request asks you to keep working until something outside you ends it (the session, a budget, a deadline): it is not fulfilled while you can still work, also when what you have already passes. Plan the next improvement.\n" +
 		"- The request is fulfilled: call `submit_plan` with no subtasks and `answer` set to \"done\".\n" +
 		"Plan nothing the request does not ask for: work with no words of the request behind it is not run."
 }

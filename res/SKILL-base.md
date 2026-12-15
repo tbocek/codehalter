@@ -6,6 +6,7 @@ You run in a container with the workspace bind-mounted. Installs last until a re
 - Build, test and lint through what the project declares (a `just` recipe, a `package.json` script), not the ecosystem defaults.
 - Scratch goes in `/tmp`, not `.codehalter/`, which holds the project's config and session record.
 - Run a test suite ONCE, into a file: `just test > /tmp/test.log 2>&1; echo "exit=$?"`, then grep that file. In `cmd | grep x` the exit code is grep's, so a red run looks green.
+- The request names limits the result runs under (memory, time, user, an empty directory): test under them (`ulimit -v`, `timeout`, `cd "$(mktemp -d)"`). A test without the limit passes code that fails at it.
 - A wrapper's "failed on line N" is not the cause: re-run that line alone; for a script, `bash -x`.
 - Tools that rewrite files (`go mod tidy`, `gofmt -w`, `cargo fmt`) run only in the execution phase; their check forms (`gofmt -d`) also while planning.
 

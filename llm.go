@@ -22,14 +22,17 @@ import (
 )
 
 // ResponseHeaderTimeout bounds the hang when a network switch breaks the TCP
-// connection. No Client.Timeout: generations stream unbounded until ctx cancel.
+// connection. It is long because a queueing proxy in front of a busy model sends
+// headers only once the request gets a slot: 90s failed whole eval runs with many
+// agents sharing one model. No Client.Timeout: generations stream unbounded until
+// ctx cancel.
 var llmHTTPClient = &http.Client{
 	Transport: &http.Transport{
 		DialContext: (&net.Dialer{
 			Timeout:   30 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
-		ResponseHeaderTimeout: 90 * time.Second,
+		ResponseHeaderTimeout: 20 * time.Minute,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          100,
 		IdleConnTimeout:       90 * time.Second,
