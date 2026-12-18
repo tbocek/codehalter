@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -37,7 +38,7 @@ func (a *agent) foldHistory(ctx context.Context, sess *Session, keepFrom int) bo
 		var note string
 		if prompt := a.loadPromptFile(sess.ID, "SUMMARISE.md"); prompt != "" {
 			// Paste mode, never prefix-extension: the context already overflowed.
-			if conn, _ := a.connForBackgroundLLM(); conn != nil {
+			if conn := a.connForBackgroundLLM(); conn != nil {
 				note = a.summariseSlice(ctx, sess, conn, prompt, inFlightCompleted)
 			}
 		}
@@ -97,7 +98,7 @@ func (a *agent) scheduleSummaryFold(sess *Session, summary string) {
 		return
 	}
 	prompt := a.loadPromptFile(sess.ID, "RESUMMARISE.md")
-	conn, _ := a.connForBackgroundLLM()
+	conn := a.connForBackgroundLLM()
 	if prompt == "" || conn == nil {
 		return
 	}
@@ -105,7 +106,7 @@ func (a *agent) scheduleSummaryFold(sess *Session, summary string) {
 		// Longer than a turn note's: 16 KB in, thousands of tokens out, nothing waiting.
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
-		out, _, _, err := a.llmStream(ctx, sess.ID, conn.withThinkingDisabled(), []llmMessage{{
+		out, _, _, err := a.llmStream(ctx, sess.ID, conn, []llmMessage{{
 			Role: "user", Content: prompt + "\n\n" + clipBytes(summary, maxLLMInputBytes),
 		}}, nil, nil, nil, nil)
 		out = strings.TrimSpace(out)
@@ -157,7 +158,7 @@ func (a *agent) backgroundSummarise(sess *Session) {
 	if prompt == "" {
 		return
 	}
-	conn, onMain := a.connForBackgroundLLM()
+	conn := a.connForBackgroundLLM()
 	if conn == nil {
 		return
 	}
@@ -178,30 +179,25 @@ func (a *agent) backgroundSummarise(sess *Session) {
 	// server evaluates only the instruction. Built at enqueue so a queued job still
 	// summarises its own turn; the anchor quote is needed because a turn can hold
 	// synthetic inner user messages.
-	var msgs []llmMessage
-	if onMain {
-		msgs = a.buildLLMContext(sess)
-		instr := prompt + "\n\nThe exchange to summarise is the FINAL turn of the conversation above, nothing before it."
-		for _, m := range turn {
-			if m.Role == "user" && strings.TrimSpace(m.Content) != "" {
-				instr += " That turn began with the user message: \"" + clipBytes(strings.TrimSpace(m.Content), 200) + "\""
-				break
-			}
+	msgs := a.buildLLMContext(sess)
+	instr := prompt + "\n\nThe exchange to summarise is the FINAL turn of the conversation above, nothing before it."
+	for _, m := range turn {
+		if m.Role == "user" && strings.TrimSpace(m.Content) != "" {
+			instr += " That turn began with the user message: \"" + clipBytes(strings.TrimSpace(m.Content), 200) + "\""
+			break
 		}
-		msgs = append(msgs, llmMessage{Role: "user", Content: instr})
 	}
+	msgs = append(msgs, llmMessage{Role: "user", Content: instr})
 	sess.enqueueSummarise(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		// The note is written with reasoning on, like every call: at 35 tokens/s two minutes
+		// held about 4,000 tokens, thought and note together. Past the deadline the turn gets
+		// the fallback note.
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 		defer cancel()
-		var note string
-		if onMain {
-			// Same tools as the foreground, or the prefix diverges (see summariseCall). No
-			// tool_choice "none": Halogen then renders the prompt without the tools and the
-			// whole conversation is re-read. A tool call instead of text gets the fallback note.
-			note = a.summariseCall(ctx, sess, conn, msgs, a.tools.defs(), turn)
-		} else {
-			note = a.summariseSlice(ctx, sess, conn, prompt, turn)
-		}
+		// Same tools as the foreground, or the prefix diverges (see summariseCall). No
+		// tool_choice "none": Halogen then renders the prompt without the tools and the
+		// whole conversation is re-read. A tool call instead of text gets the fallback note.
+		note := a.summariseCall(ctx, sess, conn, msgs, a.tools.defs(), turn)
 		sess.appendShadow(note)
 		// Now, so the note survives a kill in the idle gap before the next save.
 		sess.saveOrLog()
@@ -209,28 +205,14 @@ func (a *agent) backgroundSummarise(sess *Session) {
 }
 
 // tools must be the foreground's full array in prefix-extension mode (the template
-// renders them at the prompt head), nil in paste mode. Reasoning off: it overruns the deadline.
+// renders them at the prompt head), nil in paste mode.
 func (a *agent) summariseCall(ctx context.Context, sess *Session, conn *LLMConnection, msgs []llmMessage, tools []map[string]any, turn []Message) string {
-	out, _, _, err := a.llmStream(ctx, sess.ID, conn.withThinkingDisabled(), msgs, tools, nil, nil, nil)
-	// By endpoint, not Slot: connForBackgroundLLM stamps its llm[0] fallback with Slot 1.
-	dedicated := false
-	a.cfgMu.RLock()
-	if len(a.settings.LLM) > 0 {
-		dedicated = conn.Server != a.settings.LLM[0].Server || conn.Model != a.settings.LLM[0].Model
-	}
-	a.cfgMu.RUnlock()
+	out, _, _, err := a.llmStream(ctx, sess.ID, conn, msgs, tools, nil, nil, nil)
 	if err != nil || strings.TrimSpace(out) == "" {
 		// Warn, not Debug: a fallback note silently degrades every later compaction.
 		slog.Warn("summarise: llm call failed, using raw fallback note", "sid", sess.ID, "server", conn.Server, "err", err)
 		a.logSession(sess.ID, "SUMMARISE", "failed on %s (%s): turn note fell back to a raw transcript: %v", conn.Server, conn.Model, err)
-		if dedicated {
-			// Strikes take the summariser out of rotation in connForBackgroundLLM.
-			a.summaryStrikes.Add(1)
-			a.summaryStruckAt.Store(time.Now().UnixNano())
-		}
 		out = fallbackTurnNote(turn)
-	} else if dedicated {
-		a.summaryStrikes.Store(0)
 	}
 	return attachImageRefs(out, turn)
 }
@@ -409,4 +391,59 @@ func (a *agent) buildLLMContext(sess *Session) []llmMessage {
 	}
 
 	return messages
+}
+
+// Every request sends the whole history again, and a long step is mostly its own
+// transcript: in six 25M to 50M token runs of one task, 99% of the tokens were
+// prompt, at 70k to 150k per call, and a step ran 150 to 190 calls before anything
+// left the context. So a step whose transcript has grown by checkpointTokens is cut
+// back to notes the model writes itself. Only the tail goes: the bytes before the
+// step stay, so a caching server reads the notes and nothing else again.
+var checkpointTokens = 40_000 // a var so tests can lower it
+
+const checkpointPrompt = `[codehalter] This step's transcript is long. It is replaced by your notes now, and you continue the step from the notes alone, so write down what you need. Plain text, NO tool call:
+
+Goal: the step and its check, one line each.
+State: each file that matters and the state it is in (works, or broken and how); the exact commands that build and test.
+Confirmed: what works, with the numbers that matter.
+Failed: each approach you tried that did not work, and why, so you do not try it again.
+Next: the one thing you were about to do.
+
+Exact paths, names and numbers. No code listings: the files hold the code.`
+
+// checkpointStep reports whether it cut the step's transcript; the caller then
+// rebuilds its messages. A reply that is a tool call or empty leaves all as it is.
+func (a *agent) checkpointStep(ctx context.Context, sess *Session, conn *LLMConnection, messages []llmMessage, tools []map[string]any) bool {
+	from, calls, first, last := sess.stepSpan()
+	if from < 0 || first == 0 || last-first < checkpointTokens || last < sess.checkpointNotBefore {
+		return false
+	}
+	// A refused checkpoint is asked again only after the step has grown some more.
+	sess.checkpointNotBefore = last + checkpointTokens/4
+	// The connection, tools and messages of the step itself, so the request is the
+	// cached prompt plus one message. tool_choice is a grammar, not part of the prompt.
+	ask := conn.withBody("max_tokens", 3000)
+	delete(ask.ExtraBody, "tool_choice")
+	ask.cacheLineage = false
+	msgs := append(slices.Clone(messages), llmMessage{Role: "user", Content: checkpointPrompt})
+	notes, toolCalls, _, err := a.llmStream(ctx, sess.ID, ask, msgs, tools, nil, nil, nil)
+	if notes = strings.TrimSpace(notes); err != nil || notes == "" || len(toolCalls) > 0 {
+		a.logSession(sess.ID, "CHECKPOINT", "no notes (err=%v, %d tool calls, %d bytes of text): transcript kept", err, len(toolCalls), len(notes))
+		return false
+	}
+	note := fmt.Sprintf("[codehalter] This step is long, so its first %d tool calls are left out from here on. Your own notes from that point:\n\n%s\n\nContinue the step from these notes. Read a file again when you need its content.", calls, notes)
+	// The notes are the model's word; the check is what the project does right now.
+	if ran, passed, tail := a.runPlanCheck(ctx, sess, "long step"); ran && passed {
+		note += fmt.Sprintf("\n\ncodehalter ran the plan's check `%s` at this point: it PASSES, and this state is saved.", sess.checkCommand())
+	} else if ran {
+		note += fmt.Sprintf("\n\ncodehalter ran the plan's check `%s` at this point: it FAILS. Its output ended:\n%s", sess.checkCommand(), truncate(strings.TrimSpace(tail), 1200))
+	}
+	sess.waitSummarise()
+	if !sess.foldSpan(from, sess.messageCount(), note) {
+		return false
+	}
+	sess.checkpointNotBefore = 0
+	slog.Info("checkpointed a long step", "sid", sess.ID, "calls", calls, "prompt", last, "grown", last-first)
+	a.say(ctx, sess.ID, fmt.Sprintf("\n🗜 Step at %d calls: its transcript is replaced by the model's own notes.\n", calls))
+	return true
 }

@@ -349,84 +349,6 @@ func TestPlanPreambleIsNotAnAnswer(t *testing.T) {
 	}
 }
 
-// Via the closed-think prefill on the wire; the stored turn is the prompt and nothing else.
-func TestExecutePhaseTurnsReasoningOff(t *testing.T) {
-	mock := newMockLLM(t, sseToolCall("r1", respondToolName, `{"message":"done"}`))
-	defer mock.Close()
-
-	a, s := newTestAgent(t)
-	a.settings = Settings{LLM: []LLMConnection{{Server: mock.ts.URL, Model: "m"}}}
-
-	out := a.runExecutePhase(context.Background(), s.ID, subtask{Description: "do the thing"}, 0, 1)
-	if out.Reason != "" {
-		t.Fatalf("executor error: %s", out.Reason)
-	}
-
-	body := mock.request(0)
-	if body["continue_final_message"] != true || body["add_generation_prompt"] != false {
-		t.Errorf("execute call did not ask the server to continue a prefill: "+
-			"continue_final_message=%v add_generation_prompt=%v",
-			body["continue_final_message"], body["add_generation_prompt"])
-	}
-	if _, set := body["chat_template_kwargs"]; set {
-		t.Errorf("execute re-rendered the prompt instead of appending: %v", body["chat_template_kwargs"])
-	}
-	// Not forced: a forced call is named before the model weighs what it was told.
-	if body["tool_choice"] != "auto" {
-		t.Errorf("execute call tool_choice = %v, want auto", body["tool_choice"])
-	}
-	sent, _ := body["messages"].([]any)
-	if len(sent) == 0 {
-		t.Fatal("no messages on the wire")
-	}
-	last, _ := sent[len(sent)-1].(map[string]any)
-	if last["role"] != "assistant" || last["content"] != noThinkPrefillContent {
-		t.Errorf("last wire message = %v, want the assistant prefill %q", last, noThinkPrefillContent)
-	}
-
-	var stored []string
-	for _, m := range s.Messages {
-		if m.Role == "user" {
-			stored = append(stored, m.Content)
-		}
-	}
-	if len(stored) != 1 {
-		t.Fatalf("want exactly the subtask prompt stored, got %d user turns: %q", len(stored), stored)
-	}
-	if !strings.HasSuffix(stored[0], "do the thing\n") {
-		t.Errorf("stored subtask prompt carries a wire-only suffix: %q", stored[0])
-	}
-}
-
-// A server entry with thinking_off = "enable_thinking" gets reasoning off by the template flag
-// instead of the prefill, read from settings.toml as a user writes it.
-func TestExecutePhaseThinkingOffByFlag(t *testing.T) {
-	mock := newMockLLM(t, sseToolCall("r1", respondToolName, `{"message":"done"}`))
-	defer mock.Close()
-	t.Setenv("HOME", t.TempDir())
-	a, s := newTestAgent(t)
-	writeTree(t, s.Cwd, map[string]string{filepath.Join(sessionDir, "settings.toml"): fmt.Sprintf("[[llm]]\nserver = %q\nmodel = \"m\"\nthinking_off = \"enable_thinking\"\n", mock.ts.URL)})
-	settings, err := loadSettings(s.Cwd)
-	if err != nil {
-		t.Fatal(err)
-	}
-	a.settings = settings
-
-	if out := a.runExecutePhase(context.Background(), s.ID, subtask{Description: "do the thing"}, 0, 1); out.Reason != "" {
-		t.Fatalf("executor error: %s", out.Reason)
-	}
-	body := mock.request(0)
-	kw, _ := body["chat_template_kwargs"].(map[string]any)
-	if _, cont := body["continue_final_message"]; cont || kw["enable_thinking"] != false || body["tool_choice"] != "auto" {
-		t.Errorf("execute call = continue_final_message %v, chat_template_kwargs %v, tool_choice %v; want the flag, no prefill, not forced",
-			body["continue_final_message"], body["chat_template_kwargs"], body["tool_choice"])
-	}
-	sent, _ := body["messages"].([]any)
-	if last, _ := sent[len(sent)-1].(map[string]any); last["role"] == "assistant" {
-		t.Errorf("the prefill went out anyway: %v", last)
-	}
-}
-
 func TestToolLoopRecordsToolUses(t *testing.T) {
 	const testToolName = "test_echo_tool_9d7f"
 	echo := fakeTool(testToolName, func(args string) (string, bool) {
@@ -663,7 +585,7 @@ func TestToolLoopEndsAReadOnlyStreak(t *testing.T) {
 	mock := newMockLLM(t, resp...)
 	defer mock.Close()
 	a.settings = Settings{LLM: []LLMConnection{{Server: mock.ts.URL, Model: "m",
-		ParamsExecute: map[string]any{"temperature": 0.3}, ParamsThinking: map[string]any{"temperature": 1.0}}}}
+		Params: map[string]any{"temperature": 1.0}}}}
 
 	_, err := a.runToolLoopSeeded(context.Background(), s.ID, a.connFor("execute"),
 		[]llmMessage{{Role: "user", Content: "go"}}, phasePolicy{terminals: map[string]bool{respondToolName: true}}, "execute", true, 0)
@@ -676,10 +598,6 @@ func TestToolLoopEndsAReadOnlyStreak(t *testing.T) {
 	next := mock.request(readStreakEscalate)
 	if fmt.Sprint(next["messages"]) == "" || !strings.Contains(fmt.Sprint(next["messages"]), "You have read for 20 calls") {
 		t.Error("the call after the escalate threshold carries no nudge")
-	}
-	if next["temperature"] != 1.0 || mock.request(readStreakEscalate - 1)["temperature"] != 0.3 {
-		t.Errorf("temperature before/after the threshold = %v/%v, want 0.3/1.0 (the thinking sampler)",
-			mock.request(readStreakEscalate - 1)["temperature"], next["temperature"])
 	}
 }
 
@@ -703,10 +621,9 @@ func TestToolLoopRepetitionLadder(t *testing.T) {
 	}))
 	a.settings = Settings{
 		LLM: []LLMConnection{{
-			Server:         mock.ts.URL,
-			Model:          "test-model",
-			ParamsExecute:  map[string]any{"temperature": 0.3},
-			ParamsThinking: map[string]any{"temperature": 1.0},
+			Server: mock.ts.URL,
+			Model:  "test-model",
+			Params: map[string]any{"temperature": 1.0},
 		}},
 	}
 	conn := a.connFor("execute")
@@ -744,22 +661,6 @@ func TestToolLoopRepetitionLadder(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("no repeat-corrective user message found in the stuck rounds")
-	}
-	// The swap fires at the END of round 4 (stuckRounds reaches 3).
-	for i := 0; i < 4; i++ {
-		if temp, _ := mock.request(i)["temperature"].(float64); temp != 0.3 {
-			t.Errorf("request %d temperature: got %v, want 0.3 (pre-escalation)", i, temp)
-		}
-	}
-	for i := 4; i < 6; i++ {
-		if temp, _ := mock.request(i)["temperature"].(float64); temp != 1.0 {
-			t.Errorf("request %d temperature: got %v, want 1.0 (post-escalation)", i, temp)
-		}
-	}
-	for i := 0; i < 6; i++ {
-		if tc := mock.request(i)["tool_choice"]; tc != "required" {
-			t.Errorf("request %d tool_choice: got %v, want required on both sides of the swap", i, tc)
-		}
 	}
 }
 
@@ -833,10 +734,9 @@ func TestToolLoopDoesNotEscalateOnDistinctArgs(t *testing.T) {
 	}))
 	a.settings = Settings{
 		LLM: []LLMConnection{{
-			Server:         mock.ts.URL,
-			Model:          "test-model",
-			ParamsExecute:  map[string]any{"temperature": 0.3},
-			ParamsThinking: map[string]any{"temperature": 1.0},
+			Server: mock.ts.URL,
+			Model:  "test-model",
+			Params: map[string]any{"temperature": 1.0},
 		}},
 	}
 
@@ -861,10 +761,6 @@ func TestToolLoopDoesNotEscalateOnDistinctArgs(t *testing.T) {
 		req := mock.request(i)
 		if req == nil {
 			t.Fatalf("request %d missing", i)
-		}
-		temp, _ := req["temperature"].(float64)
-		if temp != 0.3 {
-			t.Errorf("request %d temperature: got %v, want 0.3 (no escalation expected on distinct args)", i, temp)
 		}
 	}
 }
@@ -2038,28 +1934,25 @@ func TestJobsStoppedBy(t *testing.T) {
 // A gateway that added its own message after the prefill made every executor call come
 // back empty, and the step failed as "executor exited without calling respond". Two empty
 // replies in a row now say what they are; one is a slip the nudge fixes, and prose is the model's.
-func TestEmptyRepliesToThePrefillAreNamed(t *testing.T) {
+func TestEmptyRepliesAreNamed(t *testing.T) {
 	const generic = "executor exited without calling respond"
 	const emptyTwice = "the LLM server returned an empty reply twice in a row: no text and no tool call"
 	done := sseToolCall("r1", respondToolName, `{"message":"done"}`)
 	cases := []struct {
-		name      string
-		noPrefill bool
-		resps     []string
-		reason    string
-		warned    bool
+		name   string
+		resps  []string
+		reason string
 	}{
-		{"empty twice on the prefill", false, []string{sseText(""), sseText("")}, emptyTwice, true},
-		{"empty once, then the call", false, []string{sseText(""), done}, "", false},
-		{"prose twice", false, []string{sseText("I am done."), sseText("Really done.")}, generic, false},
-		{"empty twice without the prefill", true, []string{sseText(""), sseText("")}, emptyTwice, false},
+		{"empty twice", []string{sseText(""), sseText("")}, emptyTwice},
+		{"empty once, then the call", []string{sseText(""), done}, ""},
+		{"prose twice", []string{sseText("I am done."), sseText("Really done.")}, generic},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			mock := newMockLLM(t, c.resps...)
 			defer mock.Close()
 			a, s := newTestAgent(t)
-			a.settings = Settings{LLM: []LLMConnection{{Server: mock.ts.URL, Model: "m", noPrefill: c.noPrefill}}}
+			a.settings = Settings{LLM: []LLMConnection{{Server: mock.ts.URL, Model: "m"}}}
 
 			out := a.runExecutePhase(context.Background(), s.ID, subtask{Description: "do the thing"}, 0, 1)
 			if out.Reason != c.reason {
@@ -2069,37 +1962,7 @@ func TestEmptyRepliesToThePrefillAreNamed(t *testing.T) {
 			if got := mock.callCount(); got != len(c.resps) {
 				t.Errorf("%d LLM calls, want %d", got, len(c.resps))
 			}
-			log, _ := os.ReadFile(sessionPath(s.Cwd, s.ID, "log"))
-			warned := strings.Contains(string(log), "answered two calls in a row with nothing")
-			if warned != c.warned {
-				t.Errorf("prefill warning shown = %v, want %v\n%s", warned, c.warned, log)
-			}
-			if c.warned && !strings.Contains(string(log), `thinking_off = "enable_thinking"`) {
-				t.Errorf("the warning does not name the setting that avoids the prefill:\n%s", log)
-			}
 		})
-	}
-}
-
-// The count restarts on a reply with something in it, and a run of empty replies is reported once.
-func TestPrefillWarningCountsRepliesInARow(t *testing.T) {
-	mock := newMockLLM(t, sseText(""), sseText("ok"), sseText(""), sseText(""), sseText(""))
-	defer mock.Close()
-	a, s := newTestAgent(t)
-	a.settings = Settings{LLM: []LLMConnection{{Server: mock.ts.URL, Model: "m"}}}
-	conn := a.connFor("execute").withThinkingDisabled()
-	warnings := func() int {
-		log, _ := os.ReadFile(sessionPath(s.Cwd, s.ID, "log"))
-		return strings.Count(string(log), "answered two calls in a row with nothing")
-	}
-	for i, want := range []int{0, 0, 0, 1, 1} {
-		if _, _, _, err := a.llmStream(context.Background(), s.ID, conn,
-			[]llmMessage{{Role: "user", Content: "go"}}, nil, nil, nil, nil); err != nil {
-			t.Fatalf("llmStream %d: %v", i, err)
-		}
-		if got := warnings(); got != want {
-			t.Errorf("after reply %d: %d warnings, want %d", i+1, got, want)
-		}
 	}
 }
 
@@ -2180,5 +2043,41 @@ func TestExecuteFailCapIsNamed(t *testing.T) {
 	}
 	if got := mock.callCount(); got != executeFailCap {
 		t.Errorf("%d LLM calls, want %d", got, executeFailCap)
+	}
+}
+
+// Every phase reasons: the executor and the documentation pass go out as the planner
+// does, with the entry's one sampler, nothing appended to the messages and no template
+// switch. So a turn has one prompt rendering, and a server's cache is never asked for two.
+func TestEveryPhaseSendsTheSameRendering(t *testing.T) {
+	a, s, mock := planPhaseAgent(t,
+		sseToolCall("p", submitPlanToolName, `{"clear":true,"subtasks":[{"description":"do the thing"}]}`),
+		sseToolCall("x", "touch", `{}`),
+		sseToolCall("r", respondToolName, `{"message":"done"}`),
+		sseToolCall("c", submitPlanToolName, `{"answer":"done"}`),
+		sseText("nothing to document"))
+	a.settings.LLM[0].Params = map[string]any{"temperature": 1.0}
+	a.tools.add(fakeTool("touch", func(string) (string, bool) {
+		return "ok", os.WriteFile(filepath.Join(s.Cwd, "f.txt"), []byte("x"), 0o644) != nil
+	}))
+	s.AddUser("do the thing")
+	if _, err := a.orchestrate(context.Background(), s.ID); err != nil {
+		t.Fatal(err)
+	}
+	if mock.callCount() < 3 {
+		t.Fatalf("%d model calls, want the plan and the step at least", mock.callCount())
+	}
+	for i := 0; i < mock.callCount(); i++ {
+		req := mock.request(i)
+		if req["temperature"] != 1.0 {
+			t.Errorf("call %d: temperature = %v, want the entry's one sampler (1.0)", i, req["temperature"])
+		}
+		if req["continue_final_message"] != nil || req["chat_template_kwargs"] != nil {
+			t.Errorf("call %d asks for another rendering: continue_final_message=%v chat_template_kwargs=%v", i, req["continue_final_message"], req["chat_template_kwargs"])
+		}
+		msgs := req["messages"].([]any)
+		if last := msgs[len(msgs)-1].(map[string]any); last["role"] == "assistant" && strings.Contains(fmt.Sprint(last["content"]), "</think>") {
+			t.Errorf("call %d ends on a closed think block: %v", i, last)
+		}
 	}
 }

@@ -10,81 +10,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
-
-// Only a `purpose = "summary"` entry takes background work off llm[0]. Slot is the
-// display index: background work on a 2-slot llm[0] shows as llm[1].
-func TestConnForBackgroundLLM(t *testing.T) {
-	for _, c := range []struct {
-		name       string
-		llm        []LLMConnection
-		saturate   int // an entry whose every slot is taken; 0 for none
-		wantServer string
-		wantSlot   int
-		wantOnMain bool
-	}{
-		{
-			name:       "two slots on llm[0]",
-			llm:        []LLMConnection{{Server: "u", Model: "m", Parallel: ptr(2)}},
-			wantServer: "u", wantSlot: 1, wantOnMain: true,
-		},
-		{
-			name:       "one slot on llm[0]",
-			llm:        []LLMConnection{{Server: "u", Model: "m", Parallel: ptr(1)}},
-			wantServer: "u", wantSlot: 0, wantOnMain: true,
-		},
-		{
-			name:       "an undesignated extra entry does not absorb the summariser",
-			llm:        []LLMConnection{{Server: "u0", Model: "m0", Parallel: ptr(1)}, {Server: "u1", Model: "m1", Parallel: ptr(1)}},
-			wantServer: "u0", wantSlot: 0, wantOnMain: true,
-		},
-		{
-			name: "the designated summariser",
-			llm: []LLMConnection{
-				{Server: "u0", Model: "m0", Parallel: ptr(1)},
-				{Server: "u1", Model: "m1", Parallel: ptr(1)},
-				{Server: "u2", Model: "m2", Parallel: ptr(1), Purpose: "summary"},
-			},
-			wantServer: "u2", wantSlot: 2, wantOnMain: false,
-		},
-		{
-			name: "slots number across entries: after a 4-slot llm[0-3] comes llm[4]",
-			llm: []LLMConnection{
-				{Server: "u0", Model: "m0", Parallel: ptr(4)},
-				{Server: "u1", Model: "m1", Parallel: ptr(2), Purpose: "summary"},
-			},
-			wantServer: "u1", wantSlot: 4, wantOnMain: false,
-		},
-		{
-			name: "a saturated summariser falls back rather than queue",
-			llm: []LLMConnection{
-				{Server: "u0", Model: "m0", Parallel: ptr(1)},
-				{Server: "u2", Model: "m2", Parallel: ptr(1), Purpose: "summary"},
-			},
-			saturate:   1,
-			wantServer: "u0", wantSlot: 0, wantOnMain: true,
-		},
-		{
-			name:       "purpose on llm[0] is no purpose",
-			llm:        []LLMConnection{{Server: "u", Model: "m", Parallel: ptr(2), Purpose: "summary"}},
-			wantServer: "u", wantSlot: 1, wantOnMain: true,
-		},
-	} {
-		a := &agent{settings: Settings{LLM: c.llm}}
-		a.buildConnSems()
-		if c.saturate > 0 {
-			a.connSems[c.saturate] <- struct{}{}
-		}
-		bg, onMain := a.connForBackgroundLLM()
-		if bg == nil || bg.Server != c.wantServer || bg.Slot != c.wantSlot || onMain != c.wantOnMain {
-			t.Errorf("%s: got %+v onMain=%v, want %s slot %d onMain=%v", c.name, bg, onMain, c.wantServer, c.wantSlot, c.wantOnMain)
-		}
-	}
-}
 
 // An in-flight llmStream releases on the channel it acquired, so an unchanged
 // reload must not swap it.
@@ -145,7 +78,7 @@ func TestCfgConcurrentReloadAndRead(t *testing.T) {
 				case <-stop:
 					return
 				default:
-					_, _ = a.connForBackgroundLLM()
+					_ = a.connForBackgroundLLM()
 					_ = a.connFor("execute")
 				}
 			}
@@ -304,52 +237,11 @@ func TestThinkingOn(t *testing.T) {
 		{"empty kwargs", map[string]any{"chat_template_kwargs": map[string]any{}}, true},
 		{"enabled", map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": true}}, true},
 		{"disabled", map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": false}}, false},
-		{"prefill continued", map[string]any{"continue_final_message": true}, false},
-		{"prefill, kwargs say on", map[string]any{
-			"continue_final_message": true,
-			"chat_template_kwargs":   map[string]any{"preserve_thinking": true},
-		}, false},
 	}
 	for _, c := range cases {
 		if got := thinkingOn(c.body); got != c.want {
 			t.Errorf("%s: thinkingOn=%v, want %v", c.name, got, c.want)
 		}
-	}
-}
-
-// Earlier messages and the caller's slice stay untouched: an append keeps the prefix cache.
-func TestPrefillIsAppendedNotRendered(t *testing.T) {
-	mock := newMockLLM(t, sseText("done"))
-	defer mock.Close()
-	a, sess := newTestAgent(t)
-
-	conn := mock.conn("test").withThinkingDisabled()
-	msgs := []llmMessage{{Role: "user", Content: "hi"}}
-	if _, _, _, err := a.llmStream(context.Background(), sess.ID, conn, msgs, nil, nil, nil, nil); err != nil {
-		t.Fatalf("llmStream: %v", err)
-	}
-	if len(msgs) != 1 {
-		t.Errorf("llmStream mutated the caller's messages: %+v", msgs)
-	}
-	body := mock.request(0)
-	if body["add_generation_prompt"] != false || body["continue_final_message"] != true {
-		t.Errorf("continuation flags missing: add_generation_prompt=%v continue_final_message=%v",
-			body["add_generation_prompt"], body["continue_final_message"])
-	}
-	if _, set := body["chat_template_kwargs"]; set {
-		t.Errorf("the retry re-rendered the prompt instead of appending: %v", body["chat_template_kwargs"])
-	}
-	sent, _ := body["messages"].([]any)
-	if len(sent) != 2 {
-		t.Fatalf("messages: got %d, want the original plus the prefill: %v", len(sent), sent)
-	}
-	first, _ := sent[0].(map[string]any)
-	if first["role"] != "user" || first["content"] != "hi" {
-		t.Errorf("the original message changed: %v", first)
-	}
-	last, _ := sent[1].(map[string]any)
-	if last["role"] != "assistant" || last["content"] != noThinkPrefillContent {
-		t.Errorf("prefill: got %v, want an assistant %q", last, noThinkPrefillContent)
 	}
 }
 
@@ -416,8 +308,12 @@ func TestWarnsWhenServerIgnoresThinkingOff(t *testing.T) {
 		mock := newMockLLM(t, body)
 		defer mock.Close()
 		a, s := newTestAgent(t)
-		a.settings = Settings{LLM: []LLMConnection{{Server: mock.ts.URL, Model: "m",
-			ParamsExecute: map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": false}}}}}
+		// "execute" stands for an entry whose own params turn reasoning off; "thinking" for one that does not.
+		entry := LLMConnection{Server: mock.ts.URL, Model: "m"}
+		if role == "execute" {
+			entry.Params = map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": false}}
+		}
+		a.settings = Settings{LLM: []LLMConnection{entry}}
 		conn := a.connFor(role)
 		if conn == nil {
 			t.Fatalf("connFor(%s) returned nil", role)
@@ -451,7 +347,7 @@ func TestRejectedChatTemplateKwargsNamesTheSetting(t *testing.T) {
 
 	a, s := newTestAgent(t)
 	a.settings = Settings{LLM: []LLMConnection{{Server: ts.URL, Model: "gpt-x",
-		ParamsExecute: map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": false}}}}}
+		Params: map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": false}}}}}
 	conn := a.connFor("execute")
 	if conn == nil {
 		t.Fatal("connFor returned nil")
@@ -461,7 +357,7 @@ func TestRejectedChatTemplateKwargsNamesTheSetting(t *testing.T) {
 	if err == nil {
 		t.Fatal("a 400 should be an error")
 	}
-	if !strings.Contains(err.Error(), "params_execute") {
+	if !strings.Contains(err.Error(), "Remove it from params") {
 		t.Errorf("rejection error does not say where the field came from:\n%v", err)
 	}
 }
@@ -581,153 +477,6 @@ func TestLLMStreamSurfacesInStreamError(t *testing.T) {
 	}
 }
 
-// Unreachable at the probe, or struck out until summaryCooldown: back to llm[0].
-func TestBackgroundSkipsDeadSummariser(t *testing.T) {
-	newAgent := func() *agent {
-		a := &agent{settings: Settings{LLM: []LLMConnection{
-			{Server: "u0", Model: "m0", Parallel: ptr(1)},
-			{Server: "sum", Model: "ms", Parallel: ptr(1), Purpose: "summary"},
-		}}}
-		a.buildConnSems()
-		return a
-	}
-	wantSummariser := func(t *testing.T, a *agent, why string) {
-		t.Helper()
-		if bg, onMain := a.connForBackgroundLLM(); bg == nil || bg.Server != "sum" || onMain {
-			t.Fatalf("%s: got %+v onMain=%v, want the summariser at sum", why, bg, onMain)
-		}
-	}
-	wantMain := func(t *testing.T, a *agent, why string) {
-		t.Helper()
-		if bg, onMain := a.connForBackgroundLLM(); bg == nil || bg.Server != "u0" || !onMain {
-			t.Fatalf("%s: got %+v onMain=%v, want llm[0] at u0 with onMain", why, bg, onMain)
-		}
-	}
-
-	// No probe result yet (nil map) is not evidence of a dead server.
-	wantSummariser(t, newAgent(), "unprobed")
-
-	a := newAgent()
-	a.connProbe = map[string]probeResult{"sum\x00ms": {Reachable: true}}
-	wantSummariser(t, a, "probe says reachable")
-
-	a = newAgent()
-	a.connProbe = map[string]probeResult{"sum\x00ms": {Reachable: false}}
-	wantMain(t, a, "probe says unreachable")
-
-	a = newAgent()
-	a.connProbe = map[string]probeResult{"sum\x00ms": {Reachable: true, ModelKnown: true, AvailableModels: []string{"other"}}}
-	wantMain(t, a, "model missing from /v1/models")
-
-	a = newAgent()
-	a.connProbe = map[string]probeResult{"sum\x00ms": {Reachable: true, ModelKnown: true, ModelLoaded: true}}
-	wantSummariser(t, a, "model listed")
-
-	// A probe result for some OTHER endpoint must not take this one out.
-	a = newAgent()
-	a.connProbe = map[string]probeResult{"elsewhere\x00mx": {Reachable: false}}
-	wantSummariser(t, a, "unrelated unreachable endpoint")
-
-	a = newAgent()
-	a.summaryStrikes.Store(summaryMaxStrikes)
-	a.summaryStruckAt.Store(time.Now().UnixNano())
-	wantMain(t, a, "struck out")
-
-	// Struck out is not forever: after the cooldown it gets another call.
-	a = newAgent()
-	a.summaryStrikes.Store(summaryMaxStrikes)
-	a.summaryStruckAt.Store(time.Now().Add(-summaryCooldown - time.Second).UnixNano())
-	wantSummariser(t, a, "cooldown over")
-
-	a = newAgent()
-	a.summaryStrikes.Store(summaryMaxStrikes - 1)
-	wantSummariser(t, a, "one strike short")
-}
-
-// Halogen: the refused continuation is retried with the forced tool choice alone,
-// and the entry remembers, so a later call that forces nothing uses enable_thinking.
-func TestLLMStreamDropsPrefillWhenRejected(t *testing.T) {
-	var mu sync.Mutex
-	var reqs []map[string]any
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.NotFound(w, r)
-			return
-		}
-		var body map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Errorf("decode: %v", err)
-		}
-		mu.Lock()
-		reqs = append(reqs, body)
-		mu.Unlock()
-		// Like Halogen: the prefill shape is refused every time, not just once.
-		if body["continue_final_message"] == true {
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error":{"message":"continue_final_message cannot be combined with a forced tool choice: one resumes the assistant turn already in the history, the other starts a new call","type":"invalid_request_error"}}`))
-			return
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = w.Write([]byte(sseText("ok")))
-	}))
-	defer ts.Close()
-
-	a := &agent{settings: Settings{LLM: []LLMConnection{{Server: ts.URL, Model: "m"}}}}
-	conn := a.settings.ConnAt(0, "execute").withThinkingDisabled().withBody("tool_choice", "required")
-	msgs := []llmMessage{{Role: "user", Content: "go"}}
-	if _, _, _, err := a.llmStream(context.Background(), "", conn, msgs, nil, nil, nil, nil); err != nil {
-		t.Fatalf("llmStream: %v", err)
-	}
-	if len(reqs) != 2 {
-		t.Fatalf("calls = %d, want the rejected one and the retry", len(reqs))
-	}
-	first, retry := reqs[0], reqs[1]
-	if first["continue_final_message"] != true || first["add_generation_prompt"] != false {
-		t.Errorf("first call did not carry the prefill shape: %v", first)
-	}
-	if _, has := retry["continue_final_message"]; has {
-		t.Error("the retry still carried continue_final_message")
-	}
-	if retry["tool_choice"] != "required" {
-		t.Errorf("the retry lost tool_choice: %v", retry["tool_choice"])
-	}
-	if _, has := retry["chat_template_kwargs"]; has {
-		t.Error("the retry added a thinking flag beside a forced choice, a third rendering")
-	}
-	if msgsOut := retry["messages"].([]any); len(msgsOut) != len(msgs) {
-		t.Errorf("the retry still carried the prefill message: %d messages", len(msgsOut))
-	}
-
-	// Every copy must know, even one taken from the original pointer before the 400.
-	for name, c := range map[string]*LLMConnection{"the reused connection": conn, "a fresh copy of the original": conn.withBody("max_tokens", 1)} {
-		before := len(reqs)
-		if _, _, _, err := a.llmStream(context.Background(), "", c, msgs, nil, nil, nil, nil); err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		if len(reqs) != before+1 {
-			t.Fatalf("%s: %d requests, want 1 (must skip the prefill without a refusal)", name, len(reqs)-before)
-		}
-		if _, has := reqs[len(reqs)-1]["continue_final_message"]; has {
-			t.Errorf("%s sent the prefill again", name)
-		}
-	}
-
-	// Remembered on the entry: a call that forces nothing now uses the flag.
-	next := a.settings.ConnAt(0, "thinking").withThinkingDisabled()
-	req := buildChatRequest(next, msgs, nil)
-	if _, has := req["continue_final_message"]; has {
-		t.Error("the entry did not remember the rejection")
-	}
-	if kw, _ := req["chat_template_kwargs"].(map[string]any); kw["enable_thinking"] != false {
-		t.Errorf("a call that forces nothing must use enable_thinking=false here, got %v", req["chat_template_kwargs"])
-	}
-	// And thinking ON stays exactly what it was: no flag, no continuation.
-	on := buildChatRequest(a.settings.ConnAt(0, "thinking"), msgs, nil)
-	if _, has := on["chat_template_kwargs"]; has {
-		t.Errorf("a thinking-on call grew a flag: %v", on["chat_template_kwargs"])
-	}
-}
-
 func TestRequestLogDelta(t *testing.T) {
 	first := []byte(`{"max_tokens":8192,"messages":[{"role":"user","content":"hi"}]}`)
 	if got := requestLogDelta(nil, first); got != string(first) {
@@ -747,12 +496,10 @@ func TestRequestLogDelta(t *testing.T) {
 }
 
 // Every foreground call reports its context use and speeds at once: a /spec loop is one
-// turn that runs for hours, and the status line showed a number from before it. A summary
-// runs on its own server and reports nothing.
+// turn that runs for hours, and the status line showed a number from before it.
 func TestEveryCallReportsUsageAndSpeeds(t *testing.T) {
 	a, s, br, _ := elicitingAgent(t)
 	a.mainSlotTokens.Store(262144)
-	a.recordStreamStats(s.ID, "llm[1]", &LLMConnection{Purpose: "summary"}, &streamResult{promptTokens: 9000, completionTokens: 500, evaluatedTokens: 9000, cachedTokens: 0, serverPromptMs: 3000, serverGenMs: 10000})
 	a.recordStreamStats(s.ID, "llm[0]", &LLMConnection{}, &streamResult{promptTokens: 50000, completionTokens: 1020, evaluatedTokens: 1624, cachedTokens: 48376, serverPromptMs: 2000, serverGenMs: 20000})
 	got := make(chan string, 1)
 	go func() {
@@ -795,5 +542,47 @@ func TestSlotLabel(t *testing.T) {
 	}
 	if want := "llm[0-3] llm[4] llm[5-6]"; strings.Join(got, " ") != want {
 		t.Errorf("labels = %v, want %s", got, want)
+	}
+}
+
+// Background work (turn notes, summary folds) runs on the session's own entry, so it
+// extends the cached conversation. Slot is the display index: on an entry with two or
+// more slots it shows as llm[1].
+func TestBackgroundWorkRunsOnTheOneEntry(t *testing.T) {
+	for _, c := range []struct {
+		parallel, wantSlot int
+	}{{1, 0}, {2, 1}, {4, 1}} {
+		a := &agent{settings: Settings{LLM: []LLMConnection{{Server: "u", Model: "m", Parallel: ptr(c.parallel)}}}}
+		a.buildConnSems()
+		if bg := a.connForBackgroundLLM(); bg == nil || bg.Server != "u" || bg.Slot != c.wantSlot {
+			t.Errorf("parallel=%d: got %+v, want server u slot %d", c.parallel, bg, c.wantSlot)
+		}
+	}
+}
+
+// A settings file with further [[llm]] entries still loads: only the first is used, and
+// the count of the rest is kept for the start-up notice.
+func TestOnlyTheFirstLLMEntryIsUsed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.toml")
+	cfg := "[[llm]]\nserver = \"http://a\"\nmodel = \"m\"\nparams = { temperature = 1.0 }\nparams_thinking = { temperature = 0.9 }\nparams_execute = { temperature = 0.7 }\nthinking_off = \"enable_thinking\"\n\n" +
+		"[[llm]]\nserver = \"http://b\"\nmodel = \"s\"\npurpose = \"summary\"\nparams_execute = { temperature = 0.7 }\n"
+	if err := os.WriteFile(path, []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := decodeSettings(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The keys of an older file are named for the start-up banner, not read.
+	if want := []string{"params_execute", "params_thinking", "purpose", "thinking_off"}; !slices.Equal(s.retired, want) {
+		t.Errorf("retired keys = %v, want %v", s.retired, want)
+	}
+	if len(s.LLM) != 1 || s.LLM[0].Server != "http://a" || s.ignoredLLM != 1 {
+		t.Fatalf("got %d entries (first %q), %d ignored; want the first entry alone and 1 ignored", len(s.LLM), s.LLM[0].Server, s.ignoredLLM)
+	}
+	for _, role := range []string{"thinking", "execute"} {
+		if got := s.ConnAt(0, role).ExtraBody["temperature"]; got != 1.0 {
+			t.Errorf("%s: temperature = %v, want the entry's one sampler (1.0)", role, got)
+		}
 	}
 }

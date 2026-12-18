@@ -392,28 +392,19 @@ func (a *agent) probeAllLLMs(ctx context.Context) {
 	}
 }
 
-func connPurpose(conns []LLMConnection, probes map[string]probeResult, i int) string {
-	// An unprobed entry (absent from probes) counts as live, matching connForBackgroundLLM.
-	hasSummariser := slices.ContainsFunc(conns[1:], func(c LLMConnection) bool {
-		p, ok := probes[c.Server+"\x00"+c.Model]
-		return strings.EqualFold(c.Purpose, purposeSummary) && (!ok || p.usable())
-	})
-	switch {
-	case i == 0 && hasSummariser:
-		return "the session (planning, execution, documentation)"
-	case i == 0:
-		return "the session (planning, execution, documentation) and the background summariser"
-	case strings.EqualFold(conns[i].Purpose, purposeSummary):
-		return "background work (the summariser, side questions), off the session's cache"
-	default:
-		return "unused: nothing routes here (purpose = \"summary\" would host the summariser)"
+func connPurpose(i int) string {
+	if i == 0 {
+		return "the session (planning, execution, documentation) and its background notes"
 	}
+	return "unused: codehalter runs everything on the first [[llm]] entry"
 }
 
 func (a *agent) renderLLMStatus() string {
 	a.cfgMu.RLock()
 	conns := slices.Clone(a.settings.LLM)
 	path := a.settings.path
+	ignored := a.settings.ignoredLLM
+	retired := slices.Clone(a.settings.retired)
 	probes := a.connProbe
 	slotWhy := a.mainSlotWhy
 	a.cfgMu.RUnlock()
@@ -424,6 +415,14 @@ func (a *agent) renderLLMStatus() string {
 		return fmt.Sprintf("🟡 LLM: %s still has the placeholder model \"your-model-id\". Edit it with your real url and model, then click Retry below.\n\n", path)
 	}
 	var b strings.Builder
+	if ignored > 0 {
+		fmt.Fprintf(&b, "❕ %d further [[llm]] entr%s in %s ignored: codehalter runs everything, the background notes too, on the first one. A `purpose = \"summary\"` entry can be deleted.\n\n",
+			ignored, map[bool]string{true: "y is", false: "ies are"}[ignored == 1], path)
+	}
+	if len(retired) > 0 {
+		fmt.Fprintf(&b, "❕ %s still has settings that are no longer read: `%s`. Every call reasons and is sent with the entry's one `params` table; "+
+			"if the sampler was in `params_thinking`, rename that line to `params`.\n\n", path, strings.Join(retired, "`, `"))
+	}
 	firstReachable := -1
 	for i := range conns {
 		c := conns[i]
@@ -448,15 +447,7 @@ func (a *agent) renderLLMStatus() string {
 			}
 			continue
 		}
-		fmt.Fprintf(&b, "✅ %s: %s @ %s (parallel=%d) · %s\n\n", label, c.Model, c.Server, c.parallelCap(), connPurpose(conns, probes, i))
-		// Roles differing in non-sampler params get two renderings, so every phase switch re-reads
-		// what the other role appended; the rewind detector only notices after the tokens are spent.
-		if think, exec := renderKey(c.paramsFor("thinking")), renderKey(c.paramsFor("execute")); think != exec {
-			fmt.Fprintf(&b, "❕ %s: the two roles ask for different renderings: `params_thinking` %s vs `params_execute` %s. "+
-				"Anything that is not a sampler is an argument to the chat template, so every plan ↔ execute switch re-evaluates "+
-				"whatever the other role appended in between. Make them agree, or keep the split deliberately if you have priced it.\n\n",
-				label, orElse(think, "(none)"), orElse(exec, "(none)"))
-		}
+		fmt.Fprintf(&b, "✅ %s: %s @ %s (parallel=%d) · %s\n\n", label, c.Model, c.Server, c.parallelCap(), connPurpose(i))
 		if firstReachable < 0 {
 			firstReachable = i
 		}

@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -14,8 +15,6 @@ import (
 // defaultMaxTokens bounds a completion that loops within one round trip, which the
 // tool-loop iteration cap cannot.
 const defaultMaxTokens = 8192
-
-const purposeSummary = "summary"
 
 type Settings struct {
 	// LLM[0] runs the foreground session and its KV cache holds the conversation, so
@@ -29,6 +28,10 @@ type Settings struct {
 	UpdateCheck *bool `toml:"update_check,omitempty"`
 
 	path string
+	// ignoredLLM counts the [[llm]] entries after the first, which nothing uses.
+	ignoredLLM int
+	// retired names the keys of an older file that are no longer read (see retiredLLMKeys).
+	retired []string
 }
 
 // Per-role sampler params share one prefix cache because samplers never enter the KV cache key.
@@ -38,26 +41,18 @@ type LLMConnection struct {
 	APIKey string `toml:"api_key,omitempty"`
 	Model  string `toml:"model"`
 	Tag    string `toml:"tag,omitempty"`
-	// Purpose "summary" routes the summariser here. Named, not inferred, so with two
-	// extras it does not land on whichever happens to be idle.
-	Purpose string `toml:"purpose,omitempty"`
 
 	// Parallel is held per LLM call, not during tool dispatch; probeAllLLMs fills it from
 	// llama.cpp total_slots when unset.
-	Parallel       *int           `toml:"parallel,omitempty"`
-	Params         map[string]any `toml:"params,omitempty"`
-	ParamsThinking map[string]any `toml:"params_thinking,omitempty"`
-	ParamsExecute  map[string]any `toml:"params_execute,omitempty"`
+	Parallel *int `toml:"parallel,omitempty"`
+	// Params is the one sampler table: every call reasons and is sent with it, whatever
+	// the phase, so a turn has one prompt rendering.
+	Params map[string]any `toml:"params,omitempty"`
 
 	// ContextSize overrides probing; required for backends without llama.cpp-style discovery.
 	ContextSize *int `toml:"context_size,omitempty"`
 	// ImageSupport nil means probe via /props or /v1/models launch args.
 	ImageSupport *bool `toml:"image_support,omitempty"`
-	// ThinkingOff is how the execute role turns reasoning off: "prefill" (the default) continues
-	// a closed think block, "enable_thinking" sends chat_template_kwargs.enable_thinking=false.
-	// Halogen takes the prefill but resumes its cache only from its last checkpoint after one, so
-	// each executor call re-read a median 5,360 tokens there; with enable_thinking 106 to 306.
-	ThinkingOff string `toml:"thinking_off,omitempty"`
 
 	// ExtraBody is the role-resolved params, set at runtime by ConnAt.
 	ExtraBody map[string]any `toml:"-"`
@@ -66,15 +61,6 @@ type LLMConnection struct {
 	// entry with parallel=4 is llm[0] to llm[3], foreground llm[0] and background llm[1],
 	// and the second entry starts at llm[4]. llama.cpp picks the real KV slot.
 	Slot int `toml:"-"`
-
-	// noThinkPrefill disables reasoning by appending a closed think block: changing
-	// chat_template_kwargs would re-render the conversation and re-prefill from zero.
-	noThinkPrefill bool
-
-	// noPrefill marks a server (Halogen) that 400s on continuation prefill with a forced
-	// tool_choice. Set by llmStream on the first such 400 for the process lifetime; thinking
-	// off then uses the server's own mechanism, at the cost of a separate cache per role.
-	noPrefill bool
 
 	// noTurnStats keeps a warm call's prefill out of the stats of a turn started meanwhile.
 	noTurnStats bool
@@ -111,20 +97,6 @@ func renderKey(extra map[string]any) string {
 		return ""
 	}
 	return string(b)
-}
-
-func (c *LLMConnection) paramsFor(role string) map[string]any {
-	switch role {
-	case "thinking":
-		if len(c.ParamsThinking) > 0 {
-			return c.ParamsThinking
-		}
-	case "execute":
-		if len(c.ParamsExecute) > 0 {
-			return c.ParamsExecute
-		}
-	}
-	return c.Params
 }
 
 func (c *LLMConnection) endpoint(path string) string {
@@ -215,6 +187,13 @@ func loadGlobalSettings() (Settings, error) {
 	return decodeSettings(globalPath)
 }
 
+// retiredLLMKeys are [[llm]] keys from before every phase reasoned on one sampler: the
+// two role tables, the ways to turn reasoning off, and the summary server's mark. A file
+// that still has them loads, and the start-up banner names them.
+var retiredLLMKeys = map[string]bool{
+	"params_thinking": true, "params_execute": true, "thinking_off": true, "execute_thinking": true, "purpose": true,
+}
+
 func decodeSettings(path string) (Settings, error) {
 	var s Settings
 	md, err := toml.DecodeFile(path, &s)
@@ -224,19 +203,24 @@ func decodeSettings(path string) (Settings, error) {
 	// BurntSushi silently drops unknown keys, so a typo like `url` would otherwise
 	// surface much later as an opaque probe error.
 	for _, key := range md.Undecoded() {
+		if name := key[len(key)-1]; retiredLLMKeys[name] {
+			if !slices.Contains(s.retired, name) {
+				s.retired = append(s.retired, name)
+			}
+			continue
+		}
 		slog.Warn("unknown settings key (ignored, check for a typo)", "key", key.String(), "file", path)
 	}
-	for i := range s.LLM {
-		if p := s.LLM[i].Purpose; p != "" && !strings.EqualFold(p, purposeSummary) {
-			slog.Warn("unknown llm purpose (ignored, the only valid value is \"summary\")", "purpose", p, "llm", i, "file", path)
-		}
-		switch strings.ToLower(strings.TrimSpace(s.LLM[i].ThinkingOff)) {
-		case "", "prefill":
-		case "enable_thinking":
-			s.LLM[i].noPrefill = true
-		default:
-			slog.Warn("unknown llm thinking_off (ignored, valid are \"prefill\" and \"enable_thinking\")", "thinking_off", s.LLM[i].ThinkingOff, "llm", i, "file", path)
-		}
+	if len(s.retired) > 0 {
+		slices.Sort(s.retired)
+		slog.Warn("settings keys that are no longer read (ignored): every call uses the entry's params", "keys", s.retired, "file", path)
+	}
+	// One entry runs everything: planning, execution, documentation and the background
+	// notes, all on one cache. Further entries had one use, a server for the summaries.
+	if len(s.LLM) > 1 {
+		slog.Warn("only the first [[llm]] entry is used (the others are ignored): background work runs on it too", "ignored", len(s.LLM)-1, "file", path)
+		s.ignoredLLM = len(s.LLM) - 1
+		s.LLM = s.LLM[:1]
 	}
 	s.path = path
 	return s, nil
@@ -253,7 +237,7 @@ func (s *Settings) ConnAt(idx int, role string) *LLMConnection {
 		return nil
 	}
 	c := s.LLM[idx]
-	c.ExtraBody = c.paramsFor(role)
+	c.ExtraBody = c.Params
 	c.Tag = role
 	c.Slot = s.slotBase(idx)
 	return &c

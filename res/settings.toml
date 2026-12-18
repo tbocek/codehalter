@@ -13,67 +13,35 @@ model = "your-model-id"           # must match /v1/models
 parallel = 1                      # max concurrent calls to this server
 # context_size = 128000           # required for non-llama.cpp backends
 # image_support = true            # for non-llama.cpp vision models
-# SAMPLERS ONLY. The two roles may differ in temperature/top_p/max_tokens
-# freely (samplers never enter the KV cache key), but they must NOT differ in
-# anything the server feeds to its chat template, chat_template_kwargs above
-# all. That field re-renders the whole prompt, so the roles get two different
-# renderings and every plan -> execute switch lands on the wrong one. Measured
-# on one 11.6h session: 35 role switches over 436 calls, one every ~12 calls,
-# server prefill 483 tok/s. Identical renderings: 121748 tokens re-evaluated
-# across all 35 switches (median 1526 each, 97.4% cached), 4.2 min. Those same
-# 35 calls carried 2414262 prompt tokens between them, so re-prefilling each
-# from scratch is 83.3 min. Sum, not 35x the median: the switch prompts are
-# right-skewed (median 55308, mean 68978, max 136803).
+# ONE sampler table per entry. Every phase (plan, execute, document) reasons and
+# is sent with it, so a turn has one connection and one prompt rendering, and the
+# server's prefix cache is extended by every call, never asked for a second
+# rendering. Each call is slower than one without reasoning, but far fewer are
+# needed on hard work, and where the whole context of a call is billed a short
+# thought adds a few percent to it. Four 6-hour runs of one hard task: reasoning
+# in the executor 359 and 364 calls and 18M and 20M tokens, both solved; without
+# it 704 and 890 calls and 43M and 63M tokens, one solved.
 #
-# The one thing worth weighing against that is turning reasoning off for
-# execute. On a thinking model it is large: 71 min of the same session's decode
-# went to execute completions and ~70% of that was reasoning. codehalter already
-# takes that win WITHOUT a second rendering: every execute-role phase appends an
-# already-closed <think></think> for the model to continue, which suppresses
-# reasoning just as completely while leaving every earlier token in place
-# (probed on a 13978-token prompt: the kwargs change came back cached=0, the
-# append cached=13968). So you do not need this:
+# Use the sampler the model's card gives for thinking. For Qwen3 that is
+# temperature 1.0 (0.6 for precise coding), top_p 0.95, top_k 20, no presence
+# penalty; the 0.7 / top_p 0.8 / presence_penalty 1.5 set is for answers without
+# reasoning and does not belong here.
 #
-#   params_execute = { ..., chat_template_kwargs = { enable_thinking = false } }
-#
-# Reach for it only if this model's reasoning delimiters are not
-# <think>/</think>, and then ONLY if this server holds 2+ slots (parallel >= 2),
-# so each rendering keeps its own KV cache and the switch stays cheap. On one
-# slot the 83 min above is more than the ~50 min it saves. Set it on ONE role,
-# never both halfway.
-#   vLLM:      works per request; --reasoning-parser qwen3 also puts reasoning
-#              in reasoning_content instead of inline <think>. Server-wide
-#              equivalent: --default-chat-template-kwargs '{"enable_thinking":false}'.
-#   llama.cpp: needs --jinja, or the fallback template has no enable_thinking.
+# Do not turn reasoning off in this table (chat_template_kwargs =
+# { enable_thinking = false }): codehalter is built and measured with it on.
+# Anything else in chat_template_kwargs is fine and costs nothing, since every
+# call carries the same table. Qwen3.8 reads reasoning_effort =
+# "low"|"medium"|"xhigh" (default xhigh) from it.
+#   llama.cpp: needs --jinja for chat_template_kwargs to be read.
 #   Ollama:    substitutes its own template; per-request kwargs cannot work.
 #   OpenAI:    rejects the field outright (400 unrecognized_keys).
-# codehalter warns once if it goes on the wire and the server reasons anyway.
 #
-# Qwen3.8 also reads reasoning_effort = "low"|"medium"|"xhigh" (default xhigh)
-# from the same table: same rendering cost, same rule.
-#
-# thinking_off = "enable_thinking" turns the closed-think continuation above off for
-# THIS server and sends enable_thinking = false instead. Use it where the server
-# resumes its cache poorly after a continued assistant turn: Halogen (flash-next)
-# took the prefill but restarted each executor call from its last checkpoint, a
-# median 5360 tokens re-read; with the flag 106-306. Under the default effort
-# (xhigh, whose sentence opens the system block only while reasoning is on) the
-# planner and the executor then keep a cache entry each, so a role switch re-reads
-# what the other role added since its last call. Also use it behind a gateway or
-# proxy that adds messages of its own: the continuation only works while the closed
-# block is the LAST message, and a message added after it makes every executor call
-# come back empty. codehalter warns when two such calls in a row do. Default: "prefill".
-# thinking_off = "enable_thinking"
-params_thinking = { temperature = 1.0, top_p = 0.95, top_k = 20, min_p = 0.0, presence_penalty = 0.0, max_tokens = 16384 }
-params_execute = { temperature = 0.6, top_p = 0.95, top_k = 20, min_p = 0.0, presence_penalty = 0.0, max_tokens = 8192 }
+# Older files: params_thinking, params_execute, thinking_off, execute_thinking
+# and purpose are no longer read; codehalter names the ones a file still has at
+# start-up. If the sampler was in params_thinking, rename that line to params.
+params = { temperature = 1.0, top_p = 0.95, top_k = 20, min_p = 0.0, presence_penalty = 0.0, max_tokens = 16384 }
 
-# A second [[llm]] entry with purpose = "summary" moves the per-turn summariser
-# off llm[0]; without it, summarising runs on llm[0] (extending the foreground
-# prefix rather than evicting it).
-# [[llm]]
-# server = "http://other-server:9001"
-# model = "your-larger-model-id"
-# purpose = "summary"             # host the per-turn summariser here
-# parallel = 3
-# params_thinking = { temperature = 1.0, top_p = 0.95, top_k = 20, min_p = 0.0, presence_penalty = 0.0, max_tokens = 16384 }
-# params_execute = { temperature = 0.6, top_p = 0.95, top_k = 20, min_p = 0.0, presence_penalty = 0.0, max_tokens = 8192 }
+# One [[llm]] entry runs everything, the background turn notes too: they resend
+# the cached conversation plus one instruction, beside the foreground when
+# parallel >= 2. Further [[llm]] entries are ignored (codehalter says so at
+# start-up); a purpose = "summary" entry from an older file can be deleted.

@@ -615,7 +615,7 @@ func TestSpecRoundCheckFixesBeforeJudging(t *testing.T) {
 }
 
 // specLoopRig is a git repo holding files, a ledger with every item done that
-// done names, and a scripted main model; its summariser is a mock of its own,
+// done names, and a scripted main model; turn notes are switched off,
 // so each turn's background note does not take a scripted response.
 type specLoopRig struct {
 	h    *terminalHarness
@@ -648,13 +648,11 @@ func newSpecLoopRig(t *testing.T, files map[string]string, done func(id string) 
 	// The pre-turn checks probe the LLM from the settings file: point it at the mock
 	// and mark the probe done, so nothing reaches a real server.
 	t.Setenv("HOME", t.TempDir())
-	var notes []string
-	for range 20 {
-		notes = append(notes, sseText("turn note"))
+	// No turn notes: they run on the one LLM entry and would take replies queued for the turn.
+	if err := os.WriteFile(filepath.Join(sess.Cwd, ".codehalter", "SUMMARISE.md"), nil, 0o644); err != nil {
+		t.Fatal(err)
 	}
-	summariser := newMockLLM(t, notes...)
-	t.Cleanup(summariser.Close)
-	settings := fmt.Sprintf("[[llm]]\nserver = %q\nmodel = \"m\"\n\n[[llm]]\nserver = %q\nmodel = \"s\"\npurpose = \"summary\"\n", mock.ts.URL, summariser.ts.URL)
+	settings := fmt.Sprintf("[[llm]]\nserver = %q\nmodel = \"m\"\n", mock.ts.URL)
 	if err := os.WriteFile(filepath.Join(sess.Cwd, ".codehalter", "settings.toml"), []byte(settings), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -662,10 +660,9 @@ func newSpecLoopRig(t *testing.T, files map[string]string, done func(id string) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.connProbe = map[string]probeResult{mock.ts.URL + "\x00m": {Reachable: true, ModelKnown: true, ModelLoaded: true},
-		summariser.ts.URL + "\x00s": {Reachable: true, ModelKnown: true, ModelLoaded: true}}
+	a.connProbe = map[string]probeResult{mock.ts.URL + "\x00m": {Reachable: true, ModelKnown: true, ModelLoaded: true}}
 	a.cfgMu.Lock()
-	a.setSettings(loaded) // builds the per-server slots the summary is routed by
+	a.setSettings(loaded)
 	a.cfgMu.Unlock()
 	a.mainSlotTokens.Store(100_000)
 	sess.llmHash = hashSettingsFiles(sess.Cwd)

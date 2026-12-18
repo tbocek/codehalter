@@ -101,8 +101,10 @@ type planResult struct {
 	// A /spec round's question: the spec text that comes closest, and options with examples.
 	SpecQuote string `json:"spec_quote"`
 	// The completion check's proof that remaining work is asked for: words of the request.
-	RequestQuote string       `json:"request_quote"`
-	Options      []specOption `json:"options"`
+	RequestQuote string `json:"request_quote"`
+	// One command that proves the project works; codehalter runs it itself (check.go).
+	Check   string       `json:"check"`
+	Options []specOption `json:"options"`
 	// The /spec redo audit's answer: the items that fall short. Refused anywhere else.
 	Redo []string `json:"redo"`
 	// An argument because a server that forces the tool call (Halogen) returns no
@@ -425,7 +427,7 @@ func (a *agent) runExecutePhase(ctx context.Context, sid string, st subtask, idx
 	// read_file first") resent the same edit 8/8 under required, with the refusal rewritten or a user
 	// message added too, and called read_file 8/8 under auto, reasoning off in both. The executor had
 	// made 0 read_file calls in 12 runs, and edit loops of 90 to 299 calls, under required.
-	conn := a.connFor("execute").withThinkingDisabled().withBody("tool_choice", "auto")
+	conn := a.connFor("thinking").withBody("tool_choice", "auto")
 	res, err := a.runToolLoop(ctx, sid, conn, policy, "execute", true, executeFailCap)
 
 	out := subtaskOutcome{Result: res}
@@ -495,7 +497,7 @@ func (a *agent) runDocumentPhase(ctx context.Context, sid string, exec toolLoopR
 		proseEnds: true, // DOCUMENT.md asks for a prose reply when nothing changes
 	}
 	// The execute connection, so it reuses execute's warm KV prefix.
-	docRes, err := a.runToolLoop(ctx, sid, a.connFor("execute").withThinkingDisabled(), docPolicy, "document", true, 0)
+	docRes, err := a.runToolLoop(ctx, sid, a.connFor("thinking"), docPolicy, "document", true, 0)
 	if err != nil {
 		slog.Warn("document phase failed", "err", err)
 		return exec
@@ -612,11 +614,8 @@ func lastFailedCall(uses []ToolUse) string {
 // Counts FAILED rounds only; past it the subtask bounces to a replan.
 const executeFailCap = 8
 
-// Escalate strictly below bail, so the warmer sampler always gets a turn.
-const (
-	stuckEscalateRounds = 3
-	stuckBailRounds     = 5
-)
+// stuckBailRounds: rounds of repeats with no new information before the step ends.
+const stuckBailRounds = 5
 
 type toolLoopResult struct {
 	Text string
@@ -1185,32 +1184,13 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 	var stuckRounds int
 	var stuckCalls []repeatedCall // distinct repeated calls of the current stuck run, oldest first
 	var nudgedUI bool             // the "repeating" UI warning fires only once
-	var escalated bool
 	var failedRounds int
+	var checkRefusals int      // "done" answers sent back because the plan's check failed
 	var readStreak int         // execute calls since the last edit, test or build
 	var abandoned []stoppedJob // this step's jobs the model stopped before they finished
 	abandonWarned := false
 	limit, extended := maxToolLoopIterations, false
 	readNudged := false
-	// Samplers do not enter the KV cache key, so the prefix survives unless a role
-	// carries chat_template_kwargs (see res/settings.toml).
-	escalate := func() bool {
-		if escalated || conn == nil || conn.Tag == "thinking" {
-			return false
-		}
-		thinkConn := a.connFor("thinking")
-		if thinkConn == nil {
-			return false
-		}
-		// Without it the thinking role may answer in prose, ending an execute loop. It
-		// is a grammar, not a rendering, on llama.cpp and Halogen alike.
-		if tc, ok := conn.ExtraBody["tool_choice"]; ok {
-			thinkConn = thinkConn.withBody("tool_choice", tc)
-		}
-		conn = thinkConn
-		escalated = true
-		return true
-	}
 	for iter := 0; ; iter++ {
 		if iter >= limit {
 			// Still editing and building at the cap is big work, not a spiral (the read
@@ -1256,6 +1236,9 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 			a.say(ctx, sid, "\n⏱ Planning past "+fmt.Sprint(planRoundNudge)+" rounds: asked to submit with what it has.\n")
 		}
 
+		if phase == "execute" && sess != nil && conn != nil && a.checkpointStep(ctx, sess, conn, messages, tools) {
+			messages = a.buildLLMContext(sess)
+		}
 		text, calls, rewritten, err := a.callModelRecovering(ctx, sid, sess, conn, messages, tools, phase, streams)
 		messages = rewritten
 		if err != nil {
@@ -1308,6 +1291,7 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 
 		// The rest of the batch still runs, so its results land in history.
 		var terminalName, terminalMessage string
+		var terminalFailed bool
 		var failedThisRound bool
 		var roundRepeats []repeatedCall // this round's calls that repeated
 		hitStuck := false               // one of them was an output that ended an earlier step
@@ -1372,6 +1356,7 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 			}
 			if policy.terminals[tc.Function.Name] && terminalName == "" {
 				terminalName, terminalMessage = tc.Function.Name, tu.Output
+				terminalFailed = parseArgs(tc.Function.Arguments).flag("failed")
 			}
 			messages = append(messages, llmMessage{
 				Role:       "tool",
@@ -1396,6 +1381,14 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 						return res, perr
 					}
 					messages = a.addCorrective(sid, messages, resume)
+					continue
+				}
+			}
+			// After the park: a check beside a job that still writes the files says nothing.
+			if terminalName == respondToolName && phase == "execute" && sess != nil && !terminalFailed {
+				if ran, passed, tail := a.runPlanCheck(ctx, sess, "step says done"); ran && !passed && checkRefusals < maxCheckRefusals {
+					checkRefusals++
+					messages = a.addCorrective(sid, messages, checkRefusalText(sess.checkCommand(), tail, maxCheckRefusals-checkRefusals))
 					continue
 				}
 			}
@@ -1430,11 +1423,7 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 		if len(abandoned) >= abandonWarnAt && !abandonWarned {
 			abandonWarned = true
 			messages = a.addCorrective(sid, messages, abandonCorrective(abandoned))
-			if escalate() {
-				a.say(ctx, sid, "⚠ Stopping its own jobs before they finish: nudged, and switched to the thinking sampler.\n")
-			} else {
-				a.say(ctx, sid, "⚠ Stopping its own jobs before they finish: nudged the model to let one finish.\n")
-			}
+			a.say(ctx, sid, "⚠ Stopping its own jobs before they finish: nudged the model to let one finish.\n")
 		}
 
 		// The nudge always comes first, even when one reply of parallel reads jumps past both marks.
@@ -1445,11 +1434,7 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 			readNudged = true
 			messages = a.addCorrective(sid, messages, fmt.Sprintf(
 				"You have read for %d calls in a row without changing a file or running a test. Stop gathering: make the edit, run the test, or call `respond` with what blocks you. At %d reads in a row this subtask ends and is planned again.", readStreak, readStreakBail))
-			if escalate() {
-				a.say(ctx, sid, "⚠ Reading without acting: nudged, and switched to the thinking sampler.\n")
-			} else {
-				a.say(ctx, sid, "⚠ Reading without acting: nudged the model to act.\n")
-			}
+			a.say(ctx, sid, "⚠ Reading without acting: nudged the model to act.\n")
 		}
 
 		if !roundStuck {
@@ -1480,9 +1465,6 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 			continue
 		}
 		messages = a.addCorrective(sid, messages, repeatCorrective(stuckCalls[max(0, len(stuckCalls)-3):]))
-		if stuckRounds >= stuckEscalateRounds && escalate() && sid != "" {
-			a.say(ctx, sid, "⚠ Still repeating: switching to the thinking sampler to break out.\n")
-		}
 	}
 }
 

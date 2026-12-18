@@ -237,7 +237,7 @@ var fileTools = []Tool{
 		if msg, failed := a.commitWrite(ctx, sid, tcId, path, oldContent, newContent, drift); msg != "" {
 			return msg, failed
 		}
-		return "file written successfully" + drift, false
+		return "file written successfully" + rewriteNote(oldContent, newContent) + drift, false
 	}},
 
 	{Def: map[string]any{
@@ -376,9 +376,6 @@ func (a *agent) commitWrite(ctx context.Context, sid, tcId, path, old, next, dri
 	a.CompleteToolCall(ctx, sid, tcId, []ToolCallContent{DiffContent(path, &old, next)})
 	return "", false
 }
-
-// commentLineRe: a line that is only a comment, in the common comment styles.
-var commentLineRe = regexp.MustCompile(`^\s*(?://|#|/\*|\*|--|;|"""|'''|<!--)`)
 
 // braceBlockEnd: a ';' before any '{' ends the block (a prototype), and the '{'
 // must open within the first few lines.
@@ -838,4 +835,33 @@ func (s *Session) batchHint(name, args string, failed bool) (string, string) {
 			cur.str("path"), cur.str("path"), keep(before, "old_text", "start", "end", "new_text"), keep(cur, "old_text", "start", "end", "new_text")), "💡 told the model: several edits to " + cur.str("path") + " go in one edit_file call"
 	}
 	return "", ""
+}
+
+// rewriteMinLines: below it a rewrite costs about what an edit does.
+const rewriteMinLines = 40
+
+// rewriteNote tells a model that wrote a whole file again what share of it was already
+// there. In three long runs of one task, 28 to 36% of all generated tokens were
+// write_file content, and 63% of the rewritten text was unchanged lines: one rewrite
+// sent 458 lines to change 1. Generation is where the time of a turn goes.
+func rewriteNote(old, new string) string {
+	lines := strings.Split(strings.TrimSuffix(new, "\n"), "\n")
+	if old == "" || len(lines) < rewriteMinLines {
+		return ""
+	}
+	had := map[string]int{}
+	for _, l := range strings.Split(strings.TrimSuffix(old, "\n"), "\n") {
+		had[l]++
+	}
+	same := 0
+	for _, l := range lines {
+		if had[l] > 0 {
+			had[l]--
+			same++
+		}
+	}
+	if 2*same < len(lines) {
+		return ""
+	}
+	return fmt.Sprintf(" Note: %d of its %d lines are the same as before, and you wrote them all again. Next time change this file with edit_file (`edits` takes several places in one call): it sends only the lines that change, so it is many times faster.", same, len(lines))
 }

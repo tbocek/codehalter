@@ -73,17 +73,10 @@ type agent struct {
 
 	// Consecutive summariser-connection failures and the latest one's unix nanos.
 	// Atomic, not under a.mu: written by the summarise goroutine, read on the turn path.
-	summaryStrikes  atomic.Int32
-	summaryStruckAt atomic.Int64
 
 	// ctkIgnored: Server+Model already warned for ignoring chat_template_kwargs. A
 	// sync.Map so background llmStream calls don't queue behind a.mu.
 	ctkIgnored sync.Map
-
-	// prefillEmpty: replies in a row with nothing in them to a continued closed-think
-	// prefill, per Server+Model. Its own lock, for the same reason as ctkIgnored.
-	prefillMu    sync.Mutex
-	prefillEmpty map[string]int
 
 	// 0 means unknown, which ensureLLM treats like "below minSlotTokens". Atomic: a
 	// background llmStream reads it while the next turn's probe rewrites it.
@@ -108,6 +101,8 @@ type agent struct {
 	// standalone (--cli) only changes hint wording. Written once by runCLI before the
 	// connection exists, so it needs no lock.
 	standalone bool
+	// unattended: a one-shot run (-p), nobody is at the keyboard when it ends.
+	unattended bool
 
 	// bgMu guards bgJobs and bgSeq.
 	bgMu   sync.Mutex

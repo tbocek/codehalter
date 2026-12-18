@@ -23,13 +23,14 @@ One for a narrow request, several only for separately checkable parts. Each has:
   - Yes (it gets better step by step: quality, speed, coverage): grow it. The first subtask makes the simplest version that runs and passes its check; each later one improves it and leaves it passing.
   - No (the parts only work once joined: a parser and its evaluator, a client and its server): split it. Each part is a subtask with a check that runs that part alone, and a last subtask joins them and checks the whole.
   - Either way, a part that may not work at all is tried early, as a small experiment with its own check, beside what already works and never in place of it.
+- `check` (once per plan, beside `subtasks`): ONE command that exits 0 only when the project works as the request asks: the real deliverable, run the way it will be used, on real input, within any limit the request names. Often a script that the first subtask writes; the first subtask must also leave it passing, so make that subtask the simplest version that passes. codehalter runs it itself whenever a step says done, and sends the step back while it fails. It keeps the last state that passed and puts it back if the run ends while the check fails, so a step may try something risky, but only a state that passes counts.
 - `verify`: the commands it must run. Changed behaviour: the project's test target, and a new test when none covers it. A value, text or config change needs no new test. A pure lookup has none.
 
 ## Replanning
 
 A "REPLAN" note follows a failed subtask. Work out why, and submit new subtasks without redoing what succeeded. The same failure means another approach. If it cannot be done, say so in `answer`.
 
-A subtask that ran out of calls on one problem was too big, or on the wrong path: never plan "fix it" again. Plan a simpler way to the same goal, or cut the stuck part out into a subtask of its own, with a small check that runs that part alone. If the failed attempt left the project not working, the first subtask puts back the last state that passed its check.
+A subtask that ran out of calls on one problem was too big, or on the wrong path: never plan "fix it" again. Plan a simpler way to the same goal, or cut the stuck part out into a subtask of its own, with a small check that runs that part alone. The note says whether the plan's `check` passes now. If it fails, the first subtask makes it pass again: by fixing the fault if the note shows it, else by putting back the last version that passed.
 
 ## Limits
 

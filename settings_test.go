@@ -79,62 +79,6 @@ func TestLoadSettingsProjectLocalFirst(t *testing.T) {
 	}
 }
 
-// Samplers may differ between roles; anything else gives two renderings that evict each other on
-// a one-slot server at every plan/execute switch. Asserted through renderKey, the runtime fingerprint.
-func TestSeedSettingsRolesDifferInSamplersOnly(t *testing.T) {
-	var s Settings
-	if _, err := toml.Decode(defaultSettingsTOML, &s); err != nil {
-		t.Fatalf("decode res/settings.toml: %v", err)
-	}
-	if len(s.LLM) == 0 {
-		t.Fatal("res/settings.toml declares no [[llm]] entry")
-	}
-	for i, c := range s.LLM {
-		think, exec := renderKey(c.ParamsThinking), renderKey(c.ParamsExecute)
-		if think != exec {
-			t.Errorf("llm[%d] renders differently per role (thinking=%s execute=%s): "+
-				"non-sampler params re-render the prompt, so every phase switch re-prefills the context",
-				i, think, exec)
-		}
-	}
-}
-
-// Per-role kwargs would re-prefill at every phase switch on a one-slot server; reasoning-off
-// uses an appended <think></think> (withThinkingDisabled) instead.
-func TestParamsForInventsNoChatTemplateKwargs(t *testing.T) {
-	c := LLMConnection{
-		ParamsThinking: map[string]any{"temperature": 1.0},
-		ParamsExecute:  map[string]any{"temperature": 0.6},
-	}
-	for _, role := range []string{"thinking", "execute"} {
-		if _, set := c.paramsFor(role)["chat_template_kwargs"]; set {
-			t.Errorf("%s: codehalter invented chat_template_kwargs: %v", role, c.paramsFor(role))
-		}
-	}
-	legacy := LLMConnection{Params: map[string]any{"temperature": 0.7}}
-	if _, set := legacy.paramsFor("execute")["chat_template_kwargs"]; set {
-		t.Errorf("legacy params: codehalter invented chat_template_kwargs: %v", legacy.paramsFor("execute"))
-	}
-
-	opted := LLMConnection{
-		ParamsThinking: map[string]any{"temperature": 1.0},
-		ParamsExecute: map[string]any{
-			"temperature":          0.6,
-			"chat_template_kwargs": map[string]any{"enable_thinking": false},
-		},
-	}
-	ctk, _ := opted.paramsFor("execute")["chat_template_kwargs"].(map[string]any)
-	if ctk["enable_thinking"] != false {
-		t.Errorf("the user's own kwargs did not survive: %v", opted.paramsFor("execute"))
-	}
-	if _, set := opted.paramsFor("thinking")["chat_template_kwargs"]; set {
-		t.Error("params_execute kwargs leaked onto the thinking role")
-	}
-	if got := opted.paramsFor("execute")["temperature"]; got != 0.6 {
-		t.Errorf("temperature = %v, want 0.6", got)
-	}
-}
-
 // The losing file must still be named: users edit the global file while a forgotten local copy is read.
 func TestRenderSettingsSourcesMarksShadowed(t *testing.T) {
 	home := t.TempDir()
@@ -201,6 +145,28 @@ func TestRenderKey(t *testing.T) {
 	} {
 		if ka, kb := renderKey(c.a), renderKey(c.b); (ka == kb) != c.same {
 			t.Errorf("%s: %q vs %q, want same=%v", c.name, ka, kb, c.same)
+		}
+	}
+}
+
+// The seed file gives the entry one sampler table and none of the retired keys, and
+// codehalter adds nothing of its own to it: no chat_template_kwargs, so no second rendering.
+func TestSeedSettingsHaveOneSamplerTable(t *testing.T) {
+	var s Settings
+	md, err := toml.Decode(defaultSettingsTOML, &s)
+	if err != nil {
+		t.Fatalf("decode res/settings.toml: %v", err)
+	}
+	if len(s.LLM) != 1 || len(s.LLM[0].Params) == 0 {
+		t.Fatalf("res/settings.toml must declare one [[llm]] entry with params, got %+v", s.LLM)
+	}
+	if un := md.Undecoded(); len(un) > 0 {
+		t.Errorf("res/settings.toml has keys codehalter does not read: %v", un)
+	}
+	for _, role := range []string{"thinking", "execute"} {
+		c := s.ConnAt(0, role)
+		if _, set := c.ExtraBody["chat_template_kwargs"]; set || c.ExtraBody["temperature"] != s.LLM[0].Params["temperature"] {
+			t.Errorf("%s: body = %v, want the entry's params as they are", role, c.ExtraBody)
 		}
 	}
 }

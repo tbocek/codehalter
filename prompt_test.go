@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -770,6 +772,90 @@ func TestOrchestrateFoldsALongFailedAttempt(t *testing.T) {
 	}
 }
 
+// A long step that passed leaves its result for the next step, not its transcript. Only
+// the tail goes: every byte before the step stays as it was sent, so the prefix cache holds.
+func TestOrchestrateFoldsALongFinishedStep(t *testing.T) {
+	defer func(n int) { foldFailedMinCalls = n }(foldFailedMinCalls)
+	foldFailedMinCalls = 2
+	a, s, mock := planPhaseAgent(t,
+		sseToolCall("p", submitPlanToolName, `{"clear":true,"check":"none","subtasks":[{"description":"write the coder"},{"description":"tune it"}]}`),
+		sseToolCall("x1", "probe", `{"n":1}`), sseToolCall("x2", "probe", `{"n":2}`),
+		sseToolCall("r1", respondToolName, `{"message":"coder written, round trip passes"}`),
+		sseToolCall("r2", respondToolName, `{"message":"tuned"}`))
+	a.tools.add(fakeTool("probe", func(args string) (string, bool) { return "probe output " + args, false }))
+	s.AddUser("write and tune the coder")
+	if _, err := a.orchestrate(context.Background(), s.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := mock.callCount(); got != 5 {
+		t.Fatalf("%d model calls, want 5", got)
+	}
+	wire := func(i int) []any { return mock.request(i)["messages"].([]any) }
+	text := func(m any) string { b, _ := json.Marshal(m); return string(b) }
+	first, next := wire(1), wire(4)
+	if got := text(next); strings.Contains(got, "probe output") || !strings.Contains(got, "it took 3 tool calls") || !strings.Contains(got, "coder written, round trip passes") {
+		t.Errorf("the next step still sees the transcript, or lacks the result:\n%s", got)
+	}
+	// first is everything up to and including step 1's EXECUTION message, then the
+	// thinking-off prefill, which is no part of the history.
+	first = first[:len(first)-1]
+	if len(next) < len(first) {
+		t.Fatalf("the next step's context has %d messages, the first step started with %d", len(next), len(first))
+	}
+	for i := range first {
+		if text(first[i]) != text(next[i]) {
+			t.Errorf("message %d changed, so the cached prefix is lost from there:\n was %s\n now %s", i, text(first[i]), text(next[i]))
+		}
+	}
+}
+
+// A step whose transcript has grown long continues from notes the model writes itself.
+// The request for the notes is the step's own prompt plus one message, and what follows
+// keeps every byte before the step: a caching server reads only what is new.
+func TestLongStepContinuesFromItsOwnNotes(t *testing.T) {
+	defer func(n int) { checkpointTokens = n }(checkpointTokens)
+	checkpointTokens = 0
+	a, s, mock := planPhaseAgent(t,
+		sseToolCall("p", submitPlanToolName, `{"clear":true,"subtasks":[{"description":"write the coder"}]}`),
+		sseToolCallUsing("x1", "probe", `{"n":1}`, 10),
+		sseText("Goal: write the coder. Failed: order-3 hashing. Next: run the round trip."),
+		sseToolCall("r", respondToolName, `{"message":"coder written"}`))
+	a.tools.add(fakeTool("probe", func(args string) (string, bool) { return "probe output " + args, false }))
+	s.AddUser("write the coder")
+	if _, err := a.orchestrate(context.Background(), s.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := mock.callCount(); got != 4 {
+		t.Fatalf("%d model calls, want 4", got)
+	}
+	wire := func(i int) []any { return mock.request(i)["messages"].([]any) }
+	text := func(m any) string { b, _ := json.Marshal(m); return string(b) }
+	step, ask, next := wire(1), wire(2), wire(3)
+	step = step[:len(step)-1] // the thinking-off prefill is no part of the history
+	samePrefix := func(name string, got []any) {
+		t.Helper()
+		if len(got) <= len(step) {
+			t.Fatalf("%s has %d messages, the step started with %d", name, len(got), len(step))
+		}
+		for i := range step {
+			if text(step[i]) != text(got[i]) {
+				t.Errorf("%s: message %d changed, so the cached prefix is lost from there:\n was %s\n now %s", name, i, text(step[i]), text(got[i]))
+			}
+		}
+	}
+	samePrefix("the request for notes", ask)
+	if got := text(ask); !strings.Contains(got, "probe output") || !strings.Contains(got, "replaced by your notes") {
+		t.Errorf("the request for notes lacks the transcript or the question:\n%s", got)
+	}
+	if !reflect.DeepEqual(mock.request(1)["tools"], mock.request(2)["tools"]) {
+		t.Error("the request for notes sent other tools: the prompt starts with them, so nothing of it is cached")
+	}
+	samePrefix("the call after the notes", next)
+	if got := text(next); strings.Contains(got, "probe output") || !strings.Contains(got, "Failed: order-3 hashing") {
+		t.Errorf("the step did not continue from its notes alone:\n%s", got)
+	}
+}
+
 // "Done" used to follow the last passed subtask, whatever the request: a plan that arrived
 // with one of its five subtasks ended a turn on "Next step (not yet done)". The planner is
 // now asked first, and what it names as missing runs.
@@ -933,5 +1019,55 @@ func TestQuoteInRequest(t *testing.T) {
 	}
 	if !quoteInRequest("fix it", "fix it") {
 		t.Error("a request shorter than three words cannot be quoted at all")
+	}
+}
+
+// The plan names a check, and codehalter runs it itself: a step that says done while it
+// fails is sent back with the output, a state that passes is saved, and a run that ends
+// with the check failing gets the saved state back.
+func TestPlanCheckDecidesDoneAndRestoresTheLastPassingState(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	a, s, mock := planPhaseAgent(t,
+		sseToolCall("p", submitPlanToolName, `{"clear":true,"check":"grep -q good out.txt","subtasks":[{"description":"write out.txt"}]}`),
+		sseToolCall("r1", respondToolName, `{"message":"written"}`),
+		sseToolCall("x1", "fix", `{}`),
+		sseToolCall("r2", respondToolName, `{"message":"written, check passes"}`),
+		sseToolCall("c", submitPlanToolName, `{"answer":"done"}`),
+		sseText("nothing to document"))
+	a.unattended = true
+	out := filepath.Join(s.Cwd, "out.txt")
+	if err := os.WriteFile(out, []byte("bad\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a.tools.add(fakeTool("fix", func(string) (string, bool) {
+		return "fixed", os.WriteFile(out, []byte("good\n"), 0o644) != nil
+	}))
+	s.AddUser("write out.txt")
+	if _, err := a.orchestrate(context.Background(), s.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := mock.callCount(); got < 4 {
+		t.Fatalf("%d model calls, want at least 4: the first done was not sent back", got)
+	}
+	b, _ := json.Marshal(mock.request(2)["messages"])
+	if got := string(b); !strings.Contains(got, "Not done yet") || !strings.Contains(got, "grep -q good out.txt") {
+		t.Errorf("the executor was not told that the check fails:\n%s", got)
+	}
+	if s.check.passes != 1 || s.check.goodCommit == "" {
+		t.Fatalf("the passing state was not saved: %+v", s.check)
+	}
+
+	// Later work breaks it and the run ends: the passing state comes back, the broken one is kept.
+	if err := os.WriteFile(out, []byte("broken\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a.settleCheck(s.ID, true)
+	if body, _ := os.ReadFile(out); string(body) != "good\n" {
+		t.Errorf("out.txt is %q after the run ended with the check failing, want the passing state", body)
+	}
+	if kept, err := snapGit(s.Cwd, "show", "unfinished:out.txt"); err != nil || kept != "broken" {
+		t.Errorf("the unfinished file was not kept: %q, %v", kept, err)
 	}
 }

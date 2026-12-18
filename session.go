@@ -70,16 +70,23 @@ type ToolUse struct {
 }
 
 type Session struct {
+	// checkpointNotBefore: the prompt size below which checkpointStep does not ask
+	// again. Read and written by the tool loop only.
+	checkpointNotBefore int
+
 	ID        string    `toml:"id"`
 	Cwd       string    `toml:"cwd"`
 	CreatedAt time.Time `toml:"created_at"`
 	Summary   string    `toml:"summary,omitempty"`
 	// FoldedSummary is the base for the next compaction. Separate from Summary,
 	// which leads every request: shrinking that in place would re-render the prompt.
-	FoldedSummary string    `toml:"folded_summary,omitempty"`
-	Title         string    `toml:"title,omitempty"`
-	SystemPrompt  string    `toml:"system_prompt,omitempty"`
-	Messages      []Message `toml:"messages"`
+	FoldedSummary string `toml:"folded_summary,omitempty"`
+	Title         string `toml:"title,omitempty"`
+	// Check is the plan's check command (check.go); check is what its runs found.
+	Check        string `toml:"check,omitempty"`
+	check        checkState
+	SystemPrompt string    `toml:"system_prompt,omitempty"`
+	Messages     []Message `toml:"messages"`
 	// Shadow holds one note per completed turn since the last compaction; never in the live context.
 	Shadow   []string `toml:"shadow,omitempty"`
 	mcpOffer []acpMCPServer
@@ -444,12 +451,14 @@ func (s *Session) messageCount() int {
 // foldSpan replaces Messages[from:to] with one user note, after archiving the whole
 // history as rotate does. It refuses unless the span still sits where the caller
 // recorded it: right after an EXECUTION message and up to a replan's PLANNING
-// message (a compaction in between moves both).
+// message or the end (a compaction in between moves both). Everything before the
+// span keeps its bytes, so a caching server only reads the note.
 func (s *Session) foldSpan(from, to int, note string) bool {
 	s.mu.Lock()
-	ok := from >= 1 && from < to && to < len(s.Messages) &&
+	// to == len: the step passed, so its transcript is the tail and nothing follows it.
+	ok := from >= 1 && from < to && to <= len(s.Messages) &&
 		s.Messages[from-1].Role == "user" && strings.HasPrefix(s.Messages[from-1].Content, "EXECUTION phase:") &&
-		s.Messages[to].Role == "user" && strings.HasPrefix(s.Messages[to].Content, "Begin the PLANNING phase again")
+		(to == len(s.Messages) || s.Messages[to].Role == "user" && strings.HasPrefix(s.Messages[to].Content, "Begin the PLANNING phase again"))
 	if !ok {
 		s.mu.Unlock()
 		return false
@@ -728,6 +737,33 @@ func (s *Session) lastAssistantIndex() int {
 		}
 	}
 	return s.turnStartIdx
+}
+
+// stepSpan is the unfinished execution step: the index after its EXECUTION message, the
+// tool calls made since, and the prompt size of its first and its latest model call.
+func (s *Session) stepSpan() (from, calls, first, last int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	from = -1
+	for i := len(s.Messages) - 1; i >= 0; i-- {
+		if m := s.Messages[i]; m.Role == "user" && strings.HasPrefix(m.Content, "EXECUTION phase:") {
+			from = i + 1
+			break
+		}
+	}
+	if from < 0 {
+		return -1, 0, 0, 0
+	}
+	for _, m := range s.Messages[from:] {
+		calls += len(m.ToolUses)
+		if m.Role == "assistant" && m.PromptTokens > 0 {
+			if first == 0 {
+				first = m.PromptTokens
+			}
+			last = m.PromptTokens
+		}
+	}
+	return from, calls, first, last
 }
 
 func (s *Session) recordLastPromptTokens() {

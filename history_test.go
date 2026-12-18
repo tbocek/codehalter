@@ -587,12 +587,11 @@ func TestBackgroundSummariseRendersWholeTurn(t *testing.T) {
 			t.Errorf("summariser request missing %q; got:\n%s", want, wire)
 		}
 	}
-	// Reasoning off: a closed think block follows the instruction.
-	prefill, _ := msgs[len(msgs)-1].(map[string]any)
-	if prefill["role"] != "assistant" || prefill["content"] != noThinkPrefillContent || req["continue_final_message"] != true {
-		t.Errorf("summariser should run with reasoning off (closed think block, continued), got last=%v continue=%v", prefill, req["continue_final_message"])
+	// The instruction is the last message: nothing is appended to turn reasoning off.
+	if req["continue_final_message"] != nil {
+		t.Errorf("summariser request continues a prefilled message: %v", req["continue_final_message"])
 	}
-	last, _ := msgs[len(msgs)-2].(map[string]any)
+	last, _ := msgs[len(msgs)-1].(map[string]any)
 	instr, _ := last["content"].(string)
 	if last["role"] != "user" || !strings.Contains(instr, "SUMMARISE PROMPT") {
 		t.Errorf("the SUMMARISE instruction should precede the prefill, got role=%v content:\n%s", last["role"], instr)
@@ -909,27 +908,18 @@ func TestPasteSummariseCarriesPriorSummary(t *testing.T) {
 
 	a := &agent{
 		sessions: map[string]*Session{s.ID: s},
-		// A dedicated summariser takes the paste branch.
-		settings: Settings{LLM: []LLMConnection{
-			{Server: mock.ts.URL, Model: "m"},
-			{Server: mock.ts.URL, Model: "s", Purpose: purposeSummary},
-		}},
+		settings: Settings{LLM: []LLMConnection{{Server: mock.ts.URL, Model: "m"}}},
 	}
 	a.buildConnSems()
-	a.backgroundSummarise(s)
-
-	deadline := time.Now().Add(2 * time.Second)
-	for s.peekShadow() == "" {
-		if time.Now().After(deadline) {
-			t.Fatalf("backgroundSummarise never appended a note")
-		}
-		time.Sleep(10 * time.Millisecond)
+	// The paste is what a compaction sends: the context has overflowed, so it cannot be extended.
+	if got := a.summariseSlice(context.Background(), s, a.connForBackgroundLLM(), "SUMMARISE PROMPT", s.Messages[s.turnStartIdx:]); got == "" {
+		t.Fatal("summariseSlice returned no note")
 	}
 
-	// One pasted message, then the closed think block that turns reasoning off.
+	// One pasted message, and nothing after it.
 	msgs, _ := mock.request(0)["messages"].([]any)
-	if len(msgs) != 2 {
-		t.Fatalf("paste mode should send the paste plus the prefill, got %d messages", len(msgs))
+	if len(msgs) != 1 {
+		t.Fatalf("paste mode should send the paste alone, got %d messages", len(msgs))
 	}
 	m, _ := msgs[0].(map[string]any)
 	paste, _ := m["content"].(string)
@@ -956,13 +946,8 @@ func TestPasteSummariseCarriesPriorSummary(t *testing.T) {
 	s2.markTurnStart()
 	s2.AddAssistant("done")
 	a.sessions[s2.ID] = s2
-	a.backgroundSummarise(s2)
-	deadline = time.Now().Add(2 * time.Second)
-	for s2.peekShadow() == "" {
-		if time.Now().After(deadline) {
-			t.Fatalf("second backgroundSummarise never appended a note")
-		}
-		time.Sleep(10 * time.Millisecond)
+	if got := a.summariseSlice(context.Background(), s2, a.connForBackgroundLLM(), "SUMMARISE PROMPT", s2.Messages[s2.turnStartIdx:]); got == "" {
+		t.Fatal("the second summariseSlice returned no note")
 	}
 	msgs, _ = mock.request(1)["messages"].([]any)
 	m, _ = msgs[0].(map[string]any)

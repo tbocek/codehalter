@@ -6,24 +6,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"testing"
 )
-
-func writeLines(t *testing.T, path string, n int) {
-	t.Helper()
-	var b strings.Builder
-	for i := 1; i <= n; i++ {
-		fmt.Fprintf(&b, "L%d\n", i)
-	}
-	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
-		t.Fatalf("write %s: %v", path, err)
-	}
-}
-
-var nextReadRe = regexp.MustCompile(`read_file (\{"path": "[^"]*", "start_line": \d+\})`)
 
 // A missed old_text reports failed=true (for the fail cap) and steers to a small
 // retry, not a whole-file rewrite.
@@ -544,5 +530,24 @@ func TestBlockEndEdgeCases(t *testing.T) {
 		if got != c.want {
 			t.Errorf("%s:\ngot  %q\nwant %q (%s)", c.name, got, c.want, tu.Output)
 		}
+	}
+}
+
+func TestRewriteNoteCountsUnchangedLines(t *testing.T) {
+	var old strings.Builder
+	for i := range 100 {
+		fmt.Fprintf(&old, "line %d\n", i)
+	}
+	if got := rewriteNote(old.String(), strings.Replace(old.String(), "line 7\n", "line seven\n", 1)); !strings.Contains(got, "99 of its 100 lines") {
+		t.Errorf("one changed line of 100: %q", got)
+	}
+	if got := rewriteNote(old.String(), strings.Repeat("all new\n", 100)); got != "" {
+		t.Errorf("a real rewrite got a note: %q", got)
+	}
+	if got := rewriteNote("", old.String()); got != "" {
+		t.Errorf("a new file got a note: %q", got)
+	}
+	if got := rewriteNote("a\nb\n", "a\nb\nc\n"); got != "" {
+		t.Errorf("a small file got a note: %q", got)
 	}
 }

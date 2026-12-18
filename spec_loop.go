@@ -2213,7 +2213,7 @@ func (a *agent) suggestSpecTarget(ctx context.Context, sid, entry string) (outDi
 	if entry == "" {
 		return "", ""
 	}
-	if conn, _ := a.connForBackgroundLLM(); conn != nil {
+	if conn := a.connForBackgroundLLM(); conn != nil {
 		askCtx, cancel := context.WithTimeout(ctx, specSuggestTimeout)
 		defer cancel()
 		prompt := "Below is the entry page of a software specification that is about to be implemented from scratch.\n\n" +
@@ -2222,7 +2222,7 @@ func (a *agent) suggestSpecTarget(ctx context.Context, sid, entry string) (outDi
 			"target=<the language and toolkit the spec asks for, a few words>\n\n" +
 			"Write out_dir=unknown and target=unknown if the page does not say.\n\n---\n" +
 			clipBytes(entry, maxLLMInputBytes)
-		out, _, _, err := a.llmStream(askCtx, sid, conn.withThinkingDisabled(),
+		out, _, _, err := a.llmStream(askCtx, sid, conn,
 			[]llmMessage{{Role: "user", Content: prompt}}, nil, nil, nil, nil)
 		if err != nil {
 			slog.Debug("spec setup: the suggestion call failed", "err", err)

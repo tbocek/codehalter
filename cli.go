@@ -132,7 +132,7 @@ func runCLI(argv []string) int {
 	agentIn, clientOut := io.Pipe()
 	clientIn, agentOut := io.Pipe()
 
-	a := &agent{sessions: make(map[string]*Session), standalone: true}
+	a := &agent{sessions: make(map[string]*Session), standalone: true, unattended: oneshot}
 	go killOrphanedJobs()
 	acp := NewAgentSideConnection(a, agentOut, agentIn)
 	a.conn = acp

@@ -350,42 +350,6 @@ func TestRenderLLMStatusWarnsModelNotInList(t *testing.T) {
 	}
 }
 
-// Non-sampler params differing per role re-evaluate the other role's appends at every phase switch.
-func TestRenderLLMStatusWarnsRoleRenderSplit(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":[{"id":"m"}]}`))
-	}))
-	defer ts.Close()
-
-	base := LLMConnection{Server: ts.URL, Model: "m", Parallel: ptr(1), ContextSize: ptr(128000)}
-	status := func(t *testing.T, think, exec map[string]any) string {
-		t.Helper()
-		c := base
-		c.ParamsThinking, c.ParamsExecute = think, exec
-		a := &agent{settings: Settings{LLM: []LLMConnection{c}}}
-		a.probeAllLLMs(context.Background())
-		return a.renderLLMStatus()
-	}
-
-	// Samplers never reach the template, so differing ones must not warn.
-	quiet := status(t,
-		map[string]any{"temperature": 1.0, "top_p": 0.95},
-		map[string]any{"temperature": 0.6, "max_tokens": 8192})
-	if strings.Contains(quiet, "different renderings") {
-		t.Errorf("warned about a sampler-only difference:\n%s", quiet)
-	}
-
-	loud := status(t,
-		map[string]any{"temperature": 1.0},
-		map[string]any{"temperature": 0.6, "chat_template_kwargs": map[string]any{"enable_thinking": false}})
-	for _, want := range []string{"different renderings", "enable_thinking", "params_execute", "(none)"} {
-		if !strings.Contains(loud, want) {
-			t.Errorf("banner missing %q.\nGot:\n%s", want, loud)
-		}
-	}
-}
-
 func TestProbeAllLLMsExplicitFalseHonoured(t *testing.T) {
 	// llama-swap-style status.args with --mmproj: the probe alone would detect vision.
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -673,19 +637,14 @@ func TestRenderLLMStatusNamesPurpose(t *testing.T) {
 	}
 
 	alone := status(base)
-	if !strings.Contains(alone, "llm[0]: m @ "+ts.URL+" (parallel=1) · the session (planning, execution, documentation) and the background summariser") {
-		t.Errorf("a lone entry must carry everything:\n%s", alone)
+	if !strings.Contains(alone, "llm[0]: m @ "+ts.URL+" (parallel=1) · the session (planning, execution, documentation) and its background notes") {
+		t.Errorf("the one entry must carry everything:\n%s", alone)
 	}
-	summ := base
-	summ.Purpose = "summary"
-	two := status(base, summ)
-	for _, want := range []string{"llm[0]: m @ " + ts.URL + " (parallel=1) · the session (planning, execution, documentation)\n", "llm[1]: m @ " + ts.URL + " (parallel=1) · background work (the summariser, side questions), off the session's cache"} {
-		if !strings.Contains(two, want) {
-			t.Errorf("missing %q:\n%s", want, two)
-		}
-	}
-	if idle := status(base, base); !strings.Contains(idle, "llm[1]: m @ "+ts.URL+" (parallel=1) · unused: nothing routes here") {
-		t.Errorf("an extra with no purpose must say it is idle:\n%s", idle)
+	// A settings file with more entries: the rest are named as ignored, not listed as servers.
+	a := &agent{settings: Settings{LLM: []LLMConnection{base}, ignoredLLM: 1, path: "/x/settings.toml"}}
+	a.probeAllLLMs(context.Background())
+	if got := a.renderLLMStatus(); !strings.Contains(got, "1 further [[llm]] entry is in /x/settings.toml ignored") || !strings.Contains(got, `purpose = "summary"`) {
+		t.Errorf("an ignored entry must be named:\n%s", got)
 	}
 }
 
@@ -709,7 +668,6 @@ func TestSettingsReloadKeepsWhatWasLearned(t *testing.T) {
 			t.Fatalf("turn %d: parallel = %v, want 2 from the probe", turn, p)
 		}
 	}
-	a.settings.LLM[0].noPrefill = true // the server refused the continuation once
 	// Opening another thread reloads the settings file; what was learned still holds.
 	other, err := newSession(s.Cwd)
 	if err != nil {
@@ -721,8 +679,5 @@ func TestSettingsReloadKeepsWhatWasLearned(t *testing.T) {
 	a.ensureLLM(context.Background(), s, s.ID)
 	if p := a.settings.LLM[0].Parallel; p == nil || *p != 2 || cap(a.connSems[0]) != 2 {
 		t.Fatalf("after another session opened: parallel = %v, want 2 from the probe", p)
-	}
-	if !a.settings.LLM[0].noPrefill {
-		t.Error("a reload forgot that the server refuses the closed-think continuation")
 	}
 }

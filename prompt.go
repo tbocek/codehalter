@@ -48,6 +48,10 @@ const completionQuoteCorrective = completionCheckMark + ": your `request_quote` 
 
 const completionVerdictCorrective = completionCheckMark + ": your `submit_plan` had no subtasks and its `answer` was not \"done\", so it decided nothing; `answer` is not a place for notes or for what you will do next. Look first with your tools if you need to, then call `submit_plan` once more: the `subtasks` for what the request still asks for, with `request_quote`, or no subtasks and `answer` set to exactly \"done\"."
 
+const checkMissingText = "[codehalter] Your plan has several subtasks and no `check`. Call `submit_plan` again with the same subtasks and `check`: " +
+	"ONE shell command that exits 0 only when the project works as the request asks, run the way the result will be used, and non-zero otherwise. " +
+	"The first subtask must leave it passing. If no command can tell (the work changes only text or documents), set `check` to \"none\"."
+
 // saysDone reads the check's verdict: "done", whatever the case, quotes or full stop.
 func saysDone(answer string) bool {
 	a := strings.ToLower(strings.Trim(strings.TrimSpace(answer), "\"'`.! "))
@@ -598,6 +602,7 @@ func (a *agent) runTurn(ctx context.Context, sid string, typed bool) error {
 		sess.markTurnStart()
 	}
 	result, err := a.orchestrate(ctx, sid)
+	a.settleCheck(sid, ctx.Err() != nil)
 
 	// On every exit path: fold-all can't note a turn after the fact, so a skipped
 	// note is silent loss. Only enqueues.
@@ -652,9 +657,9 @@ func (a *agent) runTurn(ctx context.Context, sid string, typed bool) error {
 			line += fmt.Sprintf("\n\n⚠ Prefix cache rewound %d× (%s re-read). ",
 				r.cacheRewinds, humanCount(r.cacheRewound))
 			if r.cacheRewindsRender > 0 {
-				line += fmt.Sprintf("%d of those switched rendering mid-turn: `params_thinking` and `params_execute` must agree on "+
-					"everything that is not a sampler (`chat_template_kwargs` above all), or this server needs `parallel = 2` "+
-					"so each rendering keeps its own KV slot. ", r.cacheRewindsRender)
+				line += fmt.Sprintf("%d of those switched rendering mid-turn: a call was sent with other template arguments "+
+					"(`chat_template_kwargs`) than the one before it. Every phase uses the entry's one `params` table, so this "+
+					"should not happen; the CACHE lines name the two renderings. ", r.cacheRewindsRender)
 			} else {
 				// Deliberately no setting named: preserve_thinking does not help here.
 				line += "The rendering never changed, so it is not the role split, and the CACHE lines say which of the other " +
@@ -708,8 +713,23 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 		a.say(ctx, sid, p.answer+"\n\nℹ Answered directly, no code change to execute.\n")
 		return toolLoopResult{Text: p.answer}, nil
 	}
+	// Work of several steps with nothing that says whether it works: ask once.
+	if len(p.Subtasks) >= 2 && strings.TrimSpace(p.Check) == "" && sess.checkCommand() == "" && sess.specFence() == "" {
+		if again, err := a.runPlanPhase(ctx, sid, checkMissingText); err == nil && len(again.Subtasks) > 0 {
+			p = again
+		} else if ctx.Err() != nil {
+			return toolLoopResult{}, ctx.Err()
+		}
+	}
 	a.renderPlan(ctx, sid, "Plan:", p.Subtasks)
 	plan := p
+	// takeCheck adopts the check a plan names; a later plan may replace it.
+	takeCheck := func(p *planResult) {
+		if p != nil && sess.setCheck(p.Check) {
+			a.say(ctx, sid, fmt.Sprintf("🔒 Check: `%s`: codehalter runs it when a step says done, and keeps the last state that passed.\n", truncate(sess.checkCommand(), 200)))
+		}
+	}
+	takeCheck(p)
 
 	var lastResult toolLoopResult
 	var failureBags []map[string]bool
@@ -747,10 +767,21 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 
 			if outcome.Upsert != nil {
 				plan = outcome.Upsert
+				takeCheck(plan)
 				upserted = true
 				break
 			}
 			if outcome.Success {
+				// The next step works from the result and the files, not from how this one
+				// got there: the transcript is the tail, so cutting it keeps the cached prefix.
+				if n := len(outcome.Result.ToolUses); n >= foldFailedMinCalls && strings.TrimSpace(outcome.Result.Text) != "" {
+					note := fmt.Sprintf("[codehalter] This step is done; it took %d tool calls. Its transcript is left out from here on: read a file again when you need its content. Its result:\n\n%s",
+						n, outcome.Result.Text)
+					sess.waitSummarise()
+					if sess.foldSpan(execFrom+1, sess.messageCount(), note) {
+						slog.Info("folded a finished step", "sid", sid, "calls", n, "from", execFrom+1)
+					}
+				}
 				continue
 			}
 			allOk = false
@@ -781,7 +812,11 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 				break
 			}
 			a.sendPhase(ctx, sid, 0, false)
-			more, err := a.runPlanPhase(ctx, sid, completionCheckText(request))
+			checkText := completionCheckText(request)
+			if status := sess.checkStatusLine(); status != "" {
+				checkText += "\n\n" + status
+			}
+			more, err := a.runPlanPhase(ctx, sid, checkText)
 			switch {
 			case err != nil:
 			case len(more.Subtasks) > 0 && !quoteInRequest(request, more.RequestQuote):
@@ -823,6 +858,7 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 			roundChanged, replans, failureBags = false, 0, nil
 			a.renderPlan(ctx, sid, fmt.Sprintf("\n🔎 The request asks for more (\"%s\"), remaining:", truncate(strings.TrimSpace(more.RequestQuote), 80)), more.Subtasks)
 			plan = more
+			takeCheck(plan)
 			continue
 		}
 
@@ -859,6 +895,10 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 		}
 		replanCtx := fmt.Sprintf("REPLAN: prior subtask failed: %s. %s%s See history for executor attempts. Follow the 'Replanning' section in PLAN.md.",
 			failedReason, failureDigest(lastResult.ToolUses), same)
+		// The failed step may have ended anywhere: only a run of the check says where the project stands.
+		if ran, _, _ := a.runPlanCheck(ctx, sess, "step failed"); ran {
+			replanCtx += "\n\n" + sess.checkStatusLine()
+		}
 
 		replanFrom := sess.messageCount()
 		a.sendPhase(ctx, sid, 0, false)
@@ -883,6 +923,7 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 
 		a.renderPlan(ctx, sid, "Replan:", newPlan.Subtasks)
 		plan = newPlan
+		takeCheck(plan)
 	}
 
 	// A /spec round plans its own docs step; a documenter after it edits past the round's test

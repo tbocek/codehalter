@@ -188,11 +188,8 @@ func isTransientStreamError(err error) bool {
 		strings.Contains(s, "EOF")
 }
 
-// Absent enable_thinking counts as on; a continued closed-think prefill counts as off.
+// Absent enable_thinking counts as on.
 func thinkingOn(reqBody map[string]any) bool {
-	if cont, _ := reqBody["continue_final_message"].(bool); cont {
-		return false
-	}
 	ctk, ok := reqBody["chat_template_kwargs"].(map[string]any)
 	if !ok {
 		return true
@@ -210,90 +207,13 @@ func (a *agent) warnChatTemplateKwargsIgnored(ctx context.Context, sid string, c
 	if _, seen := a.ctkIgnored.LoadOrStore(conn.Server+"\x00"+conn.Model, true); seen {
 		return
 	}
-	if cont, _ := reqBody["continue_final_message"].(bool); cont {
-		slog.Warn("server ignored the thinking-off prefill",
-			"server", conn.Server, "model", conn.Model, "reasoning_bytes", reasoningBytes)
-		a.say(ctx, sid, "⚠ "+conn.Model+" kept reasoning after being handed a closed <think></think> to continue.\n"+
-			"  The server started a fresh assistant turn instead of continuing the prefilled one, so it does not honour\n"+
-			"  continue_final_message / add_generation_prompt=false. Execute-role calls will keep reasoning here, which\n"+
-			"  costs decode time but nothing else; the damage stays capped, since reasoning that follows a closed block is short.\n"+
-			"  If this model does not delimit reasoning with <think>/</think>, that is the likelier cause.\n"+
-			"  The fallback is params_execute chat_template_kwargs = { enable_thinking = false }, which costs a second\n"+
-			"  prompt rendering, worth it only on a server with 2+ slots (see settings.toml).\n\n")
-		return
-	}
 	slog.Warn("server ignored chat_template_kwargs.enable_thinking=false",
 		"server", conn.Server, "model", conn.Model, "reasoning_bytes", reasoningBytes)
 	a.say(ctx, sid, "⚠ "+conn.Model+" kept reasoning after being asked not to: this server accepts chat_template_kwargs and ignores it.\n"+
 		"  llama.cpp: start llama-server with --jinja, or the built-in fallback template runs and has no enable_thinking to read.\n"+
 		"  vLLM: serve with --reasoning-parser qwen3, or set the default with --default-chat-template-kwargs '{\"enable_thinking\": false}'.\n"+
 		"  Ollama: it substitutes its own template, so per-request kwargs cannot work; use llama.cpp or vLLM.\n"+
-		"  Otherwise drop enable_thinking from params_execute: it is buying a second prompt rendering and nothing else.\n\n")
-}
-
-// A hop that rewrites the message list is invisible until the reply: a gateway appended
-// its own user message after the prefill, the server continued that message instead, and
-// every executor call came back as one end-of-turn token, which read as "executor exited
-// without calling respond". Two such replies in a row get named; nothing is retried, since
-// one empty reply is also what a model slip looks like and the tool loop's nudge fixes that.
-func (a *agent) warnPrefillEmpty(ctx context.Context, sid string, conn *LLMConnection, reqBody map[string]any, r *streamResult) {
-	if cont, _ := reqBody["continue_final_message"].(bool); !cont || sid == "" {
-		return
-	}
-	key := conn.Server + "\x00" + conn.Model
-	empty := strings.TrimSpace(r.text.String()) == "" && r.reasoning.Len() == 0 && len(r.calls) == 0
-	a.prefillMu.Lock()
-	if !empty {
-		delete(a.prefillEmpty, key)
-		a.prefillMu.Unlock()
-		return
-	}
-	if a.prefillEmpty == nil {
-		a.prefillEmpty = map[string]int{}
-	}
-	a.prefillEmpty[key]++
-	n := a.prefillEmpty[key]
-	a.prefillMu.Unlock()
-	// Once per run of empty replies: the count only restarts after a reply with something in it.
-	if n != 2 {
-		return
-	}
-	slog.Warn("two empty replies in a row to the thinking-off prefill",
-		"server", conn.Server, "model", conn.Model, "completion_tokens", r.completionTokens)
-	a.say(ctx, sid, "\n⚠ "+conn.Model+" answered two calls in a row with nothing: no text, no reasoning, no tool call.\n"+
-		"  The usual cause is a gateway or proxy between codehalter and the model that adds a message at the end of\n"+
-		"  the request.\n\n"+
-		"```\n"+
-		"codehalter sent:\n"+
-		"  [user: ...]\n"+
-		"  [assistant: <think></think>]    ← last, with continue_final_message: \"keep writing this message\"\n\n"+
-		"what probably reached the model:\n"+
-		"  [user: ...]\n"+
-		"  [assistant: <think></think>]\n"+
-		"  [user: added by the gateway]    ← now last, so the model keeps writing this one;\n"+
-		"                                    it is already complete, so nothing comes back\n\n"+
-		"what the gateway should send:\n"+
-		"  [user: ...]\n"+
-		"  [user: added by the gateway]    ← before the final assistant message\n"+
-		"  [assistant: <think></think>]    ← still last\n"+
-		"```\n\n"+
-		"  codehalter ends on a closed <think></think> to turn reasoning off without changing the prompt, so the\n"+
-		"  server keeps its prompt cache; enable_thinking = false re-renders the prompt and loses it.\n"+
-		"  This is a fault between codehalter and the model, not of the task, and a new plan will not fix it.\n"+
-		"  If the gateway cannot be changed, set thinking_off = \"enable_thinking\" on this [[llm]] entry\n"+
-		"  (see settings.toml for its cost).\n\n")
-}
-
-// What Qwen3's template emits for enable_thinking=false; a model with other
-// reasoning delimiters needs a different string.
-const noThinkPrefillContent = "<think>\n\n</think>\n\n"
-
-// Continues a closed think block rather than set enable_thinking=false, which
-// re-renders the prompt and loses the prefix cache.
-func (c *LLMConnection) withThinkingDisabled() *LLMConnection {
-	cp := *c
-	cp.noThinkPrefill = true
-	return &cp
+		"  Otherwise drop enable_thinking from this entry's params: codehalter runs every phase with reasoning on.\n\n")
 }
 
 // The keys in use (max_tokens, tool_choice) are samplers, so the prefix cache is untouched.
@@ -350,24 +270,6 @@ func buildChatRequest(conn *LLMConnection, messages []llmMessage, tools []map[st
 	reqBody["timings_per_token"] = true
 	reqBody["stream_options"] = map[string]any{"include_usage": true}
 	reqBody["messages"] = messages
-	switch {
-	case conn.noThinkPrefill && !conn.noPrefill:
-		// On reqBody, not ExtraBody: renderKey reads ExtraBody, and the prefill must not
-		// count as a different rendering. llama.cpp does not echo the continued prefix.
-		withPrefill := make([]llmMessage, len(messages), len(messages)+1)
-		copy(withPrefill, messages)
-		reqBody["messages"] = append(withPrefill, llmMessage{Role: "assistant", Content: noThinkPrefillContent})
-		reqBody["add_generation_prompt"] = false
-		reqBody["continue_final_message"] = true
-	case conn.noThinkPrefill && reqBody["tool_choice"] != "required":
-		// No continuation on this server. A forced tool choice already renders without
-		// reasoning, so the flag beside "required" would be a third rendering.
-		kw, _ := reqBody["chat_template_kwargs"].(map[string]any)
-		merged := make(map[string]any, len(kw)+1)
-		maps.Copy(merged, kw)
-		merged["enable_thinking"] = false
-		reqBody["chat_template_kwargs"] = merged
-	}
 	if tools != nil {
 		reqBody["tools"] = tools
 	}
@@ -506,22 +408,15 @@ func (a *agent) recordStreamStats(sid, connLabel string, conn *LLMConnection, r 
 	// of it; a big shortfall means the prompt was re-rendered or the slot evicted.
 	if conn.cacheLineage && r.promptTokens > 0 {
 		render := renderKey(conn.ExtraBody)
-		if conn.noPrefill {
-			// A forced tool choice is a rendering of its own on this server.
-			render += fmt.Sprintf(" tool_choice=%v", conn.ExtraBody["tool_choice"])
-		}
 		rw := sess.noteCacheLineage(r.promptTokens, r.cachedTokens, render, time.Now())
 		if rw.tokens > 0 {
 			var cause string
 			switch {
-			case rw.renderChanged && conn.noPrefill:
-				cause = "Expected on this server: it keeps one prompt state per rendering and has no cache-preserving way to switch " +
-					"thinking off, so a role switch re-reads what the other role appended since. The re-read is real; nothing is misconfigured."
 			case rw.renderChanged:
 				cause = fmt.Sprintf("We asked for a different rendering than last call: template params went %s -> %s. "+
 					"The server keeps a prompt state per rendering, so this call could only reuse what THIS rendering held "+
-					"last time and had to re-evaluate everything the other role appended since. Make params_thinking and "+
-					"params_execute agree on everything that is not a sampler.", orElse(rw.prevRender, "(none)"), orElse(render, "(none)"))
+					"last time and had to re-evaluate everything appended since. Every phase uses the entry's one params "+
+					"table, so two renderings in one turn are a fault in codehalter or a settings change mid-turn.", orElse(rw.prevRender, "(none)"), orElse(render, "(none)"))
 			case rw.idle >= idleEvictionSuspect:
 				cause = fmt.Sprintf("Both calls asked for the same rendering (%s) and the slot sat idle that whole time, "+
 					"which is the likeliest cause: servers reclaim idle slots and no setting prevents it. Nothing to fix "+
@@ -547,9 +442,8 @@ func (a *agent) recordStreamStats(sid, connLabel string, conn *LLMConnection, r 
 	if pMs > 0 || gMs > 0 {
 		sess.addTurnTiming(int64(pMs), int64(gMs))
 	}
-	// Per call, not per turn: a /spec loop is one turn that runs for hours. A summary runs
-	// on its own server and says nothing of this one.
-	if size := int(a.mainSlotTokens.Load()); size > 0 && r.promptTokens > 0 && !strings.EqualFold(conn.Purpose, purposeSummary) {
+	// Per call, not per turn: a /spec loop is one turn that runs for hours.
+	if size := int(a.mainSlotTokens.Load()); size > 0 && r.promptTokens > 0 {
 		speeds := &usageSpeeds{}
 		if pMs > 0 && r.evaluatedTokens > 0 {
 			speeds.PromptPerSec = float64(r.evaluatedTokens) * 1000 / pMs
@@ -664,36 +558,9 @@ func requestLogDelta(prev, body []byte) string {
 	return head + strings.ToValidUTF8(string(rest[n:]), "")
 }
 
-// think gets reasoning apart from on; onArgs gets tool-call argument deltas. A 400
-// refusing the closed-think continuation marks the entry and retries once without it.
+// think gets reasoning apart from on; onArgs gets tool-call argument deltas.
 func (a *agent) llmStream(ctx context.Context, sid string, conn *LLMConnection, messages []llmMessage, tools []map[string]any, on, think func(string), onArgs func(idx int, name, delta string)) (string, []toolCall, string, error) {
-	// Connections are copied freely, so the mark lives on the settings entry.
-	if conn != nil && conn.noThinkPrefill && !conn.noPrefill {
-		a.cfgMu.RLock()
-		i := a.entryIndex(conn)
-		rejected := i >= 0 && a.settings.LLM[i].noPrefill
-		a.cfgMu.RUnlock()
-		if rejected {
-			cp := *conn
-			cp.noPrefill = true
-			conn = &cp
-		}
-	}
-	text, calls, reasoning, err := a.llmStreamOnce(ctx, sid, conn, messages, tools, on, think, onArgs)
-	var he *llmHTTPError
-	if conn != nil && conn.noThinkPrefill && !conn.noPrefill && errors.As(err, &he) && he.Status == 400 && strings.Contains(he.Body, "continue_final_message") {
-		a.cfgMu.Lock()
-		if i := a.entryIndex(conn); i >= 0 && !a.settings.LLM[i].noPrefill {
-			a.settings.LLM[i].noPrefill = true
-			slog.Info("server rejects the closed-think continuation; thinking off is its own tool_choice / enable_thinking from here on, one prompt rendering per role",
-				"server", conn.Server, "model", conn.Model)
-		}
-		a.cfgMu.Unlock()
-		cp := *conn
-		cp.noPrefill = true
-		return a.llmStreamOnce(ctx, sid, &cp, messages, tools, on, think, onArgs)
-	}
-	return text, calls, reasoning, err
+	return a.llmStreamOnce(ctx, sid, conn, messages, tools, on, think, onArgs)
 }
 
 // Caller holds cfgMu. -1 for test mocks and probes.
@@ -753,7 +620,7 @@ func (a *agent) llmHTTPErrorFrom(sid, connLabel string, resp *http.Response) err
 		msg = apiErr.Error.Message
 	}
 	if strings.Contains(msg, "chat_template_kwargs") {
-		msg += "\n\nThis backend does not accept chat_template_kwargs (it is a llama.cpp / vLLM extension). Remove it from params_thinking / params_execute for this [[llm]] entry."
+		msg += "\n\nThis backend does not accept chat_template_kwargs (it is a llama.cpp / vLLM extension). Remove it from params for this [[llm]] entry."
 	}
 	return &llmHTTPError{Status: resp.StatusCode, Body: msg, Type: apiErr.Error.Type, URL: resp.Request.URL.String()}
 }
@@ -830,9 +697,6 @@ func (a *agent) llmStreamOnce(ctx context.Context, sid string, conn *LLMConnecti
 	a.warnChatTemplateKwargsIgnored(ctx, sid, conn, reqBody, res.reasoning.Len())
 
 	err = a.streamOutcomeError(conn, reqBody, res)
-	if err == nil {
-		a.warnPrefillEmpty(ctx, sid, conn, reqBody, res)
-	}
 	// An unusable generation is already in the completion total; name it, or the
 	// Done line ranks the worst turns as the most productive.
 	if err != nil && res.completionTokens > 0 {
@@ -858,10 +722,6 @@ type probeResult struct {
 	// llama.cpp's -np; 0 = unknown.
 	TotalSlots int
 }
-
-// usable is false for a dead server and for one whose /v1/models omits the model:
-// a gateway answers an unknown id with an empty 200, so neither is worth a call.
-func (r probeResult) usable() bool { return r.Reachable && (!r.ModelKnown || r.ModelLoaded) }
 
 // /v1/models works on every backend; /props is a llama.cpp-only enrichment.
 func probeLLM(ctx context.Context, conn *LLMConnection) probeResult {
@@ -1005,55 +865,30 @@ func (a *agent) connFor(role string) *LLMConnection {
 	return a.settings.ConnAt(0, role)
 }
 
-// Each failure costs a turn's note, so this only rides out a single timeout.
-const summaryMaxStrikes = 2
-
-// Bounded so a healthy server is not retired for the whole run; a new failure renews it.
-const summaryCooldown = 10 * time.Minute
-
-// The capacity peek is racy by design: falling back beats queueing. true means the
-// llm[0] fallback, the cue for a prefix-extension prompt that reuses its cache.
-func (a *agent) connForBackgroundLLM() (*LLMConnection, bool) {
+// connForBackgroundLLM is the connection for background work (turn notes, summary folds,
+// side questions): the session's own entry, so the request extends the cached conversation.
+// With two or more slots it runs beside the foreground; with one it takes its turn.
+func (a *agent) connForBackgroundLLM() *LLMConnection {
 	a.cfgMu.RLock()
 	defer a.cfgMu.RUnlock()
-	for i := 1; i < len(a.settings.LLM); i++ {
-		if !strings.EqualFold(a.settings.LLM[i].Purpose, purposeSummary) {
-			continue
-		}
-		if p, ok := a.connProbe[a.settings.LLM[i].Server+"\x00"+a.settings.LLM[i].Model]; ok && !p.usable() {
-			slog.Debug("background llm: summariser unusable, using llm[0]", "server", a.settings.LLM[i].Server)
-			break
-		}
-		if a.summaryStrikes.Load() >= summaryMaxStrikes &&
-			time.Since(time.Unix(0, a.summaryStruckAt.Load())) < summaryCooldown {
-			break
-		}
-		if i < len(a.connSems) && a.connSems[i] != nil &&
-			len(a.connSems[i]) < cap(a.connSems[i]) {
-			return a.settings.ConnAt(i, "execute"), false
-		}
-	}
+	c := a.settings.ConnAt(0, "execute")
 	// Display-only: the meter shows background work as llm[1], the entry's second slot;
 	// the server picks the real one.
-	c := a.settings.ConnAt(0, "execute")
 	if c != nil && a.settings.LLM[0].parallelCap() >= 2 {
 		c.Slot = 1
 	}
-	return c, true
+	return c
 }
 
 // setSettings installs loaded settings. A reload must not drop what was learned
-// about the same server and model: the probed total_slots for an unset parallel,
-// and a rejected closed-think continuation. Caller holds a.cfgMu for writing.
+// about the same server and model: the probed total_slots for an unset parallel.
+// Caller holds a.cfgMu for writing.
 func (a *agent) setSettings(s Settings) {
 	for i := range s.LLM {
 		c := &s.LLM[i]
 		if p := a.connProbe[c.Server+"\x00"+c.Model]; c.Parallel == nil && p.TotalSlots > 0 {
 			n := p.TotalSlots
 			c.Parallel = &n
-		}
-		if j := a.entryIndex(c); j >= 0 && a.settings.LLM[j].noPrefill {
-			c.noPrefill = true
 		}
 	}
 	a.settings = s
