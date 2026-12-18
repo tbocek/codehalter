@@ -796,9 +796,6 @@ func TestOrchestrateFoldsALongFinishedStep(t *testing.T) {
 	if got := text(next); strings.Contains(got, "probe output") || !strings.Contains(got, "it took 3 tool calls") || !strings.Contains(got, "coder written, round trip passes") {
 		t.Errorf("the next step still sees the transcript, or lacks the result:\n%s", got)
 	}
-	// first is everything up to and including step 1's EXECUTION message, then the
-	// thinking-off prefill, which is no part of the history.
-	first = first[:len(first)-1]
 	if len(next) < len(first) {
 		t.Fatalf("the next step's context has %d messages, the first step started with %d", len(next), len(first))
 	}
@@ -831,7 +828,6 @@ func TestLongStepContinuesFromItsOwnNotes(t *testing.T) {
 	wire := func(i int) []any { return mock.request(i)["messages"].([]any) }
 	text := func(m any) string { b, _ := json.Marshal(m); return string(b) }
 	step, ask, next := wire(1), wire(2), wire(3)
-	step = step[:len(step)-1] // the thinking-off prefill is no part of the history
 	samePrefix := func(name string, got []any) {
 		t.Helper()
 		if len(got) <= len(step) {
@@ -1069,5 +1065,33 @@ func TestPlanCheckDecidesDoneAndRestoresTheLastPassingState(t *testing.T) {
 	}
 	if kept, err := snapGit(s.Cwd, "show", "unfinished:out.txt"); err != nil || kept != "broken" {
 		t.Errorf("the unfinished file was not kept: %q, %v", kept, err)
+	}
+}
+
+func TestPlanCheckIsNotRunAgainOnUnchangedFiles(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	a, s, _ := planPhaseAgent(t)
+	count := filepath.Join(t.TempDir(), "count") // outside the project: not part of its state
+	s.setCheck("echo run >> " + count)
+	runs := func() int {
+		b, _ := os.ReadFile(count)
+		return strings.Count(string(b), "run")
+	}
+	for i := range 2 {
+		if ran, passed, _ := a.runPlanCheck(context.Background(), s, "step says done"); !ran || !passed {
+			t.Fatalf("call %d: ran=%v passed=%v, want a pass", i, ran, passed)
+		}
+	}
+	if got := runs(); got != 1 || s.check.passes != 1 {
+		t.Fatalf("the check ran %d times with %d states for unchanged files, want 1 and 1", got, s.check.passes)
+	}
+	if err := os.WriteFile(filepath.Join(s.Cwd, "new.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a.runPlanCheck(context.Background(), s, "step says done")
+	if got := runs(); got != 2 || s.check.passes != 2 {
+		t.Fatalf("after a file changed the check ran %d times with %d states, want 2 and 2", got, s.check.passes)
 	}
 }

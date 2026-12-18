@@ -21,7 +21,7 @@ func TestSpecRoundTestsAreReviewed(t *testing.T) {
 	found := `{"findings": [{"test": "f0_1_switches", "problem": "3: sleeps 200 ms for the tab to switch", "fix": "wait for the tab's state through the shared wait helper"}]}`
 	m := newMockLLM(t, sseText("Reviewing.\n"+found), sseText(`{"findings": []}`))
 	defer m.Close()
-	a.settings = Settings{LLM: []LLMConnection{*m.conn("execute")}}
+	a.settings = Settings{LLM: []LLMConnection{*m.conn()}}
 	cfg := &specConfig{SpecDir: "spec", OutDir: "rust", TestCmd: "true", LintCmd: "off", Items: map[string]specLedger{}}
 	r := &specRun{a: a, sid: sess.ID, sess: sess, cfg: cfg, idx: idx, outAbs: filepath.Join(sess.Cwd, "rust"), reasons: map[string]string{}}
 	writeTree(t, sess.Cwd, map[string]string{"rust/tests/switch.rs": "#[test]\nfn f0_1_switches() { std::thread::sleep(std::time::Duration::from_millis(200)); }\n"})

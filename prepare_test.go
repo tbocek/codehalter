@@ -263,7 +263,7 @@ func TestProbeAllLLMsConfigBeatsProbe(t *testing.T) {
 			}},
 		},
 	}
-	a.probeAllLLMs(context.Background())
+	a.probeLLMEntry(context.Background())
 
 	if a.mainSlotTokens.Load() != 128000 {
 		t.Errorf("mainSlotTokens: got %d, want 128000 (from settings.toml context_size)", a.mainSlotTokens.Load())
@@ -293,7 +293,7 @@ func TestProbeAllLLMsUndetectedFallsThroughToFalse(t *testing.T) {
 			}},
 		},
 	}
-	a.probeAllLLMs(context.Background())
+	a.probeLLMEntry(context.Background())
 
 	if a.mainSlotTokens.Load() != 0 {
 		t.Errorf("mainSlotTokens: got %d, want 0 (probe metadata-bare, no config override)", a.mainSlotTokens.Load())
@@ -326,7 +326,7 @@ func TestRenderLLMStatusWarnsModelNotInList(t *testing.T) {
 			}},
 		},
 	}
-	a.probeAllLLMs(context.Background())
+	a.probeLLMEntry(context.Background())
 
 	pr := a.connProbe[ts.URL+"\x00"+"qwopus3.6-27b"]
 	if !pr.ModelKnown {
@@ -373,7 +373,7 @@ func TestProbeAllLLMsExplicitFalseHonoured(t *testing.T) {
 			}},
 		},
 	}
-	a.probeAllLLMs(context.Background())
+	a.probeLLMEntry(context.Background())
 
 	if a.imagesSupported.Load() {
 		t.Errorf("imagesSupported: probe detected vision but user explicitly disabled, config must win")
@@ -401,7 +401,7 @@ func TestProbeAllLLMsAutoDetectsSlots(t *testing.T) {
 	defer ts.Close()
 
 	a := &agent{settings: Settings{LLM: []LLMConnection{{Server: ts.URL, Model: "qwen"}}}}
-	a.probeAllLLMs(context.Background())
+	a.probeLLMEntry(context.Background())
 
 	if got := a.settings.LLM[0].Parallel; *got != 2 {
 		t.Errorf("Parallel: got %d, want 2 (auto-detected from /props total_slots)", *got)
@@ -417,7 +417,7 @@ func TestLLMStatusQuotesReportedContext(t *testing.T) {
 	defer ts.Close()
 
 	a := &agent{settings: Settings{LLM: []LLMConnection{{Server: ts.URL, Model: "qwen"}}}}
-	a.probeAllLLMs(context.Background())
+	a.probeLLMEntry(context.Background())
 	status := a.renderLLMStatus()
 	if !strings.Contains(status, "65536 tokens/slot (per-slot n_ctx 65536 reported by the server") {
 		t.Errorf("status should cite the reported per-slot n_ctx, got:\n%s", status)
@@ -451,7 +451,7 @@ func TestProbeAllLLMsRouterModelProps(t *testing.T) {
 	defer ts.Close()
 
 	a := &agent{settings: Settings{LLM: []LLMConnection{{Server: ts.URL, Model: modelID}}}}
-	a.probeAllLLMs(context.Background())
+	a.probeLLMEntry(context.Background())
 
 	if got := gotModel.Load(); got == nil || *got != modelID {
 		t.Fatalf("router ?model= param: got %v, want %q (encoding bug truncates at ';')", got, modelID)
@@ -469,7 +469,7 @@ func TestProbeAllLLMsExplicitParallelWins(t *testing.T) {
 	defer ts.Close()
 
 	a := &agent{settings: Settings{LLM: []LLMConnection{{Server: ts.URL, Model: "qwen", Parallel: ptr(1)}}}}
-	a.probeAllLLMs(context.Background())
+	a.probeLLMEntry(context.Background())
 
 	if got := a.settings.LLM[0].Parallel; *got != 1 {
 		t.Errorf("Parallel: got %d, want 1 (explicit value must not be overwritten by total_slots)", *got)
@@ -632,7 +632,7 @@ func TestRenderLLMStatusNamesPurpose(t *testing.T) {
 	base := LLMConnection{Server: ts.URL, Model: "m", Parallel: ptr(1), ContextSize: ptr(128000)}
 	status := func(conns ...LLMConnection) string {
 		a := &agent{settings: Settings{LLM: conns}}
-		a.probeAllLLMs(context.Background())
+		a.probeLLMEntry(context.Background())
 		return a.renderLLMStatus()
 	}
 
@@ -642,14 +642,13 @@ func TestRenderLLMStatusNamesPurpose(t *testing.T) {
 	}
 	// A settings file with more entries: the rest are named as ignored, not listed as servers.
 	a := &agent{settings: Settings{LLM: []LLMConnection{base}, ignoredLLM: 1, path: "/x/settings.toml"}}
-	a.probeAllLLMs(context.Background())
+	a.probeLLMEntry(context.Background())
 	if got := a.renderLLMStatus(); !strings.Contains(got, "1 further [[llm]] entry is in /x/settings.toml ignored") || !strings.Contains(got, `purpose = "summary"`) {
 		t.Errorf("an ignored entry must be named:\n%s", got)
 	}
 }
 
-// Reloading the file must keep what was learned about the server: the probed
-// parallel and a rejected closed-think continuation.
+// Reloading the file must keep what was learned about the server: the probed parallel.
 func TestSettingsReloadKeepsWhatWasLearned(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	ts := llamaCppServer(65536, 2)
@@ -677,7 +676,7 @@ func TestSettingsReloadKeepsWhatWasLearned(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.ensureLLM(context.Background(), s, s.ID)
-	if p := a.settings.LLM[0].Parallel; p == nil || *p != 2 || cap(a.connSems[0]) != 2 {
+	if p := a.settings.LLM[0].Parallel; p == nil || *p != 2 || cap(a.connSem) != 2 {
 		t.Fatalf("after another session opened: parallel = %v, want 2 from the probe", p)
 	}
 }

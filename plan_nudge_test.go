@@ -30,7 +30,7 @@ func TestPlanTokenNudgeAsksForANewAngle(t *testing.T) {
 	defer mock.Close()
 	a.settings = Settings{LLM: []LLMConnection{{Server: mock.ts.URL, Model: "test-model"}}}
 
-	if _, err := a.runToolLoopSeeded(context.Background(), s.ID, a.connFor("thinking"),
+	if _, err := a.runToolLoopSeeded(context.Background(), s.ID, a.llmConn(),
 		[]llmMessage{{Role: "user", Content: "plan"}}, phasePolicy{}, "plan", false, 0); err != nil {
 		t.Fatalf("runToolLoop: %v", err)
 	}

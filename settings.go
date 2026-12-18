@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
@@ -34,15 +33,14 @@ type Settings struct {
 	retired []string
 }
 
-// Per-role sampler params share one prefix cache because samplers never enter the KV cache key.
+// LLMConnection is the one [[llm]] entry; every call is sent on it with its params.
 type LLMConnection struct {
 	// Server is the base URL (host root plus any proxy prefix), without /v1/chat/completions.
 	Server string `toml:"server"`
 	APIKey string `toml:"api_key,omitempty"`
 	Model  string `toml:"model"`
-	Tag    string `toml:"tag,omitempty"`
 
-	// Parallel is held per LLM call, not during tool dispatch; probeAllLLMs fills it from
+	// Parallel is held per LLM call, not during tool dispatch; probeLLMEntry fills it from
 	// llama.cpp total_slots when unset.
 	Parallel *int `toml:"parallel,omitempty"`
 	// Params is the one sampler table: every call reasons and is sent with it, whatever
@@ -54,12 +52,8 @@ type LLMConnection struct {
 	// ImageSupport nil means probe via /props or /v1/models launch args.
 	ImageSupport *bool `toml:"image_support,omitempty"`
 
-	// ExtraBody is the role-resolved params, set at runtime by ConnAt.
-	ExtraBody map[string]any `toml:"-"`
-
-	// Slot is a display index only, numbered across entries by slot (slotBase): a first
-	// entry with parallel=4 is llm[0] to llm[3], foreground llm[0] and background llm[1],
-	// and the second entry starts at llm[4]. llama.cpp picks the real KV slot.
+	// Slot is a display index only: foreground work shows as llm[0], background work as
+	// llm[1] when the entry has two or more slots. llama.cpp picks the real KV slot.
 	Slot int `toml:"-"`
 
 	// noTurnStats keeps a warm call's prefill out of the stats of a turn started meanwhile.
@@ -67,36 +61,6 @@ type LLMConnection struct {
 
 	// cacheLineage opts into the rewind check; only calls sharing a history (the tool loop) qualify.
 	cacheLineage bool
-}
-
-// samplerParams never reach the chat template, so they don't change the rendered prompt.
-// Every other params key is assumed to.
-var samplerParams = map[string]bool{
-	"frequency_penalty": true, "max_tokens": true, "min_p": true,
-	"n": true, "presence_penalty": true, "repeat_penalty": true,
-	"seed": true, "stop": true, "temperature": true, "top_k": true, "top_p": true,
-	// tool_choice only adds a grammar; the rendered prompt is unchanged.
-	"tool_choice": true,
-}
-
-// renderKey fingerprints the template-affecting params so a detected cache rewind can
-// name its cause. "" means none are configured.
-func renderKey(extra map[string]any) string {
-	keep := map[string]any{}
-	for k, v := range extra {
-		if !samplerParams[k] {
-			keep[k] = v
-		}
-	}
-	if len(keep) == 0 {
-		return ""
-	}
-	// encoding/json sorts map keys, so the key is deterministic.
-	b, err := json.Marshal(keep)
-	if err != nil {
-		return ""
-	}
-	return string(b)
 }
 
 func (c *LLMConnection) endpoint(path string) string {
@@ -232,31 +196,19 @@ func (a *agent) prewarmEnabled() bool {
 	return a.settings.Prewarm == nil || *a.settings.Prewarm
 }
 
-func (s *Settings) ConnAt(idx int, role string) *LLMConnection {
-	if idx < 0 || idx >= len(s.LLM) {
+// Conn is a copy of the one [[llm]] entry, nil when there is none.
+func (s *Settings) Conn() *LLMConnection {
+	if len(s.LLM) == 0 {
 		return nil
 	}
-	c := s.LLM[idx]
-	c.ExtraBody = c.Params
-	c.Tag = role
-	c.Slot = s.slotBase(idx)
+	c := s.LLM[0]
 	return &c
 }
 
-// slotBase is entry idx's first display slot: the slots of the entries before it come first.
-func (s *Settings) slotBase(idx int) int {
-	n := 0
-	for i := 0; i < idx && i < len(s.LLM); i++ {
-		n += s.LLM[i].parallelCap()
+// slotLabel names the entry by its display slots: llm[0], or llm[0-3] for parallel=4.
+func (s *Settings) slotLabel() string {
+	if n := s.LLM[0].parallelCap(); n > 1 {
+		return fmt.Sprintf("llm[0-%d]", n-1)
 	}
-	return n
-}
-
-// slotLabel names entry idx by its display slots: llm[4], or llm[0-3] for parallel=4.
-func (s *Settings) slotLabel(idx int) string {
-	base, n := s.slotBase(idx), s.LLM[idx].parallelCap()
-	if n > 1 {
-		return fmt.Sprintf("llm[%d-%d]", base, base+n-1)
-	}
-	return fmt.Sprintf("llm[%d]", base)
+	return "llm[0]"
 }

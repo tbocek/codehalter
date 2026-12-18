@@ -90,7 +90,7 @@ func TestCapHitLadder(t *testing.T) {
 	a, s := newTestAgent(t)
 	a.mainSlotTokens.Store(85248) // ample n_ctx room: these are cap hits, not the ceiling
 
-	res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn("execute"),
+	res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn(),
 		[]llmMessage{{Role: "user", Content: "go"}}, phasePolicy{}, "execute", false, 0)
 	if err != nil {
 		t.Fatalf("ladder should recover: %v", err)
@@ -128,7 +128,7 @@ func TestCapHitLadderDoubles(t *testing.T) {
 	a, s := newTestAgent(t)
 	a.mainSlotTokens.Store(85248)
 
-	res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn("execute"),
+	res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn(),
 		[]llmMessage{{Role: "user", Content: "go"}}, phasePolicy{}, "execute", false, 0)
 	if err != nil {
 		t.Fatalf("the doubled cap should recover: %v", err)
@@ -154,7 +154,7 @@ func TestCapHitLadderExhausted(t *testing.T) {
 	a, s := newTestAgent(t)
 	a.mainSlotTokens.Store(85248)
 
-	_, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn("execute"),
+	_, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn(),
 		[]llmMessage{{Role: "user", Content: "go"}}, phasePolicy{}, "execute", false, 0)
 	var ce *capHitError
 	if !errors.As(err, &ce) {
@@ -186,7 +186,7 @@ func TestStuckLadderFuzzyOutput(t *testing.T) {
 	a.tools.add(probe)
 	a.mainSlotTokens.Store(85248)
 
-	res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn("execute"),
+	res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn(),
 		[]llmMessage{{Role: "user", Content: "go"}}, phasePolicy{}, "execute", false, 0)
 	if err != nil {
 		t.Fatalf("stuck bail is a graceful exit, got error: %v", err)
@@ -228,7 +228,7 @@ func TestStuckCallIsNotRunAgainInTheSameTurn(t *testing.T) {
 	defer mock.Close()
 	step := func() toolLoopResult {
 		t.Helper()
-		res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn("execute"),
+		res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn(),
 			[]llmMessage{{Role: "user", Content: "look at the picture"}}, phasePolicy{terminals: map[string]bool{respondToolName: true}}, "execute", false, 0)
 		if err != nil {
 			t.Fatal(err)
@@ -376,7 +376,7 @@ func TestToolLoopRecordsToolUses(t *testing.T) {
 	}
 	withTools(a, echo)
 
-	res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn("execute"),
+	res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn(),
 		[]llmMessage{{Role: "user", Content: "please echo hello"}}, phasePolicy{}, "execute", true, 0)
 	if err != nil {
 		t.Fatalf("runToolLoop: %v", err)
@@ -441,7 +441,7 @@ func TestToolLoopRespondExits(t *testing.T) {
 
 	a := &agent{sessions: map[string]*Session{s.ID: s}}
 
-	res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn("execute"),
+	res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn(),
 		[]llmMessage{{Role: "user", Content: "answer me"}}, phasePolicy{terminals: map[string]bool{respondToolName: true}}, "execute", true, 0)
 	if err != nil {
 		t.Fatalf("runToolLoop: %v", err)
@@ -472,7 +472,7 @@ func TestRunToolLoopDenyGate(t *testing.T) {
 		execs++
 		return "did it", false
 	}))
-	res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn("execute"),
+	res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn(),
 		[]llmMessage{{Role: "user", Content: "go"}},
 		phasePolicy{deny: map[string]bool{"mutate": true}}, "plan", true, 0)
 	if err != nil {
@@ -495,7 +495,7 @@ func TestRunToolLoopMultiTerminalUpsert(t *testing.T) {
 	defer mock.Close()
 
 	a, s := newTestAgent(t)
-	res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn("execute"),
+	res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn(),
 		[]llmMessage{{Role: "user", Content: "go"}},
 		phasePolicy{terminals: map[string]bool{respondToolName: true, submitPlanToolName: true}}, "execute", true, 0)
 	if err != nil {
@@ -527,7 +527,7 @@ func TestToolLoopNoTerminalKeepsTextExit(t *testing.T) {
 
 	a := &agent{sessions: map[string]*Session{s.ID: s}}
 
-	res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn("execute"),
+	res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn(),
 		[]llmMessage{{Role: "user", Content: "go"}},
 		phasePolicy{}, "document", true, 0)
 	if err != nil {
@@ -554,7 +554,7 @@ func TestPlanSubmitPlanSeparatesAnswer(t *testing.T) {
 	}
 	a := &agent{sessions: map[string]*Session{s.ID: s}}
 
-	res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn("thinking"),
+	res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn(),
 		[]llmMessage{{Role: "user", Content: "what servers?"}},
 		phasePolicy{terminals: map[string]bool{submitPlanToolName: true, respondToolName: true}}, "plan", false, 0)
 	if err != nil {
@@ -587,7 +587,7 @@ func TestToolLoopEndsAReadOnlyStreak(t *testing.T) {
 	a.settings = Settings{LLM: []LLMConnection{{Server: mock.ts.URL, Model: "m",
 		Params: map[string]any{"temperature": 1.0}}}}
 
-	_, err := a.runToolLoopSeeded(context.Background(), s.ID, a.connFor("execute"),
+	_, err := a.runToolLoopSeeded(context.Background(), s.ID, a.llmConn(),
 		[]llmMessage{{Role: "user", Content: "go"}}, phasePolicy{terminals: map[string]bool{respondToolName: true}}, "execute", true, 0)
 	if err == nil || !strings.Contains(err.Error(), "in a row without an edit") {
 		t.Fatalf("err = %v, want the read-streak bail", err)
@@ -601,8 +601,7 @@ func TestToolLoopEndsAReadOnlyStreak(t *testing.T) {
 	}
 }
 
-// A nudge each stuck round, a swap to the thinking sampler (keeping a forced
-// tool_choice) at stuckEscalateRounds, a graceful bail at stuckBailRounds.
+// A nudge each stuck round, a graceful bail at stuckBailRounds.
 func TestToolLoopRepetitionLadder(t *testing.T) {
 	const toolName = "test_probe_a3f"
 	var execs int
@@ -626,7 +625,7 @@ func TestToolLoopRepetitionLadder(t *testing.T) {
 			Params: map[string]any{"temperature": 1.0},
 		}},
 	}
-	conn := a.connFor("execute")
+	conn := a.llmConn()
 	if conn == nil {
 		t.Fatalf("connFor(execute) returned nil")
 	}
@@ -689,7 +688,7 @@ func TestRepetitionLadderExemptsSuccessfulRunCommand(t *testing.T) {
 	mock := newMockLLM(t, resp...)
 	defer mock.Close()
 	a.settings = Settings{LLM: []LLMConnection{{Server: mock.ts.URL, Model: "test-model"}}}
-	conn := a.connFor("execute")
+	conn := a.llmConn()
 	if conn == nil {
 		t.Fatalf("connFor(execute) returned nil")
 	}
@@ -740,7 +739,7 @@ func TestToolLoopDoesNotEscalateOnDistinctArgs(t *testing.T) {
 		}},
 	}
 
-	conn := a.connFor("execute")
+	conn := a.llmConn()
 	if conn == nil {
 		t.Fatalf("connFor(execute) returned nil")
 	}
@@ -774,7 +773,7 @@ func TestPhaseContractNudge(t *testing.T) {
 		mock := newMockLLM(t, responses...)
 		t.Cleanup(mock.Close)
 		a, s := newTestAgent(t)
-		res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn("execute"),
+		res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn(),
 			[]llmMessage{{Role: "user", Content: "go"}}, policy, "execute", true, 0)
 		if err != nil {
 			t.Fatalf("runToolLoop: %v", err)
@@ -822,7 +821,7 @@ func TestSteeringLandsBetweenRounds(t *testing.T) {
 		return "probed", false
 	}), respondTool)
 
-	res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn("execute"),
+	res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn(),
 		[]llmMessage{{Role: "user", Content: "go"}},
 		phasePolicy{terminals: map[string]bool{respondToolName: true}}, "execute", true, 0)
 	if err != nil {
@@ -864,7 +863,7 @@ func TestBackgroundNoteReachesTheLoopMidTurn(t *testing.T) {
 	defer mock.Close()
 	a.settings = Settings{LLM: []LLMConnection{{Server: mock.ts.URL, Model: "test-model"}}}
 
-	if _, err := a.runToolLoopSeeded(context.Background(), s.ID, a.connFor("execute"),
+	if _, err := a.runToolLoopSeeded(context.Background(), s.ID, a.llmConn(),
 		[]llmMessage{{Role: "user", Content: "go"}}, phasePolicy{}, "execute", true, 0); err != nil {
 		t.Fatalf("runToolLoop: %v", err)
 	}
@@ -897,7 +896,7 @@ func TestSteerAndNoteShareOneMessage(t *testing.T) {
 	)
 	defer mock.Close()
 
-	if _, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn("execute"),
+	if _, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn(),
 		[]llmMessage{{Role: "user", Content: "go"}},
 		phasePolicy{terminals: map[string]bool{respondToolName: true}}, "execute", true, 0); err != nil {
 		t.Fatalf("runToolLoop: %v", err)
@@ -940,7 +939,7 @@ func TestPlanRoundNudgeAsksToSubmit(t *testing.T) {
 	defer mock.Close()
 	a.settings = Settings{LLM: []LLMConnection{{Server: mock.ts.URL, Model: "test-model"}}}
 
-	if _, err := a.runToolLoopSeeded(context.Background(), s.ID, a.connFor("thinking"),
+	if _, err := a.runToolLoopSeeded(context.Background(), s.ID, a.llmConn(),
 		[]llmMessage{{Role: "user", Content: "plan"}}, phasePolicy{}, "plan", false, 0); err != nil {
 		t.Fatalf("runToolLoop: %v", err)
 	}
@@ -992,7 +991,7 @@ func TestToolLoopParksOnRespondWhileJobRuns(t *testing.T) {
 		}
 	}()
 
-	res, err := h.agent.runToolLoopSeeded(context.Background(), h.sess.ID, mock.conn("execute"),
+	res, err := h.agent.runToolLoopSeeded(context.Background(), h.sess.ID, mock.conn(),
 		[]llmMessage{{Role: "user", Content: "run the suite and report"}}, phasePolicy{terminals: map[string]bool{respondToolName: true}}, "execute", true, 0)
 	if err != nil {
 		t.Fatalf("runToolLoop: %v", err)
@@ -1038,7 +1037,7 @@ func TestToolLoopRespondDoesNotEndOverQueuedInput(t *testing.T) {
 		}
 		return parseArgs(args).str("message"), false
 	}))
-	res, err := h.agent.runToolLoopSeeded(context.Background(), h.sess.ID, mock.conn("execute"),
+	res, err := h.agent.runToolLoopSeeded(context.Background(), h.sess.ID, mock.conn(),
 		[]llmMessage{{Role: "user", Content: "run the suite"}}, phasePolicy{terminals: map[string]bool{respondToolName: true}}, "execute", true, 0)
 	if err != nil || res.Text != "the suite passed" || mock.callCount() != 2 {
 		t.Errorf("res=%q err=%v calls=%d, want the second respond, written after the job's exit", res.Text, err, mock.callCount())
@@ -1062,7 +1061,7 @@ func TestToolLoopParksForBackgroundJobs(t *testing.T) {
 		mock := newMockLLM(t, responses...)
 		defer mock.Close()
 		h.agent.tools.add(Tool{Def: map[string]any{"type": "function", "function": map[string]any{"name": "run_background", "parameters": map[string]any{"type": "object"}}}, Execute: runBackgroundExecute})
-		if _, err := h.agent.runToolLoopSeeded(context.Background(), h.sess.ID, mock.conn("execute"),
+		if _, err := h.agent.runToolLoopSeeded(context.Background(), h.sess.ID, mock.conn(),
 			[]llmMessage{{Role: "user", Content: "run it"}}, phasePolicy{terminals: map[string]bool{respondToolName: true}}, "execute", true, 0); err != nil {
 			t.Fatal(err)
 		}
@@ -1379,7 +1378,7 @@ func TestToolLoopWaitsForARestartingServer(t *testing.T) {
 		}
 	}()
 	a, s := newTestAgent(t)
-	conn := &LLMConnection{Server: "http://" + addr, Model: "m", Tag: "execute"}
+	conn := &LLMConnection{Server: "http://" + addr, Model: "m"}
 	res, err := a.runToolLoopSeeded(context.Background(), s.ID, conn, []llmMessage{{Role: "user", Content: "go"}}, phasePolicy{}, "execute", false, 0)
 	if err != nil || res.Text != "back" {
 		t.Fatalf("res=%q err=%v, want the reply once the server listens again", res.Text, err)
@@ -1418,7 +1417,7 @@ func TestToolLoopExtendsAProductiveStepOnce(t *testing.T) {
 		defer mock.Close()
 		a, s := newTestAgent(t)
 		withTools(a, fake("edit_file", "file written successfully "), fake("run_command", "exit 0\n\nbuilt "))
-		res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn("execute"),
+		res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn(),
 			[]llmMessage{{Role: "user", Content: "build the page"}}, phasePolicy{terminals: map[string]bool{respondToolName: true}}, "execute", false, 0)
 		return res, err, mock.callCount()
 	}
@@ -1524,7 +1523,7 @@ func TestToolLoopFoldsOnContextFull(t *testing.T) {
 
 	a, s := setup(t)
 	mock := refusingLLM(t, ctxFull, ctxFull, sseText("done"))
-	res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn("execute"), a.buildLLMContext(s), phasePolicy{}, "execute", false, 0)
+	res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn(), a.buildLLMContext(s), phasePolicy{}, "execute", false, 0)
 	if err != nil || res.Text != "done" || mock.callCount() != 3 {
 		t.Fatalf("res=%q err=%v calls=%d, want the reply after two folds", res.Text, err, mock.callCount())
 	}
@@ -1539,7 +1538,7 @@ func TestToolLoopFoldsOnContextFull(t *testing.T) {
 
 	a, s = setup(t)
 	mock = refusingLLM(t, ctxFull)
-	_, err = a.runToolLoopSeeded(context.Background(), s.ID, mock.conn("document"), a.buildLLMContext(s), phasePolicy{}, "document", false, 0)
+	_, err = a.runToolLoopSeeded(context.Background(), s.ID, mock.conn(), a.buildLLMContext(s), phasePolicy{}, "document", false, 0)
 	if !isContextFull(err) || mock.callCount() != 1 || s.Summary != "" || len(s.Messages) != 5 {
 		t.Errorf("document phase: err=%v calls=%d summary=%q messages=%d, want the refusal and no fold", err, mock.callCount(), s.Summary, len(s.Messages))
 	}
@@ -1877,7 +1876,7 @@ func TestToolLoopEndsAStepThatStopsItsOwnJobs(t *testing.T) {
 	// Without the limit the respond would wait for the fake jobs, which never exit.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_, err := a.runToolLoopSeeded(ctx, s.ID, mock.conn("execute"),
+	_, err := a.runToolLoopSeeded(ctx, s.ID, mock.conn(),
 		[]llmMessage{{Role: "user", Content: "find the failing input"}}, phasePolicy{terminals: map[string]bool{respondToolName: true}}, "execute", false, 0)
 	if err == nil || !strings.Contains(err.Error(), "stopped 3 of its own jobs before they finished (job 1 after") {
 		t.Fatalf("err = %v, want the step ended at the third stopped job", err)
@@ -1931,7 +1930,7 @@ func TestJobsStoppedBy(t *testing.T) {
 	}
 }
 
-// A gateway that added its own message after the prefill made every executor call come
+// A server that answered every executor call with nothing made every call come
 // back empty, and the step failed as "executor exited without calling respond". Two empty
 // replies in a row now say what they are; one is a slip the nudge fixes, and prose is the model's.
 func TestEmptyRepliesAreNamed(t *testing.T) {

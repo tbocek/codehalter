@@ -43,7 +43,7 @@ func (r *specRun) reviewTests(ctx context.Context, item, base string, ch specCha
 		return nil
 	}
 	r.a.cfgMu.RLock()
-	conn := r.a.settings.ConnAt(0, "execute")
+	conn := r.a.settings.Conn()
 	r.a.cfgMu.RUnlock()
 	if conn == nil {
 		return nil

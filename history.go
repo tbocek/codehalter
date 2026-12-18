@@ -422,8 +422,10 @@ func (a *agent) checkpointStep(ctx context.Context, sess *Session, conn *LLMConn
 	sess.checkpointNotBefore = last + checkpointTokens/4
 	// The connection, tools and messages of the step itself, so the request is the
 	// cached prompt plus one message. tool_choice is a grammar, not part of the prompt.
-	ask := conn.withBody("max_tokens", 3000)
-	delete(ask.ExtraBody, "tool_choice")
+	// No cap of its own: the request reasons like any other call, and a smaller cap
+	// was used up by the reasoning before the notes were written.
+	ask := conn.withBody("tool_choice", nil) // a copy; the key is removed below
+	delete(ask.Params, "tool_choice")
 	ask.cacheLineage = false
 	msgs := append(slices.Clone(messages), llmMessage{Role: "user", Content: checkpointPrompt})
 	notes, toolCalls, _, err := a.llmStream(ctx, sess.ID, ask, msgs, tools, nil, nil, nil)

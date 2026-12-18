@@ -126,29 +126,6 @@ func TestRenderSettingsSourcesMarksShadowed(t *testing.T) {
 	}
 }
 
-// Anything that is not a sampler, unknown fields included, counts as a rendering change.
-func TestRenderKey(t *testing.T) {
-	type m = map[string]any
-	for _, c := range []struct {
-		name string
-		a, b m
-		same bool
-	}{
-		{"samplers never enter the key", m{"temperature": 1.0, "top_p": 0.95, "max_tokens": 8000}, nil, true},
-		// llama.cpp turns tool_choice into a grammar and leaves the prompt tokens alone.
-		{"tool_choice is a grammar", m{"temperature": 0.7, "tool_choice": "required"}, m{"tool_choice": "none"}, true},
-		// Map iteration order is random; a flapping key would report a rewind every other call.
-		{"canonical", m{"temperature": 1.0, "chat_template_kwargs": m{"preserve_thinking": true, "enable_thinking": true}},
-			m{"temperature": 0.6, "chat_template_kwargs": m{"enable_thinking": true, "preserve_thinking": true}}, true},
-		{"chat_template_kwargs count", m{"chat_template_kwargs": m{"enable_thinking": false}}, m{"temperature": 0.7}, false},
-		{"unknown fields count", m{"reasoning_effort": "low"}, nil, false},
-	} {
-		if ka, kb := renderKey(c.a), renderKey(c.b); (ka == kb) != c.same {
-			t.Errorf("%s: %q vs %q, want same=%v", c.name, ka, kb, c.same)
-		}
-	}
-}
-
 // The seed file gives the entry one sampler table and none of the retired keys, and
 // codehalter adds nothing of its own to it: no chat_template_kwargs, so no second rendering.
 func TestSeedSettingsHaveOneSamplerTable(t *testing.T) {
@@ -163,10 +140,7 @@ func TestSeedSettingsHaveOneSamplerTable(t *testing.T) {
 	if un := md.Undecoded(); len(un) > 0 {
 		t.Errorf("res/settings.toml has keys codehalter does not read: %v", un)
 	}
-	for _, role := range []string{"thinking", "execute"} {
-		c := s.ConnAt(0, role)
-		if _, set := c.ExtraBody["chat_template_kwargs"]; set || c.ExtraBody["temperature"] != s.LLM[0].Params["temperature"] {
-			t.Errorf("%s: body = %v, want the entry's params as they are", role, c.ExtraBody)
-		}
+	if _, set := s.Conn().Params["chat_template_kwargs"]; set {
+		t.Errorf("the seed params must leave reasoning as the template has it: %v", s.Conn().Params)
 	}
 }

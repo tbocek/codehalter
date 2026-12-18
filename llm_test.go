@@ -21,21 +21,21 @@ import (
 
 // An in-flight llmStream releases on the channel it acquired, so an unchanged
 // reload must not swap it.
-func TestBuildConnSemsIdempotent(t *testing.T) {
+func TestBuildConnSemIdempotent(t *testing.T) {
 	a := &agent{settings: Settings{LLM: []LLMConnection{{Server: "s", Model: "m"}}}}
-	a.buildConnSems()
-	first := a.connSems[0]
+	a.buildConnSem()
+	first := a.connSem
 
-	a.buildConnSems() // same shape → must reuse the same channel
-	if a.connSems[0] != first {
-		t.Fatal("buildConnSems swapped the channel on an unchanged reload: would orphan in-flight permits")
+	a.buildConnSem() // same shape → must reuse the same channel
+	if a.connSem != first {
+		t.Fatal("buildConnSem swapped the channel on an unchanged reload: would orphan in-flight permits")
 	}
 
 	v := cap(first) + 3
 	a.settings.LLM[0].Parallel = &v
-	a.buildConnSems()
-	if a.connSems[0] == first || cap(a.connSems[0]) != cap(first)+3 {
-		t.Errorf("cap change should rebuild: got cap %d, want %d", cap(a.connSems[0]), cap(first)+3)
+	a.buildConnSem()
+	if a.connSem == first || cap(a.connSem) != cap(first)+3 {
+		t.Errorf("cap change should rebuild: got cap %d, want %d", cap(a.connSem), cap(first)+3)
 	}
 }
 
@@ -48,7 +48,7 @@ func TestCfgConcurrentReloadAndRead(t *testing.T) {
 			{Server: "http://a", Model: "m0", Parallel: ptr(p)},
 			{Server: "http://b", Model: "m1", Parallel: ptr(1)},
 		}}
-		a.buildConnSems()
+		a.buildConnSem()
 		a.cfgMu.Unlock()
 	}
 	reload(2)
@@ -79,7 +79,7 @@ func TestCfgConcurrentReloadAndRead(t *testing.T) {
 					return
 				default:
 					_ = a.connForBackgroundLLM()
-					_ = a.connFor("execute")
+					_ = a.llmConn()
 				}
 			}
 		}()
@@ -139,7 +139,7 @@ func TestFinishLengthClassification(t *testing.T) {
 		a, _ := newTestAgent(t)
 		a.settings = Settings{LLM: []LLMConnection{{Server: mock.ts.URL, Model: "m"}}}
 		a.mainSlotTokens.Store(85248)
-		conn := a.connFor("thinking")
+		conn := a.llmConn()
 		if conn == nil {
 			t.Fatalf("connFor returned nil")
 		}
@@ -180,7 +180,7 @@ func TestReasoningArrivesUnderEitherSpelling(t *testing.T) {
 		mock := newMockLLM(t, sse(field))
 		a, _ := newTestAgent(t)
 		a.settings = Settings{LLM: []LLMConnection{{Server: mock.ts.URL, Model: "m"}}}
-		conn := a.connFor("thinking")
+		conn := a.llmConn()
 		if conn == nil {
 			mock.Close()
 			t.Fatalf("%s: connFor returned nil", field)
@@ -227,24 +227,6 @@ func TestIsTransientStreamError(t *testing.T) {
 	}
 }
 
-func TestThinkingOn(t *testing.T) {
-	cases := []struct {
-		name string
-		body map[string]any
-		want bool
-	}{
-		{"no kwargs", map[string]any{}, true},
-		{"empty kwargs", map[string]any{"chat_template_kwargs": map[string]any{}}, true},
-		{"enabled", map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": true}}, true},
-		{"disabled", map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": false}}, false},
-	}
-	for _, c := range cases {
-		if got := thinkingOn(c.body); got != c.want {
-			t.Errorf("%s: thinkingOn=%v, want %v", c.name, got, c.want)
-		}
-	}
-}
-
 // The turn stats count only evaluated prompt tokens; a warm call counts nothing.
 func TestLLMStreamRecordsTurnStats(t *testing.T) {
 	frames := func(extra map[string]any) string {
@@ -282,7 +264,7 @@ func TestLLMStreamRecordsTurnStats(t *testing.T) {
 			defer mock.Close()
 			a, s := newTestAgent(t)
 			s.startTurn(time.Now())
-			conn := mock.conn("execute")
+			conn := mock.conn()
 			conn.noTurnStats = c.warm
 			if _, _, _, err := a.llmStream(context.Background(), s.ID, conn, []llmMessage{{Role: "user", Content: "hi"}}, nil, nil, nil, nil); err != nil {
 				t.Fatalf("llmStream: %v", err)
@@ -296,49 +278,6 @@ func TestLLMStreamRecordsTurnStats(t *testing.T) {
 	}
 }
 
-// Fires once per Server+Model, and only for a user-set enable_thinking=false.
-func TestWarnsWhenServerIgnoresThinkingOff(t *testing.T) {
-	reasoned, _ := json.Marshal(map[string]any{"choices": []map[string]any{{
-		"delta": map[string]any{"reasoning_content": "still thinking about it"},
-	}}})
-	sseReasoned := fmt.Sprintf("data: %s\n\ndata: [DONE]\n\n", reasoned)
-
-	warned := func(t *testing.T, role, body string) bool {
-		t.Helper()
-		mock := newMockLLM(t, body)
-		defer mock.Close()
-		a, s := newTestAgent(t)
-		// "execute" stands for an entry whose own params turn reasoning off; "thinking" for one that does not.
-		entry := LLMConnection{Server: mock.ts.URL, Model: "m"}
-		if role == "execute" {
-			entry.Params = map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": false}}
-		}
-		a.settings = Settings{LLM: []LLMConnection{entry}}
-		conn := a.connFor(role)
-		if conn == nil {
-			t.Fatalf("connFor(%s) returned nil", role)
-		}
-		if _, _, _, err := a.llmStream(context.Background(), s.ID, conn,
-			[]llmMessage{{Role: "user", Content: "go"}}, nil, nil, nil, nil); err != nil {
-			t.Fatalf("llmStream(%s): %v", role, err)
-		}
-		_, seen := a.ctkIgnored.Load(conn.Server + "\x00" + conn.Model)
-		return seen
-	}
-
-	// execute carries enable_thinking=false, and the server reasoned regardless.
-	if !warned(t, "execute", sseReasoned) {
-		t.Error("server ignored enable_thinking=false and nothing was reported")
-	}
-	// thinking asked for no such thing, so reasoning is exactly what was ordered.
-	if warned(t, "thinking", sseReasoned) {
-		t.Error("warned about reasoning on the role that requested it")
-	}
-	if warned(t, "execute", sseText("done")) {
-		t.Error("warned although the server produced no reasoning")
-	}
-}
-
 func TestRejectedChatTemplateKwargsNamesTheSetting(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":{"message":"Unrecognized request argument supplied: chat_template_kwargs"}}`, http.StatusBadRequest)
@@ -348,7 +287,7 @@ func TestRejectedChatTemplateKwargsNamesTheSetting(t *testing.T) {
 	a, s := newTestAgent(t)
 	a.settings = Settings{LLM: []LLMConnection{{Server: ts.URL, Model: "gpt-x",
 		Params: map[string]any{"chat_template_kwargs": map[string]any{"enable_thinking": false}}}}}
-	conn := a.connFor("execute")
+	conn := a.llmConn()
 	if conn == nil {
 		t.Fatal("connFor returned nil")
 	}
@@ -409,7 +348,7 @@ func TestLLMStreamParsesTextAndTools(t *testing.T) {
 	text, calls, _, err := a.llmStream(
 		context.Background(),
 		"", // unscoped: no session log
-		mock.conn("execute"),
+		mock.conn(),
 		[]llmMessage{{Role: "user", Content: "hi"}},
 		nil,
 		func(tok string) { collected.WriteString(tok) },
@@ -461,7 +400,7 @@ func TestLLMStreamSurfacesInStreamError(t *testing.T) {
 
 			a := &agent{}
 			_, _, _, err := a.llmStream(
-				context.Background(), "", mock.conn("execute"),
+				context.Background(), "", mock.conn(),
 				[]llmMessage{{Role: "user", Content: "hi"}}, nil, nil, nil, nil,
 			)
 			if err == nil {
@@ -533,15 +472,13 @@ func TestEveryCallReportsUsageAndSpeeds(t *testing.T) {
 	}
 }
 
-// The startup lines name an entry by the slots the request lines use.
+// The startup line names the entry by the slots the request lines use.
 func TestSlotLabel(t *testing.T) {
-	s := Settings{LLM: []LLMConnection{{Parallel: ptr(4)}, {Parallel: ptr(1)}, {Parallel: ptr(2)}}}
-	var got []string
-	for i := range s.LLM {
-		got = append(got, s.slotLabel(i))
-	}
-	if want := "llm[0-3] llm[4] llm[5-6]"; strings.Join(got, " ") != want {
-		t.Errorf("labels = %v, want %s", got, want)
+	for want, n := range map[string]int{"llm[0]": 1, "llm[0-3]": 4} {
+		s := Settings{LLM: []LLMConnection{{Parallel: ptr(n)}}}
+		if got := s.slotLabel(); got != want {
+			t.Errorf("parallel=%d: label %s, want %s", n, got, want)
+		}
 	}
 }
 
@@ -553,7 +490,7 @@ func TestBackgroundWorkRunsOnTheOneEntry(t *testing.T) {
 		parallel, wantSlot int
 	}{{1, 0}, {2, 1}, {4, 1}} {
 		a := &agent{settings: Settings{LLM: []LLMConnection{{Server: "u", Model: "m", Parallel: ptr(c.parallel)}}}}
-		a.buildConnSems()
+		a.buildConnSem()
 		if bg := a.connForBackgroundLLM(); bg == nil || bg.Server != "u" || bg.Slot != c.wantSlot {
 			t.Errorf("parallel=%d: got %+v, want server u slot %d", c.parallel, bg, c.wantSlot)
 		}
@@ -580,9 +517,7 @@ func TestOnlyTheFirstLLMEntryIsUsed(t *testing.T) {
 	if len(s.LLM) != 1 || s.LLM[0].Server != "http://a" || s.ignoredLLM != 1 {
 		t.Fatalf("got %d entries (first %q), %d ignored; want the first entry alone and 1 ignored", len(s.LLM), s.LLM[0].Server, s.ignoredLLM)
 	}
-	for _, role := range []string{"thinking", "execute"} {
-		if got := s.ConnAt(0, role).ExtraBody["temperature"]; got != 1.0 {
-			t.Errorf("%s: temperature = %v, want the entry's one sampler (1.0)", role, got)
-		}
+	if got := s.Conn().Params["temperature"]; got != 1.0 {
+		t.Errorf("temperature = %v, want the entry's one sampler (1.0)", got)
 	}
 }

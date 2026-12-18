@@ -48,7 +48,7 @@ func TestCacheLineage(t *testing.T) {
 	// Healthy: cached is always the previous prompt minus 4.
 	healthy := [][2]int{{11307, 5348}, {11483, 11303}, {11666, 11479}, {12732, 11662}}
 	for _, c := range healthy {
-		if n := s.noteCacheLineage(c[0], c[1], "", at()).tokens; n != 0 {
+		if n := s.noteCacheLineage(c[0], c[1], at()).tokens; n != 0 {
 			t.Errorf("prompt=%d cached=%d: reported a %d-token rewind, want none", c[0], c[1], n)
 		}
 	}
@@ -59,10 +59,10 @@ func TestCacheLineage(t *testing.T) {
 	// The last case loses 65 tokens: under the slack, deliberately not reported.
 	s2 := &Session{}
 	s2.startTurn(time.Now())
-	s2.noteCacheLineage(15346, 5348, "", at()) // first call: no comparison point
+	s2.noteCacheLineage(15346, 5348, at()) // first call: no comparison point
 	broken := [][3]int{{15346, 8475, 6871}, {17000, 7002, 8344}, {17100, 17035, 0}}
 	for _, c := range broken {
-		if n := s2.noteCacheLineage(c[0], c[1], "", at()).tokens; n != c[2] {
+		if n := s2.noteCacheLineage(c[0], c[1], at()).tokens; n != c[2] {
 			t.Errorf("prompt=%d cached=%d: got %d, want %d", c[0], c[1], n, c[2])
 		}
 	}
@@ -74,33 +74,33 @@ func TestCacheLineage(t *testing.T) {
 	// No cache split can't be judged and must not make the next call look like a rewind.
 	s3 := &Session{}
 	s3.startTurn(time.Now())
-	s3.noteCacheLineage(9000, -1, "", at())
-	if n := s3.noteCacheLineage(9100, -1, "", at()).tokens; n != 0 {
+	s3.noteCacheLineage(9000, -1, at())
+	if n := s3.noteCacheLineage(9100, -1, at()).tokens; n != 0 {
 		t.Errorf("no cache info: got %d, want 0", n)
 	}
-	if n := s3.noteCacheLineage(9200, 9096, "", at()).tokens; n != 0 {
+	if n := s3.noteCacheLineage(9200, 9096, at()).tokens; n != 0 {
 		t.Errorf("after no cache info: got %d, want 0", n)
 	}
 
 	// A much smaller prompt is a context reset, not a rewind; a small shrink still counts.
 	s5 := &Session{}
 	s5.startTurn(time.Now())
-	s5.noteCacheLineage(115135, 115000, "", at())
-	if n := s5.noteCacheLineage(5970, 0, "", at()).tokens; n != 0 {
+	s5.noteCacheLineage(115135, 115000, at())
+	if n := s5.noteCacheLineage(5970, 0, at()).tokens; n != 0 {
 		t.Errorf("context reset reported as a %d-token rewind", n)
 	}
 	s6 := &Session{}
 	s6.startTurn(time.Now())
-	s6.noteCacheLineage(72033, 71900, "", at())
-	if n := s6.noteCacheLineage(71997, 0, "", at()).tokens; n != 72033 {
+	s6.noteCacheLineage(72033, 71900, at())
+	if n := s6.noteCacheLineage(71997, 0, at()).tokens; n != 72033 {
 		t.Errorf("genuine loss after a 36-token shrink: got %d, want 72033", n)
 	}
 
 	s4 := &Session{}
 	s4.startTurn(time.Now())
-	s4.noteCacheLineage(30000, 29996, "", at())
+	s4.noteCacheLineage(30000, 29996, at())
 	s4.resetCacheLineage()
-	if n := s4.noteCacheLineage(12000, 0, "", at()).tokens; n != 0 {
+	if n := s4.noteCacheLineage(12000, 0, at()).tokens; n != 0 {
 		t.Errorf("after compaction: got %d, want 0", n)
 	}
 }
@@ -110,10 +110,10 @@ func TestCacheLineageSpansTurns(t *testing.T) {
 	at := lineageClock()
 	s := &Session{}
 	s.startTurn(time.Now())
-	s.noteCacheLineage(51594, 51590, "", at())
+	s.noteCacheLineage(51594, 51590, at())
 
 	s.startTurn(time.Now())
-	if n := s.noteCacheLineage(51163, 21128, "", at()).tokens; n != 51594-21128 {
+	if n := s.noteCacheLineage(51163, 21128, at()).tokens; n != 51594-21128 {
 		t.Errorf("first call after a turn boundary: got %d, want %d", n, 51594-21128)
 	}
 	if r := s.turnStats(); r.cacheRewinds != 1 {
@@ -125,7 +125,7 @@ func TestCacheLineageSpansTurns(t *testing.T) {
 	if r := s.turnStats(); r.cacheRewinds != 0 || r.cacheRewound != 0 {
 		t.Errorf("turn 3: rewinds=%d rewound=%d, want 0 and 0", r.cacheRewinds, r.cacheRewound)
 	}
-	if n := s.noteCacheLineage(51500, 51159, "", at()).tokens; n != 0 {
+	if n := s.noteCacheLineage(51500, 51159, at()).tokens; n != 0 {
 		t.Errorf("healthy first call of turn 3: got %d, want 0", n)
 	}
 }
@@ -164,51 +164,6 @@ func TestKeepWindowStart(t *testing.T) {
 	}
 }
 
-func TestCacheLineageNamesTheRenderChange(t *testing.T) {
-	at := lineageClock()
-	const (
-		think = `{"chat_template_kwargs":{"preserve_thinking":true}}`
-		exec  = `{"chat_template_kwargs":{"enable_thinking":false}}`
-	)
-	s := &Session{}
-	s.startTurn(time.Now())
-	s.noteCacheLineage(71997, 71000, think, at())
-
-	rw := s.noteCacheLineage(71997, 0, exec, at())
-	if rw.tokens != 71997 || !rw.renderChanged {
-		t.Errorf("flip to %s: got n=%d changed=%v, want 71997 and true", exec, rw.tokens, rw.renderChanged)
-	}
-	if rw.prevRender != think {
-		t.Errorf("previous rendering = %q, want %q", rw.prevRender, think)
-	}
-
-	if rw := s.noteCacheLineage(99614, 71993, exec, at()); rw.tokens != 0 || rw.renderChanged {
-		t.Errorf("second call under the new rendering: got n=%d changed=%v, want 0 and false", rw.tokens, rw.renderChanged)
-	}
-
-	if rw := s.noteCacheLineage(99614, 72029, think, at()); rw.tokens != 27585 || !rw.renderChanged {
-		t.Errorf("flip back: got n=%d changed=%v, want 27585 and true", rw.tokens, rw.renderChanged)
-	}
-	if r := s.turnStats(); r.cacheRewinds != 2 || r.cacheRewindsRender != 2 {
-		t.Errorf("rewinds=%d of which render changes=%d, want 2 and 2", r.cacheRewinds, r.cacheRewindsRender)
-	}
-
-	s2 := &Session{}
-	s2.startTurn(time.Now())
-	s2.noteCacheLineage(51594, 51590, think, at())
-	if rw := s2.noteCacheLineage(51163, 21128, think, at()); rw.tokens == 0 || rw.renderChanged {
-		t.Errorf("rewind with a stable rendering: got n=%d changed=%v, want a rewind and false", rw.tokens, rw.renderChanged)
-	}
-	if r := s2.turnStats(); r.cacheRewinds != 1 || r.cacheRewindsRender != 0 {
-		t.Errorf("rewinds=%d of which render changes=%d, want 1 and 0", r.cacheRewinds, r.cacheRewindsRender)
-	}
-
-	s2.resetCacheLineage()
-	if rw := s2.noteCacheLineage(9000, 0, exec, at()); rw.tokens != 0 || rw.renderChanged || rw.prevRender != "" {
-		t.Errorf("after compaction: got n=%d prev=%q changed=%v, want 0, \"\" and false", rw.tokens, rw.prevRender, rw.renderChanged)
-	}
-}
-
 // The idle gap tells a server-side eviction from a mid-prompt rewrite.
 func TestCacheLineageTimesTheGap(t *testing.T) {
 	base := time.Date(2026, 8, 21, 22, 0, 0, 0, time.UTC)
@@ -216,14 +171,14 @@ func TestCacheLineageTimesTheGap(t *testing.T) {
 	s.startTurn(base)
 
 	// No previous call: reporting uptime would read as a stall.
-	if rw := s.noteCacheLineage(51594, 51590, "", base); rw.idle != 0 {
+	if rw := s.noteCacheLineage(51594, 51590, base); rw.idle != 0 {
 		t.Errorf("first call: idle=%v, want 0", rw.idle)
 	}
-	if rw := s.noteCacheLineage(51700, 51590, "", base.Add(3*time.Second)); rw.idle != 3*time.Second {
+	if rw := s.noteCacheLineage(51700, 51590, base.Add(3*time.Second)); rw.idle != 3*time.Second {
 		t.Errorf("healthy call: idle=%v, want 3s", rw.idle)
 	}
 	// The gap must reach the call that reports the rewind.
-	rw := s.noteCacheLineage(51700, 0, "", base.Add(2*time.Hour+6*time.Minute))
+	rw := s.noteCacheLineage(51700, 0, base.Add(2*time.Hour+6*time.Minute))
 	if rw.tokens == 0 {
 		t.Fatal("the rewind itself went unreported")
 	}
@@ -231,7 +186,7 @@ func TestCacheLineageTimesTheGap(t *testing.T) {
 		t.Errorf("idle=%v, want at least %v so the log can name it an eviction", rw.idle, idleEvictionSuspect)
 	}
 	s.resetCacheLineage()
-	if rw := s.noteCacheLineage(9000, 0, "", base.Add(3*time.Hour)); rw.idle != 0 {
+	if rw := s.noteCacheLineage(9000, 0, base.Add(3*time.Hour)); rw.idle != 0 {
 		t.Errorf("after compaction: idle=%v, want 0", rw.idle)
 	}
 }

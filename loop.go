@@ -228,8 +228,8 @@ const maxClarifications = 3
 // Does not ask "Execute this plan?": the orchestrator does, after the whole list
 // is shown. errUserCancelled means the user aborted a clarification.
 func (a *agent) runPlanPhase(ctx context.Context, sid string, replanContext string) (*planResult, error) {
-	thinking := a.connFor("thinking")
-	if thinking == nil {
+	conn := a.llmConn()
+	if conn == nil {
 		return nil, fmt.Errorf("no [[llm]] in .codehalter/settings.toml")
 	}
 	sess := a.getSession(sid)
@@ -250,7 +250,7 @@ func (a *agent) runPlanPhase(ctx context.Context, sid string, replanContext stri
 	retry := func(warning, corrective string) (*planResult, error) {
 		a.say(ctx, sid, warning)
 		for try := 1; ; try++ {
-			res, err := a.runToolLoop(ctx, sid, thinking, policy, "plan", false, 0, corrective)
+			res, err := a.runToolLoop(ctx, sid, conn, policy, "plan", false, 0, corrective)
 			if err != nil {
 				return nil, err
 			}
@@ -278,7 +278,7 @@ func (a *agent) runPlanPhase(ctx context.Context, sid string, replanContext stri
 		sess.phaseMu.Unlock()
 
 		// stream=false: planning output is machinery; orchestrate renders the result.
-		planRes, err := a.runToolLoop(ctx, sid, thinking, policy, "plan", false, 0)
+		planRes, err := a.runToolLoop(ctx, sid, conn, policy, "plan", false, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -427,7 +427,7 @@ func (a *agent) runExecutePhase(ctx context.Context, sid string, st subtask, idx
 	// read_file first") resent the same edit 8/8 under required, with the refusal rewritten or a user
 	// message added too, and called read_file 8/8 under auto, reasoning off in both. The executor had
 	// made 0 read_file calls in 12 runs, and edit loops of 90 to 299 calls, under required.
-	conn := a.connFor("thinking").withBody("tool_choice", "auto")
+	conn := a.llmConn().withBody("tool_choice", "auto")
 	res, err := a.runToolLoop(ctx, sid, conn, policy, "execute", true, executeFailCap)
 
 	out := subtaskOutcome{Result: res}
@@ -497,7 +497,7 @@ func (a *agent) runDocumentPhase(ctx context.Context, sid string, exec toolLoopR
 		proseEnds: true, // DOCUMENT.md asks for a prose reply when nothing changes
 	}
 	// The execute connection, so it reuses execute's warm KV prefix.
-	docRes, err := a.runToolLoop(ctx, sid, a.connFor("thinking"), docPolicy, "document", true, 0)
+	docRes, err := a.runToolLoop(ctx, sid, a.llmConn(), docPolicy, "document", true, 0)
 	if err != nil {
 		slog.Warn("document phase failed", "err", err)
 		return exec

@@ -587,14 +587,11 @@ func TestBackgroundSummariseRendersWholeTurn(t *testing.T) {
 			t.Errorf("summariser request missing %q; got:\n%s", want, wire)
 		}
 	}
-	// The instruction is the last message: nothing is appended to turn reasoning off.
-	if req["continue_final_message"] != nil {
-		t.Errorf("summariser request continues a prefilled message: %v", req["continue_final_message"])
-	}
+	// The instruction is the last message.
 	last, _ := msgs[len(msgs)-1].(map[string]any)
 	instr, _ := last["content"].(string)
 	if last["role"] != "user" || !strings.Contains(instr, "SUMMARISE PROMPT") {
-		t.Errorf("the SUMMARISE instruction should precede the prefill, got role=%v content:\n%s", last["role"], instr)
+		t.Errorf("the SUMMARISE instruction should be the last message, got role=%v content:\n%s", last["role"], instr)
 	}
 	if !strings.Contains(instr, "please do the thing") {
 		t.Errorf("instruction should anchor the turn's opening user message, got:\n%s", instr)
@@ -666,7 +663,7 @@ func TestSummarisePrefixIdentity(t *testing.T) {
 	s.AddUser("do the thing")
 	s.markTurnStart()
 	fgMsgs := a.buildLLMContext(s)
-	if _, _, _, err := a.llmStream(context.Background(), s.ID, a.settings.ConnAt(0, "execute"), fgMsgs, a.tools.defs(), nil, nil, nil); err != nil {
+	if _, _, _, err := a.llmStream(context.Background(), s.ID, a.settings.Conn(), fgMsgs, a.tools.defs(), nil, nil, nil); err != nil {
 		t.Fatalf("foreground call: %v", err)
 	}
 	s.AddAssistant("did it")
@@ -910,7 +907,7 @@ func TestPasteSummariseCarriesPriorSummary(t *testing.T) {
 		sessions: map[string]*Session{s.ID: s},
 		settings: Settings{LLM: []LLMConnection{{Server: mock.ts.URL, Model: "m"}}},
 	}
-	a.buildConnSems()
+	a.buildConnSem()
 	// The paste is what a compaction sends: the context has overflowed, so it cannot be extended.
 	if got := a.summariseSlice(context.Background(), s, a.connForBackgroundLLM(), "SUMMARISE PROMPT", s.Messages[s.turnStartIdx:]); got == "" {
 		t.Fatal("summariseSlice returned no note")

@@ -656,17 +656,9 @@ func (a *agent) runTurn(ctx context.Context, sid string, typed bool) error {
 		if r.cacheRewinds > 0 {
 			line += fmt.Sprintf("\n\n⚠ Prefix cache rewound %d× (%s re-read). ",
 				r.cacheRewinds, humanCount(r.cacheRewound))
-			if r.cacheRewindsRender > 0 {
-				line += fmt.Sprintf("%d of those switched rendering mid-turn: a call was sent with other template arguments "+
-					"(`chat_template_kwargs`) than the one before it. Every phase uses the entry's one `params` table, so this "+
-					"should not happen; the CACHE lines name the two renderings. ", r.cacheRewindsRender)
-			} else {
-				// Deliberately no setting named: preserve_thinking does not help here.
-				line += "The rendering never changed, so it is not the role split, and the CACHE lines say which of the other " +
-					"two it was: a gap of minutes means the server dropped an idle slot and no setting will fix it, seconds " +
-					"apart means something rewrote the middle of the prompt (a tool result that replayed differently, or a " +
-					"chat template that repositions content as the conversation grows). "
-			}
+			line += "The CACHE lines say which of two causes it was: a gap of minutes means the server dropped an idle " +
+				"slot and no setting will fix it, seconds apart means something rewrote the middle of the prompt (a tool " +
+				"result that replayed differently, or a chat template that repositions content as the conversation grows). "
 			line += "See the session log (CACHE lines) for the calls."
 		}
 		a.say(ctx, sid, line+"\n")

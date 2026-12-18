@@ -424,8 +424,8 @@ func newMockLLM(t *testing.T, responses ...string) *mockLLM {
 
 func (m *mockLLM) Close() { m.ts.Close() }
 
-func (m *mockLLM) conn(name string) *LLMConnection {
-	return &LLMConnection{Tag: name, Server: m.ts.URL, Model: "test-model"}
+func (m *mockLLM) conn() *LLMConnection {
+	return &LLMConnection{Server: m.ts.URL, Model: "test-model"}
 }
 
 func (m *mockLLM) callCount() int { return int(m.idx.Load()) }

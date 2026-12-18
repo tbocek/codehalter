@@ -24,6 +24,7 @@ type checkState struct {
 	goodCommit string // the last snapshot that passed
 	goodTree   string
 	goodAt     time.Time
+	goodCmd    string // the check that passed on goodTree
 	passes     int
 	lastPassed bool   // the latest run's verdict
 	lastTail   string // and the end of its output
@@ -54,6 +55,19 @@ func (a *agent) runPlanCheck(ctx context.Context, sess *Session, why string) (ra
 	if cmd == "" {
 		return false, false, ""
 	}
+	// The same check on the same files gives the same answer: a step that says done
+	// right after a checkpoint, or again after a refusal changed nothing, need not wait.
+	sess.mu.Lock()
+	known := sess.check.goodTree != "" && sess.check.goodCmd == cmd && sess.check.lastPassed
+	goodTree, n, lastTail := sess.check.goodTree, sess.check.passes, sess.check.lastTail
+	sess.mu.Unlock()
+	if known {
+		if tree, err := snapTree(sess.Cwd); err == nil && tree == goodTree {
+			slog.Info("plan check skipped: files unchanged since it passed", "sid", sess.ID, "why", why)
+			a.say(ctx, sess.ID, fmt.Sprintf("✔ Check already passed on these files (%s), state %d\n", why, n))
+			return true, true, lastTail
+		}
+	}
 	cctx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
 	passed, tail, took := a.runCheckCommand(cctx, sess.ID, sess.Cwd, "Check ("+why+"): "+cmd, cmd)
@@ -72,7 +86,7 @@ func (a *agent) runPlanCheck(ctx context.Context, sess *Session, why string) (ra
 		return true, false, tail
 	}
 	note := ""
-	if n, err := a.saveGoodState(sess, why); err != nil {
+	if n, err := a.saveGoodState(sess, cmd, why); err != nil {
 		slog.Warn("plan check: could not save the passing state", "sid", sess.ID, "err", err)
 		note = fmt.Sprintf(" (state not saved: %v)", err)
 	} else {
@@ -82,7 +96,7 @@ func (a *agent) runPlanCheck(ctx context.Context, sess *Session, why string) (ra
 	return true, true, tail
 }
 
-func (a *agent) saveGoodState(sess *Session, why string) (int, error) {
+func (a *agent) saveGoodState(sess *Session, cmd, why string) (int, error) {
 	tree, err := snapTree(sess.Cwd)
 	if err != nil {
 		return 0, err
@@ -91,6 +105,9 @@ func (a *agent) saveGoodState(sess *Session, why string) (int, error) {
 	same, n := tree == sess.check.goodTree, sess.check.passes
 	sess.mu.Unlock()
 	if same {
+		sess.mu.Lock()
+		sess.check.goodCmd = cmd
+		sess.mu.Unlock()
 		return n, nil
 	}
 	commit, err := snapCommit(sess.Cwd, "good", tree, fmt.Sprintf("check passed (%s)", why))
@@ -99,7 +116,7 @@ func (a *agent) saveGoodState(sess *Session, why string) (int, error) {
 	}
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
-	sess.check.goodCommit, sess.check.goodTree, sess.check.goodAt = commit, tree, time.Now()
+	sess.check.goodCommit, sess.check.goodTree, sess.check.goodAt, sess.check.goodCmd = commit, tree, time.Now(), cmd
 	sess.check.passes++
 	return sess.check.passes, nil
 }

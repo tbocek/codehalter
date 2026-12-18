@@ -14,7 +14,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -113,10 +112,10 @@ func (e *llmHTTPError) Error() string {
 }
 
 // llmStreamError is a refusal the server sent in the stream after a 200.
-type llmStreamError struct{ Role, Model, Msg string }
+type llmStreamError struct{ Model, Msg string }
 
 func (e *llmStreamError) Error() string {
-	return fmt.Sprintf("LLM returned an error mid-stream (role=%s, model=%s): %s", e.Role, e.Model, e.Msg)
+	return fmt.Sprintf("LLM returned an error mid-stream (model=%s): %s", e.Model, e.Msg)
 }
 
 // llmCallError marks a turn that failed because the model call did, not because of
@@ -188,41 +187,13 @@ func isTransientStreamError(err error) bool {
 		strings.Contains(s, "EOF")
 }
 
-// Absent enable_thinking counts as on.
-func thinkingOn(reqBody map[string]any) bool {
-	ctk, ok := reqBody["chat_template_kwargs"].(map[string]any)
-	if !ok {
-		return true
-	}
-	et, ok := ctk["enable_thinking"].(bool)
-	return !ok || et
-}
-
-// A server may accept chat_template_kwargs and drop it (Ollama, llama.cpp without
-// --jinja), which is otherwise invisible. Once per Server+Model.
-func (a *agent) warnChatTemplateKwargsIgnored(ctx context.Context, sid string, conn *LLMConnection, reqBody map[string]any, reasoningBytes int) {
-	if reasoningBytes == 0 || sid == "" || thinkingOn(reqBody) {
-		return
-	}
-	if _, seen := a.ctkIgnored.LoadOrStore(conn.Server+"\x00"+conn.Model, true); seen {
-		return
-	}
-	slog.Warn("server ignored chat_template_kwargs.enable_thinking=false",
-		"server", conn.Server, "model", conn.Model, "reasoning_bytes", reasoningBytes)
-	a.say(ctx, sid, "⚠ "+conn.Model+" kept reasoning after being asked not to: this server accepts chat_template_kwargs and ignores it.\n"+
-		"  llama.cpp: start llama-server with --jinja, or the built-in fallback template runs and has no enable_thinking to read.\n"+
-		"  vLLM: serve with --reasoning-parser qwen3, or set the default with --default-chat-template-kwargs '{\"enable_thinking\": false}'.\n"+
-		"  Ollama: it substitutes its own template, so per-request kwargs cannot work; use llama.cpp or vLLM.\n"+
-		"  Otherwise drop enable_thinking from this entry's params: codehalter runs every phase with reasoning on.\n\n")
-}
-
 // The keys in use (max_tokens, tool_choice) are samplers, so the prefix cache is untouched.
 func (c *LLMConnection) withBody(key string, v any) *LLMConnection {
 	cp := *c
-	eb := make(map[string]any, len(c.ExtraBody)+1)
-	maps.Copy(eb, c.ExtraBody)
+	eb := make(map[string]any, len(c.Params)+1)
+	maps.Copy(eb, c.Params)
 	eb[key] = v
-	cp.ExtraBody = eb
+	cp.Params = eb
 	return &cp
 }
 
@@ -245,7 +216,7 @@ func (a *agent) prewarm(sess *Session) {
 	if !a.prewarmEnabled() {
 		return
 	}
-	conn := a.connFor("thinking")
+	conn := a.llmConn()
 	if conn == nil {
 		return
 	}
@@ -260,7 +231,7 @@ func (a *agent) prewarm(sess *Session) {
 func buildChatRequest(conn *LLMConnection, messages []llmMessage, tools []map[string]any) map[string]any {
 	// Core fields go last so settings.toml cannot override model/messages/stream/tools.
 	reqBody := map[string]any{}
-	maps.Copy(reqBody, conn.ExtraBody)
+	maps.Copy(reqBody, conn.Params)
 	if _, ok := reqBody["max_tokens"]; !ok {
 		reqBody["max_tokens"] = defaultMaxTokens
 	}
@@ -313,7 +284,7 @@ func readSSEStream(body io.Reader, conn *LLMConnection, on, think func(string), 
 
 		var chunk sseChunk
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			slog.Debug("llm: skipped unparseable SSE frame", "role", conn.Tag, "err", err, "frame", truncate(data, 200))
+			slog.Debug("llm: skipped unparseable SSE frame", "err", err, "frame", truncate(data, 200))
 			continue
 		}
 		// Before the empty-Choices skip, which would drop it. A bare "message" counts
@@ -407,25 +378,15 @@ func (a *agent) recordStreamStats(sid, connLabel string, conn *LLMConnection, r 
 	// Each tool-loop call extends the previous one, so the server should reuse all
 	// of it; a big shortfall means the prompt was re-rendered or the slot evicted.
 	if conn.cacheLineage && r.promptTokens > 0 {
-		render := renderKey(conn.ExtraBody)
-		rw := sess.noteCacheLineage(r.promptTokens, r.cachedTokens, render, time.Now())
+		rw := sess.noteCacheLineage(r.promptTokens, r.cachedTokens, time.Now())
 		if rw.tokens > 0 {
-			var cause string
-			switch {
-			case rw.renderChanged:
-				cause = fmt.Sprintf("We asked for a different rendering than last call: template params went %s -> %s. "+
-					"The server keeps a prompt state per rendering, so this call could only reuse what THIS rendering held "+
-					"last time and had to re-evaluate everything appended since. Every phase uses the entry's one params "+
-					"table, so two renderings in one turn are a fault in codehalter or a settings change mid-turn.", orElse(rw.prevRender, "(none)"), orElse(render, "(none)"))
-			case rw.idle >= idleEvictionSuspect:
-				cause = fmt.Sprintf("Both calls asked for the same rendering (%s) and the slot sat idle that whole time, "+
-					"which is the likeliest cause: servers reclaim idle slots and no setting prevents it. Nothing to fix "+
-					"unless the gap surprises you.", orElse(render, "(none)"))
-			default:
-				cause = fmt.Sprintf("Both calls asked for the same rendering (%s) and came back to back, so an idle "+
-					"eviction is unlikely: something rewrote the middle of the prompt. A tool result that replayed "+
-					"differently than it was sent, or a chat template that repositions earlier messages as the "+
-					"conversation grows.", orElse(render, "(none)"))
+			// Every call is sent with the one params table, so the rendering is the same.
+			cause := "The calls came back to back, so an idle eviction is unlikely: something rewrote the middle " +
+				"of the prompt. A tool result that replayed differently than it was sent, or a chat template that " +
+				"repositions earlier messages as the conversation grows."
+			if rw.idle >= idleEvictionSuspect {
+				cause = "The slot sat idle that whole time, which is the likeliest cause: servers reclaim idle slots " +
+					"and no setting prevents it. Nothing to fix unless the gap surprises you."
 			}
 			a.logSession(sid, connLabel+" CACHE",
 				"prefix cache rewound: %d tokens the previous call had already sent were re-read "+
@@ -468,7 +429,7 @@ func (a *agent) recordStreamStats(sid, connLabel string, conn *LLMConnection, r 
 func (a *agent) streamOutcomeError(conn *LLMConnection, reqBody map[string]any, r *streamResult) error {
 	switch {
 	case r.streamErrMsg != "":
-		return &llmStreamError{Role: conn.Tag, Model: conn.Model, Msg: r.streamErrMsg}
+		return &llmStreamError{Model: conn.Model, Msg: r.streamErrMsg}
 	case r.scanErr != nil:
 		return fmt.Errorf("reading SSE stream: %w", r.scanErr)
 	case r.finishReason == "length":
@@ -492,11 +453,11 @@ func (a *agent) streamOutcomeError(conn *LLMConnection, reqBody map[string]any, 
 		mst := int(a.mainSlotTokens.Load())
 		noRoom := r.promptTokens > 0 && reqMax > 0 && mst > 0 && r.promptTokens+reqMax > mst
 		if belowCap || noRoom {
-			return fmt.Errorf("generation hit the context ceiling (prompt=%d gen=%d, n_ctx=%d, role=%s): %w",
-				r.promptTokens, r.completionTokens, mst, conn.Tag, errContextCeiling)
+			return fmt.Errorf("generation hit the context ceiling (prompt=%d gen=%d, n_ctx=%d): %w",
+				r.promptTokens, r.completionTokens, mst, errContextCeiling)
 		}
-		return &capHitError{Cap: reqMax, msg: fmt.Sprintf("LLM hit max_tokens cap (role=%s, model=%s): response truncated (%d B content, %d B reasoning, %d tool calls). Likely the model is looping or stuck in <think>; raise max_tokens in params_%s, or set chat_template_kwargs.enable_thinking=false for this role if reasoning is dominating the budget",
-			conn.Tag, conn.Model, r.text.Len(), r.reasoning.Len(), len(r.calls), conn.Tag)}
+		return &capHitError{Cap: reqMax, msg: fmt.Sprintf("LLM hit max_tokens cap (model=%s): response truncated (%d B content, %d B reasoning, %d tool calls). Likely the model is looping or its reasoning used the whole budget; raise max_tokens in params if the reply was cut mid-work",
+			conn.Model, r.text.Len(), r.reasoning.Len(), len(r.calls))}
 	default:
 		return nil
 	}
@@ -558,35 +519,25 @@ func requestLogDelta(prev, body []byte) string {
 	return head + strings.ToValidUTF8(string(rest[n:]), "")
 }
 
-// think gets reasoning apart from on; onArgs gets tool-call argument deltas.
-func (a *agent) llmStream(ctx context.Context, sid string, conn *LLMConnection, messages []llmMessage, tools []map[string]any, on, think func(string), onArgs func(idx int, name, delta string)) (string, []toolCall, string, error) {
-	return a.llmStreamOnce(ctx, sid, conn, messages, tools, on, think, onArgs)
+// isEntry reports whether conn is the settings' [[llm]] entry; false for test mocks and
+// probes. Caller holds cfgMu.
+func (a *agent) isEntry(conn *LLMConnection) bool {
+	return len(a.settings.LLM) > 0 && a.settings.LLM[0].Server == conn.Server && a.settings.LLM[0].Model == conn.Model
 }
 
-// Caller holds cfgMu. -1 for test mocks and probes.
-func (a *agent) entryIndex(conn *LLMConnection) int {
-	for i := range a.settings.LLM {
-		if a.settings.LLM[i].Server == conn.Server && a.settings.LLM[i].Model == conn.Model {
-			return i
-		}
-	}
-	return -1
-}
-
-// acquireConnSlot waits for a free call slot on conn's [[llm]] entry. slot is the
-// entry index, -1 for test mocks and probes, which have no limit.
-func (a *agent) acquireConnSlot(ctx context.Context, sid string, conn *LLMConnection) (slot int, release func(), err error) {
-	// Release on this channel: a prepare phase can swap a.connSems meanwhile, and
+// acquireConnSlot waits for a free call slot on the [[llm]] entry. limited is false for
+// test mocks and probes, which have no limit.
+func (a *agent) acquireConnSlot(ctx context.Context, sid string, conn *LLMConnection) (limited bool, release func(), err error) {
+	// Release on this channel: a prepare phase can swap a.connSem meanwhile, and
 	// releasing on the new channel would block forever.
 	a.cfgMu.RLock()
-	slot = a.entryIndex(conn)
 	var sem chan struct{}
-	if slot >= 0 && slot < len(a.connSems) {
-		sem = a.connSems[slot]
+	if a.isEntry(conn) {
+		sem = a.connSem
 	}
 	a.cfgMu.RUnlock()
 	if sem == nil {
-		return slot, func() {}, nil
+		return false, func() {}, nil
 	}
 	select {
 	case sem <- struct{}{}:
@@ -596,10 +547,10 @@ func (a *agent) acquireConnSlot(ctx context.Context, sid string, conn *LLMConnec
 		case sem <- struct{}{}:
 		case <-ctx.Done():
 			a.setStatus(ctx, sid, "")
-			return slot, nil, ctx.Err()
+			return true, nil, ctx.Err()
 		}
 	}
-	return slot, func() { <-sem }, nil
+	return true, func() { <-sem }, nil
 }
 
 // llmHTTPErrorFrom prefers the OpenAI-style error.message over the raw body.
@@ -625,22 +576,23 @@ func (a *agent) llmHTTPErrorFrom(sid, connLabel string, resp *http.Response) err
 	return &llmHTTPError{Status: resp.StatusCode, Body: msg, Type: apiErr.Error.Type, URL: resp.Request.URL.String()}
 }
 
-func (a *agent) llmStreamOnce(ctx context.Context, sid string, conn *LLMConnection, messages []llmMessage, tools []map[string]any, on, think func(string), onArgs func(idx int, name, delta string)) (string, []toolCall, string, error) {
+// think gets reasoning apart from on; onArgs gets tool-call argument deltas.
+func (a *agent) llmStream(ctx context.Context, sid string, conn *LLMConnection, messages []llmMessage, tools []map[string]any, on, think func(string), onArgs func(idx int, name, delta string)) (string, []toolCall, string, error) {
 	reqBody := buildChatRequest(conn, messages, tools)
 	body, err := json.Marshal(reqBody)
 	if err != nil {
 		return "", nil, "", fmt.Errorf("marshalling LLM request body: %w", err)
 	}
 
-	slot, release, err := a.acquireConnSlot(ctx, sid, conn)
+	limited, release, err := a.acquireConnSlot(ctx, sid, conn)
 	if err != nil {
 		return "", nil, "", err
 	}
 	defer release()
 
-	// The display index (llm[1] for background work), not the semaphore index slot.
+	// The display index (llm[1] for background work).
 	slotLabel := "?"
-	if slot >= 0 {
+	if limited {
 		slotLabel = strconv.Itoa(conn.Slot)
 	}
 
@@ -659,7 +611,7 @@ func (a *agent) llmStreamOnce(ctx context.Context, sid string, conn *LLMConnecti
 		return fmt.Sprintf("llm[%s] ↑%s sent %ds", slotLabel, upLabel, int(time.Since(meterStart).Seconds()))
 	})()
 
-	connLabel := fmt.Sprintf("llm[%s] %s model=%s", slotLabel, conn.Tag, conn.Model)
+	connLabel := fmt.Sprintf("llm[%s] model=%s", slotLabel, conn.Model)
 	logKey := sid + "\x00" + connLabel
 	a.logPrevMu.Lock()
 	prevBody := a.logPrev[logKey]
@@ -693,8 +645,6 @@ func (a *agent) llmStreamOnce(ctx context.Context, sid string, conn *LLMConnecti
 
 	res := readSSEStream(resp.Body, conn, on, think, onArgs, &genChars)
 	a.recordStreamStats(sid, connLabel, conn, res)
-
-	a.warnChatTemplateKwargsIgnored(ctx, sid, conn, reqBody, res.reasoning.Len())
 
 	err = a.streamOutcomeError(conn, reqBody, res)
 	// An unusable generation is already in the completion total; name it, or the
@@ -858,11 +808,11 @@ func probeViaProps(ctx context.Context, conn *LLMConnection, path string) probeR
 	return r
 }
 
-// Always LLM[0], whose KV cache owns the conversation prefix.
-func (a *agent) connFor(role string) *LLMConnection {
+// llmConn is the one [[llm]] entry, whose KV cache owns the conversation prefix.
+func (a *agent) llmConn() *LLMConnection {
 	a.cfgMu.RLock()
 	defer a.cfgMu.RUnlock()
-	return a.settings.ConnAt(0, role)
+	return a.settings.Conn()
 }
 
 // connForBackgroundLLM is the connection for background work (turn notes, summary folds,
@@ -871,7 +821,7 @@ func (a *agent) connFor(role string) *LLMConnection {
 func (a *agent) connForBackgroundLLM() *LLMConnection {
 	a.cfgMu.RLock()
 	defer a.cfgMu.RUnlock()
-	c := a.settings.ConnAt(0, "execute")
+	c := a.settings.Conn()
 	// Display-only: the meter shows background work as llm[1], the entry's second slot;
 	// the server picks the real one.
 	if c != nil && a.settings.LLM[0].parallelCap() >= 2 {
@@ -884,28 +834,25 @@ func (a *agent) connForBackgroundLLM() *LLMConnection {
 // about the same server and model: the probed total_slots for an unset parallel.
 // Caller holds a.cfgMu for writing.
 func (a *agent) setSettings(s Settings) {
-	for i := range s.LLM {
-		c := &s.LLM[i]
+	if len(s.LLM) > 0 {
+		c := &s.LLM[0]
 		if p := a.connProbe[c.Server+"\x00"+c.Model]; c.Parallel == nil && p.TotalSlots > 0 {
 			n := p.TotalSlots
 			c.Parallel = &n
 		}
 	}
 	a.settings = s
-	a.buildConnSems()
+	a.buildConnSem()
 }
 
-// No-op when no cap changed, so in-flight calls keep their channels. Caller holds
+// No-op when the cap did not change, so in-flight calls keep their channel. Caller holds
 // a.cfgMu for writing.
-func (a *agent) buildConnSems() {
-	if slices.EqualFunc(a.connSems, a.settings.LLM, func(sem chan struct{}, c LLMConnection) bool {
-		return cap(sem) == c.parallelCap()
-	}) {
+func (a *agent) buildConnSem() {
+	if len(a.settings.LLM) == 0 {
+		a.connSem = nil
 		return
 	}
-	sems := make([]chan struct{}, len(a.settings.LLM))
-	for i := range a.settings.LLM {
-		sems[i] = make(chan struct{}, a.settings.LLM[i].parallelCap())
+	if n := a.settings.LLM[0].parallelCap(); a.connSem == nil || cap(a.connSem) != n {
+		a.connSem = make(chan struct{}, n)
 	}
-	a.connSems = sems
 }

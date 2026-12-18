@@ -51,7 +51,7 @@ type agent struct {
 	// mu guards cancel, sessions, mode, abortReason, clientCaps, emptyProject, indexDone
 	// and mcp.clients.
 	mu sync.Mutex
-	// cfgMu guards settings, connSems and connProbe, which prepare reassigns while a prior turn's
+	// cfgMu guards settings, connSem and connProbe, which prepare reassigns while a prior turn's
 	// goroutine reads them. A leaf: never held across a blocking call or while taking a.mu or sess.mu.
 	cfgMu        sync.RWMutex
 	conn         *AgentSideConnection
@@ -71,13 +71,6 @@ type agent struct {
 	// Keyed by Server+"\x00"+Model; nil before the first prepare reads as the zero result.
 	connProbe map[string]probeResult
 
-	// Consecutive summariser-connection failures and the latest one's unix nanos.
-	// Atomic, not under a.mu: written by the summarise goroutine, read on the turn path.
-
-	// ctkIgnored: Server+Model already warned for ignoring chat_template_kwargs. A
-	// sync.Map so background llmStream calls don't queue behind a.mu.
-	ctkIgnored sync.Map
-
 	// 0 means unknown, which ensureLLM treats like "below minSlotTokens". Atomic: a
 	// background llmStream reads it while the next turn's probe rewrites it.
 	mainSlotTokens atomic.Int64
@@ -89,8 +82,8 @@ type agent struct {
 
 	clientCaps ClientCapabilities
 
-	// connSems caps concurrent calls per [[llm]] entry; a nil entry means no limit (test mocks).
-	connSems []chan struct{}
+	// connSem caps concurrent calls on the [[llm]] entry; nil means no limit (test mocks).
+	connSem chan struct{}
 
 	mcp   mcpState
 	tools toolRegistry
@@ -174,7 +167,7 @@ func (a *agent) Initialize(ctx context.Context, req InitializeRequest) (Initiali
 		a.cfgMu.Lock()
 		a.setSettings(gs)
 		a.cfgMu.Unlock()
-		if conn := a.connFor("execute"); conn != nil {
+		if conn := a.llmConn(); conn != nil {
 			// The setting wins: a server without /props (Halogen) cannot report
 			// vision, and the client learns image support only here.
 			if conn.ImageSupport != nil {

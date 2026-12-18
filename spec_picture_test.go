@@ -62,7 +62,7 @@ func TestSpecRoundPictureMustMatch(t *testing.T) {
 	broke := `{"verdict": "MISMATCH", "differences": ["run bar: one row in the picture but two in the render"]}`
 	m := newMockLLM(t, sseText("Looking at both.\n"+differs), sseText(`{"verdict": "MATCH", "differences": []}`), sseText(broke))
 	defer m.Close()
-	a.settings = Settings{LLM: []LLMConnection{*m.conn("execute")}}
+	a.settings = Settings{LLM: []LLMConnection{*m.conn()}}
 	a.imagesSupported.Store(true)
 	cfg := &specConfig{SpecDir: "spec", OutDir: "rust", TestCmd: "true", LintCmd: "off", Items: map[string]specLedger{}}
 	r := &specRun{a: a, sid: sess.ID, sess: sess, cfg: cfg, idx: idx, outAbs: filepath.Join(sess.Cwd, "rust"), reasons: map[string]string{}}
@@ -170,7 +170,7 @@ func TestSpecUnsteadySnapshotIsNotTheItemsFault(t *testing.T) {
 	gitInit(t, sess.Cwd)
 	m := newMockLLM(t, sseText(`{"verdict": "MATCH", "differences": []}`))
 	defer m.Close()
-	a.settings = Settings{LLM: []LLMConnection{*m.conn("execute")}}
+	a.settings = Settings{LLM: []LLMConnection{*m.conn()}}
 	a.imagesSupported.Store(true)
 	cfg := &specConfig{SpecDir: "spec", OutDir: "rust", TestCmd: "true", LintCmd: "off", Items: map[string]specLedger{}}
 	r := &specRun{a: a, sid: sess.ID, sess: sess, cfg: cfg, idx: idx, outAbs: filepath.Join(sess.Cwd, "rust"), reasons: map[string]string{}}

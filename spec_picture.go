@@ -43,7 +43,7 @@ func (r *specRun) checkPictures(ctx context.Context, item string, pics []string,
 		return nil, nil
 	}
 	r.a.cfgMu.RLock()
-	conn := r.a.settings.ConnAt(0, "execute")
+	conn := r.a.settings.Conn()
 	r.a.cfgMu.RUnlock()
 	if conn == nil {
 		return nil, nil

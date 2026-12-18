@@ -236,7 +236,7 @@ func (a *agent) ensureLLM(ctx context.Context, sess *Session, sid string) {
 			currentHash = hashSettingsFiles(sess.Cwd)
 		}
 		stopBeat := a.heartbeat(ctx, sid)
-		a.probeAllLLMs(ctx)
+		a.probeLLMEntry(ctx)
 		stopBeat()
 		sess.llmHash = currentHash
 		if ready() {
@@ -331,7 +331,7 @@ func (a *agent) hasReachableLLM() bool {
 	return false
 }
 
-func (a *agent) probeAllLLMs(ctx context.Context) {
+func (a *agent) probeLLMEntry(ctx context.Context) {
 	a.cfgMu.RLock()
 	conns := slices.Clone(a.settings.LLM)
 	a.cfgMu.RUnlock()
@@ -343,13 +343,9 @@ func (a *agent) probeAllLLMs(ctx context.Context) {
 		a.imagesSupported.Store(false)
 		return
 	}
-	results := make([]probeResult, len(conns))
-	parallel(len(conns), len(conns), func(i int) { results[i] = probeLLM(ctx, &conns[i]) })
-	probes := make(map[string]probeResult, len(conns))
-	for i := range conns {
-		probes[conns[i].Server+"\x00"+conns[i].Model] = results[i]
-	}
-	// Under cfgMu: a prior turn's background call may be reading a.settings.LLM and a.connSems.
+	results := []probeResult{probeLLM(ctx, &conns[0])}
+	probes := map[string]probeResult{conns[0].Server + "\x00" + conns[0].Model: results[0]}
+	// Under cfgMu: a prior turn's background call may be reading a.settings.LLM and a.connSem.
 	a.cfgMu.Lock()
 	a.connProbe = probes
 	a.setSettings(a.settings)
@@ -379,7 +375,7 @@ func (a *agent) probeAllLLMs(ctx context.Context) {
 	a.cfgMu.Lock()
 	a.mainSlotWhy = why
 	a.cfgMu.Unlock()
-	slog.Info("probeAllLLMs", "slots", slots, "mainSlotTokens", a.mainSlotTokens.Load(),
+	slog.Info("probeLLMEntry", "slots", slots, "mainSlotTokens", a.mainSlotTokens.Load(),
 		"slotCtx", results[0].SlotCtx, "totalCtx", results[0].ContextSize, "totalSlots", results[0].TotalSlots)
 	// Only LLM[0] consumes images, and ACP advertises one agent-wide image capability.
 	switch {
@@ -390,13 +386,6 @@ func (a *agent) probeAllLLMs(ctx context.Context) {
 	default:
 		a.imagesSupported.Store(false)
 	}
-}
-
-func connPurpose(i int) string {
-	if i == 0 {
-		return "the session (planning, execution, documentation) and its background notes"
-	}
-	return "unused: codehalter runs everything on the first [[llm]] entry"
 }
 
 func (a *agent) renderLLMStatus() string {
@@ -423,38 +412,22 @@ func (a *agent) renderLLMStatus() string {
 		fmt.Fprintf(&b, "❕ %s still has settings that are no longer read: `%s`. Every call reasons and is sent with the entry's one `params` table; "+
 			"if the sampler was in `params_thinking`, rename that line to `params`.\n\n", path, strings.Join(retired, "`, `"))
 	}
-	firstReachable := -1
-	for i := range conns {
-		c := conns[i]
-		label := (&Settings{LLM: conns}).slotLabel(i)
-		if i > 0 && c.Tag != "" {
-			label += " " + c.Tag
-		}
-		pr := probes[c.Server+"\x00"+c.Model]
-		if !pr.Reachable {
-			fmt.Fprintf(&b, "🟡 %s: unreachable at %s: start your server or fix the server url.\n\n", label, c.Server)
-			continue
-		}
-		// Gateways answer an unknown model id with an empty 200, so warn before a turn fails to parse.
-		if pr.ModelKnown && !pr.ModelLoaded {
-			avail := "its model list came back empty"
-			if len(pr.AvailableModels) > 0 {
-				avail = "it offers: " + strings.Join(pr.AvailableModels, ", ")
-			}
-			fmt.Fprintf(&b, "🟡 %s: reachable at %s, but model `%s` isn't in its /v1/models list, so requests may return an empty response. Check `model =` in settings.toml (%s). Background work runs on the first [[llm]] entry instead until this is fixed.\n\n", label, c.Server, c.Model, avail)
-			if firstReachable < 0 {
-				firstReachable = i
-			}
-			continue
-		}
-		fmt.Fprintf(&b, "✅ %s: %s @ %s (parallel=%d) · %s\n\n", label, c.Model, c.Server, c.parallelCap(), connPurpose(i))
-		if firstReachable < 0 {
-			firstReachable = i
-		}
-	}
-	if firstReachable < 0 {
-		b.WriteString("🟡 No LLM reachable: every connection above failed. Codehalter cannot run any prompt until at least one comes back.\n\n")
+	c := conns[0]
+	label := (&Settings{LLM: conns}).slotLabel()
+	pr := probes[c.Server+"\x00"+c.Model]
+	if !pr.Reachable {
+		fmt.Fprintf(&b, "🟡 %s: unreachable at %s: start your server or fix the server url. Codehalter cannot run any prompt until it comes back.\n\n", label, c.Server)
 		return b.String()
+	}
+	// Gateways answer an unknown model id with an empty 200, so warn before a turn fails to parse.
+	if pr.ModelKnown && !pr.ModelLoaded {
+		avail := "its model list came back empty"
+		if len(pr.AvailableModels) > 0 {
+			avail = "it offers: " + strings.Join(pr.AvailableModels, ", ")
+		}
+		fmt.Fprintf(&b, "🟡 %s: reachable at %s, but model `%s` isn't in its /v1/models list, so requests may return an empty response. Check `model =` in settings.toml (%s).\n\n", label, c.Server, c.Model, avail)
+	} else {
+		fmt.Fprintf(&b, "✅ %s: %s @ %s (parallel=%d) · the session (planning, execution, documentation) and its background notes\n\n", label, c.Model, c.Server, c.parallelCap())
 	}
 	switch {
 	case a.imagesSupported.Load():

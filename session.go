@@ -145,8 +145,6 @@ type turnState struct {
 // message-list mutations land.
 type cacheLineage struct {
 	prompt int // its prompt_tokens
-	// render tells a rewind we caused (a different renderKey) from one the server did.
-	render string
 	// at: servers reclaim idle slots, so the gap since it hints at an eviction.
 	at time.Time
 }
@@ -248,20 +246,18 @@ const wastedCompletionFloor = 256
 
 // tokens == 0 means no rewind.
 type cacheRewind struct {
-	tokens        int // prompt the previous call had already sent, re-read now
-	prevRender    string
-	renderChanged bool
-	idle          time.Duration // wall gap since the previous call (0 if unknown)
+	tokens int           // prompt the previous call had already sent, re-read now
+	idle   time.Duration // wall gap since the previous call (0 if unknown)
 }
 
 // Only the tool loop feeds this: only there is each call the previous one plus
 // an append. cached < 0 (no split reported) restarts the lineage.
-func (s *Session) noteCacheLineage(prompt, cached int, render string, now time.Time) cacheRewind {
+func (s *Session) noteCacheLineage(prompt, cached int, now time.Time) cacheRewind {
 	s.turnMu.Lock()
 	defer s.turnMu.Unlock()
-	prev, prevRender, prevAt := s.lineage.prompt, s.lineage.render, s.lineage.at
-	s.lineage = cacheLineage{prompt: prompt, render: render, at: now}
-	out := cacheRewind{prevRender: prevRender}
+	prev, prevAt := s.lineage.prompt, s.lineage.at
+	s.lineage = cacheLineage{prompt: prompt, at: now}
+	var out cacheRewind
 	if !prevAt.IsZero() && now.After(prevAt) {
 		out.idle = now.Sub(prevAt)
 	}
@@ -279,10 +275,6 @@ func (s *Session) noteCacheLineage(prompt, cached int, render string, now time.T
 	s.turn.stats.cacheRewinds++
 	s.turn.stats.cacheRewound += rewound
 	out.tokens = rewound
-	if prevRender != render {
-		s.turn.stats.cacheRewindsRender++
-		out.renderChanged = true
-	}
 	return out
 }
 
@@ -336,10 +328,8 @@ type turnReport struct {
 	haveServerCache bool
 	promptMs        int64 // server prompt_ms, else TTFT
 	genMs           int64
-	// cacheRewindsRender counts the rewinds we caused by changing template params.
-	cacheRewinds       int
-	cacheRewound       int
-	cacheRewindsRender int
+	cacheRewinds    int
+	cacheRewound    int
 	// wastedCompletion is decode thrown away (cap hit, truncation); it is inside completion.
 	wastedCompletion int
 	calls            int   // model replies

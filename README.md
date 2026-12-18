@@ -155,7 +155,7 @@ One `[[llm]]` entry runs everything. Logs, the status line and the banner number
 
 `parallel = N` per entry caps how many concurrent LLM calls that entry accepts. The token is held for the duration of one LLM round-trip only, so between calls the slot is free for another caller, and pool size 1 simply serialises everything.
 
-`params` is forwarded verbatim as the OpenAI request's extra body, put samplers and any model-specific knobs (`enable_thinking`, `reasoning_mode`, …) there. Core fields (`model`, `messages`, `stream`, `tools`) always win over `params`.
+`params` is forwarded verbatim as the OpenAI request's extra body, put samplers and any model-specific knobs (`reasoning_mode`, …) there. Core fields (`model`, `messages`, `stream`, `tools`) always win over `params`.
 
 Every phase (plan, execute, document) reasons and is sent with the entry's one `params` table. A turn therefore has one connection and one prompt rendering: every call extends the one before it, and the server's prefix cache is never asked for a second rendering. Each call is slower than one without reasoning, but far fewer are needed on hard work, and where the whole context of a call is billed a short thought adds a few percent to it. Four 6-hour runs of one hard task: with the executor reasoning 359 and 364 calls and 18M and 20M tokens, both solved; without it 704 and 890 calls and 43M and 63M tokens, one solved.
 

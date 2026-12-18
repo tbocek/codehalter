@@ -94,7 +94,7 @@ func handleClean(cwd string) string {
 func (a *agent) handleSettings(ctx context.Context, sid, cwd string) string {
 	a.say(ctx, sid, renderSettingsSources(cwd)+"Probing every configured `[[llm]]`")
 	stopBeat := a.heartbeat(ctx, sid)
-	a.probeAllLLMs(ctx)
+	a.probeLLMEntry(ctx)
 	stopBeat()
 	return "\n\n" + a.renderLLMStatus()
 }
