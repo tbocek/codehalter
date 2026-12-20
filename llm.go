@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -228,7 +229,33 @@ func (a *agent) prewarm(sess *Session) {
 	slog.Debug("prewarm: done", "sid", sess.ID, "err", err)
 }
 
+// wireMessages gives every replayed tool call well-formed arguments. A call the model
+// cut off mid-JSON is answered with an error, but its text goes back in the history, and
+// a server that validates the history (Halogen) refuses the whole request with a 400: a
+// six-hour run ended that way in its tenth minute. The stand-in is the same on every
+// replay, so the prefix stays byte-stable.
+func wireMessages(messages []llmMessage) []llmMessage {
+	out := messages
+	for i, m := range messages {
+		for j, tc := range m.ToolCalls {
+			if json.Valid([]byte(tc.Function.Arguments)) {
+				continue
+			}
+			if &out[0] == &messages[0] {
+				out = slices.Clone(messages)
+			}
+			if &out[i].ToolCalls[0] == &m.ToolCalls[0] {
+				out[i].ToolCalls = slices.Clone(m.ToolCalls)
+			}
+			b, _ := json.Marshal(map[string]string{"invalid_json": tc.Function.Arguments})
+			out[i].ToolCalls[j].Function.Arguments = string(b)
+		}
+	}
+	return out
+}
+
 func buildChatRequest(conn *LLMConnection, messages []llmMessage, tools []map[string]any) map[string]any {
+	messages = wireMessages(messages)
 	// Core fields go last so settings.toml cannot override model/messages/stream/tools.
 	reqBody := map[string]any{}
 	maps.Copy(reqBody, conn.Params)

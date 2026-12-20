@@ -1019,6 +1019,41 @@ func TestToolLoopParksOnRespondWhileJobRuns(t *testing.T) {
 	}
 }
 
+// A job in an endless loop never reports: the parked step asks the model after a
+// while, which is told how to stop the job, instead of waiting for good.
+func TestParkedStepAsksTheModelWhenNothingReports(t *testing.T) {
+	h := newTerminalHarness(t)
+	defer h.agent.shutdownBackground()
+	oldWait, oldPoll, oldCheckIn := cmdHandoverWait, parkPoll, parkCheckIn
+	cmdHandoverWait, parkPoll, parkCheckIn = 100*time.Millisecond, 20*time.Millisecond, 300*time.Millisecond
+	defer func() { cmdHandoverWait, parkPoll, parkCheckIn = oldWait, oldPoll, oldCheckIn }()
+
+	mock := newMockLLM(t,
+		sseToolCall("c1", "run_command", `{"command":"while :; do :; done"}`),
+		sseToolCall("c2", respondToolName, `{"message":"All done."}`),
+		sseToolCall("c3", "stop_jobs", `{}`),
+		sseToolCall("c4", respondToolName, `{"message":"done, the loop is stopped"}`),
+	)
+	defer mock.Close()
+	h.agent.tools.add(Tool{Def: map[string]any{"type": "function", "function": map[string]any{"name": "run_command", "parameters": map[string]any{"type": "object"}}}, Execute: runCmdExecute})
+	h.agent.tools.add(fakeTool("stop_jobs", func(string) (string, bool) {
+		h.agent.shutdownBackground()
+		return "stopped", false
+	}))
+
+	res, err := h.agent.runToolLoopSeeded(context.Background(), h.sess.ID, mock.conn(),
+		[]llmMessage{{Role: "user", Content: "try the build"}}, phasePolicy{terminals: map[string]bool{respondToolName: true}}, "execute", true, 0)
+	if err != nil || res.Text != "done, the loop is stopped" {
+		t.Fatalf("res=%q err=%v, want the respond written after the job was stopped", res.Text, err)
+	}
+	note := lastUserMessage(h.sess)
+	for _, want := range []string{"still waiting", "job 1", "kill -TERM"} {
+		if !strings.Contains(note, want) {
+			t.Errorf("the check-in is missing %q: %q", want, note)
+		}
+	}
+}
+
 // What arrives while the model writes its respond (a job's exit, the user's text)
 // goes to the model before the step ends: the respond was written without it.
 func TestToolLoopRespondDoesNotEndOverQueuedInput(t *testing.T) {

@@ -70,7 +70,7 @@ var submitPlanTool = Tool{Def: map[string]any{
 				},
 				"check": map[string]any{
 					"type":        "string",
-					"description": "With subtasks that change the project: ONE shell command that exits 0 only when the result works as the request asks (the real deliverable run the way it will be used, within any limit the request names), and non-zero otherwise. codehalter runs it itself each time a step says done, keeps the last state that passed, and puts that state back if the run ends while it fails. Leave it out when it is the same as in your last plan.",
+					"description": "With subtasks that change the project: ONE shell command that exits 0 only when the result works as the request asks (the real deliverable run the way it will be used, within any limit the request names), and non-zero otherwise. codehalter runs it itself each time a step says done, keeps the last state that passed, and puts that state back if the run ends while it fails. It tests that the result is correct, not how good it is: with a target for size, speed or score in it that the request does not set, no state is kept until the target is reached. Leave it out when it is the same as in your last plan.",
 				},
 				"redo": map[string]any{
 					"type":        "array",

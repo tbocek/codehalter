@@ -339,6 +339,25 @@ func (a *agent) jobsStoppedBy(sid, cmd string, since time.Time) []stoppedJob {
 
 var parkPoll = 500 * time.Millisecond
 
+// parkCheckIn: a parked turn hears nothing for this long, then the model is asked. A
+// job in an endless loop uses CPU, so the stuck check never stops it: one step said
+// done beside such a job and stayed parked for the four hours left of its run.
+var parkCheckIn = 10 * time.Minute
+
+// stillRunningNote names the jobs a parked turn waits for and how to stop each.
+func (a *agent) stillRunningNote(sid string, since time.Time) string {
+	a.bgMu.Lock()
+	defer a.bgMu.Unlock()
+	var parts []string
+	for _, id := range slices.Sorted(maps.Keys(a.bgJobs)) {
+		if j := a.bgJobs[id]; j.sid == sid && j.kind != jobServer && j.started.After(since) {
+			parts = append(parts, fmt.Sprintf("job %d `%s` (%s so far, log %s): %s", j.id, truncate(j.cmdStr, 60), humanDuration(time.Since(j.started).Milliseconds()), j.logPath, stopHint(j.pid)))
+		}
+	}
+	return "[codehalter, not the user: this step is still waiting, and nothing has reported. Still running: " + strings.Join(parts, "; ") +
+		". If a job can still finish, call `respond` again and the wait goes on. If it cannot (an endless loop, a result you no longer need), stop it now, then finish the step: the step cannot end while it runs.]"
+}
+
 // parkForJobs returns what resumes a parked turn: the queued job notes and the
 // user's text, in arrival order. Without parking, a gate that ended on a
 // "waiting" respond got its result in another subtask.
@@ -357,6 +376,9 @@ func (a *agent) parkForJobs(ctx context.Context, sid string, since time.Time) (s
 	for {
 		if items := sess.takePending(); len(items) > 0 {
 			return a.resumeWith(ctx, sid, items), nil
+		}
+		if time.Since(parked) >= parkCheckIn {
+			return a.stillRunningNote(sid, since), nil
 		}
 		if a.parkableJobs(sid, since) == "" && !sess.hasPending() {
 			// Every job is gone without a note (a session teardown took them):

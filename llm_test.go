@@ -521,3 +521,36 @@ func TestOnlyTheFirstLLMEntryIsUsed(t *testing.T) {
 		t.Errorf("temperature = %v, want the entry's one sampler (1.0)", got)
 	}
 }
+
+// A tool call the model cut off mid-JSON goes back with well-formed arguments: a server
+// that validates the history refuses the whole request otherwise. The caller's messages
+// are left as they are, and the stand-in is the same on every replay.
+func TestCutOffToolCallIsReplayedAsValidJSON(t *testing.T) {
+	bad, good := toolCall{ID: "a", Type: "function"}, toolCall{ID: "b", Type: "function"}
+	bad.Function.Name, bad.Function.Arguments = "submit_plan", `{"question": "Nothing blocking", "choices": ["CM in C`
+	good.Function.Name, good.Function.Arguments = "run_command", `{"command":"ls"}`
+	msgs := []llmMessage{
+		{Role: "user", Content: "go"},
+		{Role: "assistant", Content: "", ToolCalls: []toolCall{good, bad}},
+	}
+	conn := &LLMConnection{Model: "m"}
+	wire := func() []llmMessage { return buildChatRequest(conn, msgs, nil)["messages"].([]llmMessage) }
+	first := wire()
+	for _, tc := range first[1].ToolCalls {
+		if !json.Valid([]byte(tc.Function.Arguments)) {
+			t.Errorf("%s goes out with arguments that are not JSON: %s", tc.Function.Name, tc.Function.Arguments)
+		}
+	}
+	if got := first[1].ToolCalls[0].Function.Arguments; got != good.Function.Arguments {
+		t.Errorf("a well-formed call was changed: %s", got)
+	}
+	if got := first[1].ToolCalls[1].Function.Arguments; !strings.Contains(got, "invalid_json") || !strings.Contains(got, "Nothing blocking") {
+		t.Errorf("the stand-in must carry what the model wrote: %s", got)
+	}
+	if msgs[1].ToolCalls[1].Function.Arguments != bad.Function.Arguments {
+		t.Error("the caller's history was rewritten")
+	}
+	if a, b := first[1].ToolCalls[1].Function.Arguments, wire()[1].ToolCalls[1].Function.Arguments; a != b {
+		t.Errorf("the replay differs between two requests:\n%s\n%s", a, b)
+	}
+}
