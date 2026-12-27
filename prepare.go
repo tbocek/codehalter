@@ -274,6 +274,13 @@ func (a *agent) scaffoldSettings(ctx context.Context, cwd string, sid string) {
 	if _, err := os.Stat(path); err == nil {
 		return
 	}
+	// The placeholder would shadow the real settings once the link resolves.
+	for _, src := range settingsSources(cwd) {
+		if src.BrokenLink != "" {
+			a.say(ctx, sid, src.brokenLinkNote())
+			return
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		a.say(ctx, sid, "Failed to create "+filepath.Dir(path)+": "+err.Error()+"\n")
 		return
@@ -289,22 +296,22 @@ func (a *agent) scaffoldSettings(ctx context.Context, cwd string, sid string) {
 		if err != nil {
 			reason = err.Error()
 		}
-		a.say(ctx, sid, "Wrote "+path+" but could not read it back ("+reason+"). The directory may be read-only or wiped by a reset hook (.codehalter/ is gitignored). Add a global ~/.config/codehalter/settings.toml instead.\n\n")
+		a.say(ctx, sid, "Wrote "+path+" but could not read it back ("+reason+"). The directory may be read-only or wiped by a reset hook (.codehalter/ is gitignored). Add a global ~/.config/codehalter/settings.toml on the host instead, then restart the container.\n\n")
 		return
 	}
 	gitignoreNote := ""
 	if ensureSettingsGitignored(cwd) {
 		gitignoreNote = " It's listed in .gitignore so your api_key isn't committed."
 	}
-	a.say(ctx, sid, "Wrote "+path+" with placeholder values."+gitignoreNote+" Edit `server` and `model` to match your LLM server, then click Retry below. If it is not in your editor's file tree, refresh: agent-created files do not always show up live. Optional: move the edited file to ~/.config/codehalter/settings.toml to share it across every project.\n\n")
+	a.say(ctx, sid, "Wrote "+path+" with placeholder values."+gitignoreNote+" Edit `server` and `model` to match your LLM server, then click Retry below. If it is not in your editor's file tree, refresh: agent-created files do not always show up live. Optional: to share it across every project, move the edited file to ~/.config/codehalter/settings.toml on the host, then restart the container: until then it still sees the old global file.\n\n")
 }
 
-// hashSettingsFiles returns "" only when neither settings file exists.
+// hashSettingsFiles returns "" only when neither settings file exists; an empty global one counts as absent.
 func hashSettingsFiles(cwd string) string {
 	h := sha256.New()
 	written := false
-	if path, err := globalConfigPath("settings.toml"); err == nil {
-		if data, err := os.ReadFile(path); err == nil {
+	if path, err := globalSettingsPath(); err == nil {
+		if data, err := os.ReadFile(path); err == nil && len(data) > 0 {
 			h.Write(data)
 			written = true
 		}

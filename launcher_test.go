@@ -29,6 +29,7 @@ func scaffoldWorkspace(t *testing.T) string {
 	for _, f := range []struct{ path, body string }{
 		{filepath.Join(ws, ".devcontainer", "devcontainer.json"), buildDevcontainerJSON(true, true, true)},
 		{filepath.Join(ws, ".devcontainer", "Dockerfile"), "FROM alpine\n"},
+		{filepath.Join(home, ".config", "codehalter", "settings.toml"), ""},
 		{filepath.Join(home, ".gitconfig"), "[user]\n"},
 		{sock, ""},
 	} {
@@ -122,11 +123,11 @@ func TestScaffoldConfigBecomesCompose(t *testing.T) {
 		source string
 		ro     bool
 	}{
-		"/workspaces/myproject":        {ws, false},
-		"/workspaces/myproject/.git":   {filepath.Join(ws, ".git"), true},
-		"/home/dev/.config/codehalter": {filepath.Join(os.Getenv("HOME"), ".config", "codehalter"), true},
-		"/home/dev/.gitconfig":         {filepath.Join(os.Getenv("HOME"), ".gitconfig"), true},
-		"/ssh-agent":                   {os.Getenv("SSH_AUTH_SOCK"), false},
+		"/workspaces/myproject":                      {ws, false},
+		"/workspaces/myproject/.git":                 {filepath.Join(ws, ".git"), true},
+		"/home/dev/.config/codehalter/settings.toml": {filepath.Join(os.Getenv("HOME"), ".config", "codehalter", "settings.toml"), true},
+		"/home/dev/.gitconfig":                       {filepath.Join(os.Getenv("HOME"), ".gitconfig"), true},
+		"/ssh-agent":                                 {os.Getenv("SSH_AUTH_SOCK"), false},
 	}
 	if len(vols) != len(want) {
 		t.Fatalf("got %d mounts, want %d: %v", len(vols), len(want), vols)
@@ -545,5 +546,45 @@ func TestEditorContainerIsReused(t *testing.T) {
 	}
 	if code, log = run("", false); !strings.Contains(log, " up -d") || code != 7 {
 		t.Errorf("no editor container, so compose starts one: exit %d, calls:\n%s", code, log)
+	}
+}
+
+// The launcher creates the global settings.toml only for a config that mounts the file: a project
+// that still mounts the folder starts as before and gets no file.
+func TestLauncherCreatesSettingsMountSource(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh for the fake runtime")
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	for _, c := range []struct {
+		name, mount string
+		created     bool
+	}{
+		{"file mount", configMountAnchor, true},
+		{"file mount as an object", `{"source":"${localEnv:HOME}/.config/codehalter/settings.toml","target":"/s.toml","type":"bind"}`, true},
+		{"folder mount", `"source=${localEnv:HOME}/.config/codehalter,target=/home/dev/.config/codehalter,type=bind,readonly"`, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			dir := filepath.Join(home, ".config", "codehalter")
+			if !c.created { // the folder is this mount's source
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ws := writeConfig(t, map[string]string{".devcontainer/devcontainer.json": `{"image":"alpine","mounts":[` + c.mount + `]}`})
+			if code, handled := launchInDevcontainer(ws, nil, false); code != 0 || !handled {
+				t.Fatalf("launch: exit %d, handled %v", code, handled)
+			}
+			if _, err := os.Lstat(filepath.Join(dir, "settings.toml")); (err == nil) != c.created {
+				t.Errorf("settings.toml created = %v, want %v", err == nil, c.created)
+			}
+		})
 	}
 }

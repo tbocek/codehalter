@@ -126,6 +126,137 @@ func TestRenderSettingsSourcesMarksShadowed(t *testing.T) {
 	}
 }
 
+// tempGlobalSettings points HOME at a temp dir and returns the global settings.toml in it, not yet
+// created, in an existing folder.
+func tempGlobalSettings(t *testing.T) string {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	path, err := globalSettingsPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestEnsureGlobalSettings(t *testing.T) {
+	path := tempGlobalSettings(t)
+	if err := os.Remove(filepath.Dir(path)); err != nil { // the folder is created too
+		t.Fatal(err)
+	}
+	if err := ensureGlobalSettings(); err != nil {
+		t.Fatalf("nothing there: %v", err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("not created: %v", err)
+	}
+	if info.Size() != 0 || info.Mode() != 0o600 {
+		t.Errorf("created with size %d and mode %v, want an empty 0600 file", info.Size(), info.Mode())
+	}
+
+	if err := os.WriteFile(path, []byte("[[llm]]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureGlobalSettings(); err != nil {
+		t.Fatalf("existing file: %v", err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != "[[llm]]\n" {
+		t.Errorf("an existing file was changed to %q", got)
+	}
+
+	// A broken link stays as it is, and its target is not created through it.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "settings.toml")
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureGlobalSettings(); err != nil {
+		t.Fatalf("broken link: %v", err)
+	}
+	if got, err := os.Readlink(path); err != nil || got != target {
+		t.Errorf("the link now reads %q (%v), want %q", got, err, target)
+	}
+	if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		t.Errorf("the target was created through the link (err %v)", err)
+	}
+	// So does a working one, content included.
+	if err := os.WriteFile(target, []byte("[[llm]]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureGlobalSettings(); err != nil {
+		t.Fatalf("working link: %v", err)
+	}
+	link, _ := os.Readlink(path)
+	if got, _ := os.ReadFile(path); link != target || string(got) != "[[llm]]\n" {
+		t.Errorf("a working link was changed: reads %q, content %q", link, got)
+	}
+}
+
+// The empty file is only the mount source. Taken for settings, it would keep ensureLLM from
+// scaffolding the project file and leave the user at "LLM not reachable".
+func TestEmptyGlobalSettingsCountAsAbsent(t *testing.T) {
+	path := tempGlobalSettings(t)
+	cwd := t.TempDir()
+	if err := ensureGlobalSettings(); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := loadSettings(cwd); err != nil || s.path != "" {
+		t.Errorf("empty: loadSettings path = %q, err = %v, want no file in use", s.path, err)
+	}
+	if _, err := loadGlobalSettings(); err == nil {
+		t.Error("empty: loadGlobalSettings must report that there is none")
+	}
+	if got := hashSettingsFiles(cwd); got != "" {
+		t.Errorf("empty: hash = %q, want none, as with no file", got)
+	}
+	if got := renderSettingsSources(cwd); !strings.Contains(got, "absent: `"+path+"`") {
+		t.Errorf("empty: %q does not list the global file as absent", got)
+	}
+
+	if err := os.WriteFile(path, []byte("[[llm]]\nserver = \"http://g.example\"\nmodel = \"m\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := loadSettings(cwd); err != nil || s.path != path || len(s.LLM) != 1 {
+		t.Errorf("filled: loadSettings = %+v, err = %v, want the global file", s, err)
+	}
+	if s, err := loadGlobalSettings(); err != nil || len(s.LLM) != 1 {
+		t.Errorf("filled: loadGlobalSettings = %+v, err = %v", s, err)
+	}
+}
+
+func TestSymlinkedGlobalSettings(t *testing.T) {
+	path := tempGlobalSettings(t)
+	cwd := t.TempDir()
+	target := filepath.Join(t.TempDir(), "settings.toml")
+	if err := os.WriteFile(target, []byte("[[llm]]\nserver = \"http://g.example\"\nmodel = \"m\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := loadSettings(cwd); err != nil || s.path != path || len(s.LLM) != 1 {
+		t.Errorf("working link: loadSettings = %+v, err = %v, want the global file", s, err)
+	}
+
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := loadSettings(cwd); err != nil || s.path != "" {
+		t.Errorf("broken link: loadSettings path = %q, err = %v, want no file in use", s.path, err)
+	}
+	got := renderSettingsSources(cwd)
+	for _, want := range []string{"broken link: `" + path + "`", target, configMountAnchor} {
+		if !strings.Contains(got, want) {
+			t.Errorf("broken link: %q does not contain %q", got, want)
+		}
+	}
+}
+
 // The seed file gives the entry one sampler table and none of the retired keys, and
 // codehalter adds nothing of its own to it: no chat_template_kwargs, so no second rendering.
 func TestSeedSettingsHaveOneSamplerTable(t *testing.T) {

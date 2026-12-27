@@ -6,6 +6,6 @@
   "containerEnv": { "DEVCONTAINER": "true" },
   "remoteUser": "dev",
   "mounts": [
-    "source=${localEnv:HOME}/.config/codehalter,target=/home/dev/.config/codehalter,type=bind,readonly"
+    "source=${localEnv:HOME}/.config/codehalter/settings.toml,target=/home/dev/.config/codehalter/settings.toml,type=bind,readonly"
   ]
 }

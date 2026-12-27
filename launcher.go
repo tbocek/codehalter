@@ -632,6 +632,18 @@ func parseMount(spec string) (map[string]any, error) {
 	return m, nil
 }
 
+// bindsSource reports whether a bind mount has path as its source.
+func (d *devcontainerConfig) bindsSource(path string) bool {
+	return slices.ContainsFunc(d.Mounts, func(raw json.RawMessage) bool {
+		m, err := parseMountJSON(raw)
+		if err != nil {
+			return false // composeFile reports it
+		}
+		src, _ := m["source"].(string)
+		return m["type"] == "bind" && filepath.Clean(src) == path
+	})
+}
+
 func strs(v any) []string {
 	s, _ := v.([]string)
 	return s
@@ -685,6 +697,12 @@ func launchInDevcontainer(workspace string, inner []string, rebuild bool) (int, 
 			"  devcontainer up   --workspace-folder %s\n"+
 			"  devcontainer exec --workspace-folder %s codehalter --cli\n", err, workspace, workspace)
 		return 1, true
+	}
+	if path, err := globalSettingsPath(); err == nil && cfg.bindsSource(path) {
+		if err := ensureGlobalSettings(); err != nil {
+			fmt.Fprintf(os.Stderr, "creating the mount source: %v\n", err)
+			return 1, true
+		}
 	}
 	rt := containerTool()
 	if rt == "" {

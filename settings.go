@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -80,16 +81,24 @@ type settingsSource struct {
 	Scope  string // "project" | "global"
 	Exists bool
 	Active bool
+	// BrokenLink is the target of a global symlink that cannot be followed here.
+	BrokenLink string
 }
 
 func settingsSources(cwd string) []settingsSource {
 	out := []settingsSource{{Path: filepath.Join(cwd, sessionDir, "settings.toml"), Scope: "project"}}
-	if path, err := globalConfigPath("settings.toml"); err == nil {
+	if path, err := globalSettingsPath(); err == nil {
 		out = append(out, settingsSource{Path: path, Scope: "global"})
 	}
 	claimed := false
 	for i := range out {
-		if _, err := os.Stat(out[i].Path); err != nil {
+		global := out[i].Scope == "global"
+		info, err := os.Stat(out[i].Path)
+		if err != nil && global {
+			out[i].BrokenLink, _ = os.Readlink(out[i].Path) // "" when it is no link
+		}
+		// An empty global file is only a mount source (ensureGlobalSettings), so it counts as absent.
+		if err != nil || global && info.Size() == 0 {
 			continue
 		}
 		out[i].Exists = true
@@ -111,6 +120,8 @@ func renderSettingsSources(cwd string) string {
 			fmt.Fprintf(&b, "✅ in use: `%s` (%s)\n\n", src.Path, src.Scope)
 		case src.Exists:
 			fmt.Fprintf(&b, "❕ shadowed: `%s` (%s): the file above wins, this one is never read.\n\n", src.Path, src.Scope)
+		case src.BrokenLink != "":
+			b.WriteString(src.brokenLinkNote())
 		default:
 			fmt.Fprintf(&b, "· absent: `%s` (%s)\n\n", src.Path, src.Scope)
 		}
@@ -119,6 +130,14 @@ func renderSettingsSources(cwd string) string {
 		b.WriteString("🟡 No settings.toml at either path: codehalter cannot run a turn until one exists.\n\n")
 	}
 	return b.String()
+}
+
+// brokenLinkNote names the fix too: a devcontainer.json that mounts the folder brings the link into
+// the container without its target.
+func (s settingsSource) brokenLinkNote() string {
+	return fmt.Sprintf("🟡 broken link: `%s` (%s) points to `%s`, which does not exist here. If the link works on the host, "+
+		"devcontainer.json mounts the folder and not the file. Replace that line in its `mounts` with this one, then rebuild the container:\n\n"+
+		"```\n%s\n```\n\n", s.Path, s.Scope, s.BrokenLink, configMountAnchor)
 }
 
 // loadSettings returns an empty Settings and nil error when no file exists.
@@ -131,21 +150,42 @@ func loadSettings(cwd string) (Settings, error) {
 	return Settings{}, nil
 }
 
-// globalConfigPath is ~/.config/codehalter/<name>.
-func globalConfigPath(name string) (string, error) {
+// globalSettingsPath is ~/.config/codehalter/settings.toml.
+func globalSettingsPath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".config", "codehalter", name), nil
+	return filepath.Join(home, ".config", "codehalter", "settings.toml"), nil
+}
+
+// ensureGlobalSettings creates an empty global settings.toml when nothing is there: the devcontainer
+// mounts the file, and a missing bind source fails the container start. O_EXCL keeps an existing file
+// and does not follow a symlink, even a broken one. 0600 because an api_key may be written into it.
+func ensureGlobalSettings() error {
+	path, err := globalSettingsPath()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return f.Close()
 }
 
 func loadGlobalSettings() (Settings, error) {
-	globalPath, err := globalConfigPath("settings.toml")
+	globalPath, err := globalSettingsPath()
 	if err != nil {
 		return Settings{}, err
 	}
-	if _, err := os.Stat(globalPath); err != nil {
+	if info, err := os.Stat(globalPath); err != nil || info.Size() == 0 {
 		return Settings{}, fmt.Errorf("no global settings.toml at %s", globalPath)
 	}
 	return decodeSettings(globalPath)

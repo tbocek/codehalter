@@ -477,6 +477,7 @@ func TestProbeAllLLMsExplicitParallelWins(t *testing.T) {
 }
 
 func TestScaffoldSettings(t *testing.T) {
+	t.Setenv("HOME", t.TempDir()) // a broken global link would be reported instead
 	a, s := newTestAgent(t)
 	path := filepath.Join(s.Cwd, sessionDir, "settings.toml")
 	if _, err := os.Stat(path); err == nil {
@@ -499,6 +500,29 @@ func TestScaffoldSettings(t *testing.T) {
 	a.scaffoldSettings(context.Background(), s.Cwd, s.ID)
 	if again, _ := os.ReadFile(path); string(again) != "# user edited\n" {
 		t.Error("scaffoldSettings clobbered an existing settings.toml")
+	}
+}
+
+// A placeholder would shadow the real settings once the mount is fixed, so a broken global link is
+// reported instead: the link, its target and the mount line that fixes it.
+func TestScaffoldSettingsReportsBrokenGlobalLink(t *testing.T) {
+	path := tempGlobalSettings(t)
+	target := filepath.Join(t.TempDir(), "dotfiles", "settings.toml")
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	h := newTerminalHarness(t)
+	h.agent.scaffoldSettings(context.Background(), h.sess.Cwd, h.sess.ID)
+
+	content, _ := h.waitForKind(KindAgentMessage)["content"].(map[string]any)
+	text, _ := content["text"].(string)
+	for _, want := range []string{path, target, configMountAnchor} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the report does not name %s:\n%s", want, text)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(h.sess.Cwd, sessionDir, "settings.toml")); !os.IsNotExist(err) {
+		t.Errorf("a placeholder was written beside a broken global link (err %v)", err)
 	}
 }
 

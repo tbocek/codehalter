@@ -67,11 +67,17 @@ fi
 cp "$TMPFILE" "${INSTALL_DIR}/${BINARY}"
 echo "Installed ${BINARY} to ${INSTALL_DIR}/${BINARY}"
 
-# Ensure the global config dir exists: the devcontainer bind-mounts
-# ${localEnv:HOME}/.config/codehalter, and a missing bind source makes the
-# container fail to start (docker --mount type=bind is strict about its source).
+# Ensure the global settings.toml exists: the devcontainer bind-mounts
+# ${localEnv:HOME}/.config/codehalter/settings.toml, and a missing bind source
+# makes the container fail to start (docker --mount type=bind is strict about its
+# source). codehalter treats the empty file as absent. An existing file or symlink,
+# even a broken one, is left alone; 0600 because an api_key may be written into it.
+GLOBAL_SETTINGS="${HOME}/.config/codehalter/settings.toml"
 mkdir -p "${HOME}/.config/codehalter"
-echo "Ensured ${HOME}/.config/codehalter exists"
+if [ ! -e "$GLOBAL_SETTINGS" ] && [ ! -L "$GLOBAL_SETTINGS" ]; then
+    (umask 077 && : > "$GLOBAL_SETTINGS")
+fi
+echo "Ensured ${GLOBAL_SETTINGS} exists"
 
 # Register codehalter as a Zed agent server. Zed keeps its settings at
 # ~/.config/zed/settings.json on both Linux and macOS; an existing directory is

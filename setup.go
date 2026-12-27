@@ -67,7 +67,7 @@ func runSetup() {
 		fmt.Println("Model is loaded and ready.")
 	}
 
-	configPath, err := globalConfigPath("settings.toml")
+	configPath, err := globalSettingsPath()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Could not determine home directory: %v\n", err)
 		os.Exit(1)
@@ -79,7 +79,7 @@ func runSetup() {
 	}
 
 	// 0600 for the backup and the file: both can hold an api_key.
-	if old, err := os.ReadFile(configPath); err == nil {
+	if old, err := os.ReadFile(configPath); err == nil && len(old) > 0 {
 		hash := sha256.Sum256(old)
 		backupPath := filepath.Join(configDir, fmt.Sprintf("settings.backup-%s-%s", time.Now().Format("20060102150405"), hex.EncodeToString(hash[:])[:8]))
 		if err := os.WriteFile(backupPath, old, 0o600); err != nil {

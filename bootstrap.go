@@ -109,6 +109,10 @@ func (a *agent) ensureDevcontainer(ctx context.Context, cwd string, sid string) 
 		}
 	}
 
+	// First, so a failure leaves no half-written .devcontainer behind.
+	if err := ensureGlobalSettings(); err != nil {
+		return fail(err)
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fail(err)
 	}
@@ -129,7 +133,7 @@ func (a *agent) ensureDevcontainer(ctx context.Context, cwd string, sid string) 
 // Optional bind mounts, kept out of res/devcontainer.json because a missing bind
 // source fails the container start. Extras are spliced in after configMountAnchor.
 const (
-	configMountAnchor = `"source=${localEnv:HOME}/.config/codehalter,target=/home/dev/.config/codehalter,type=bind,readonly"`
+	configMountAnchor = `"source=${localEnv:HOME}/.config/codehalter/settings.toml,target=/home/dev/.config/codehalter/settings.toml,type=bind,readonly"`
 	gitReadonlyMount  = `"source=${localWorkspaceFolder}/.git,target=${containerWorkspaceFolder}/.git,type=bind,readonly"`
 	gitconfigMount    = `"source=${localEnv:HOME}/.gitconfig,target=/home/dev/.gitconfig,type=bind,readonly"`
 	sshMount          = `"source=${localEnv:SSH_AUTH_SOCK},target=/ssh-agent,type=bind"`

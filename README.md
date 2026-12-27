@@ -134,7 +134,7 @@ Codehalter looks for settings in two places, in this order:
 1. `<project>/.codehalter/settings.toml` (project-local, preferred)
 2. `~/.config/codehalter/settings.toml` (global fallback, used across every project that has no local file)
 
-On first run with neither file present, codehalter prompts to write a commented skeleton into `<project>/.codehalter/settings.toml`. Edit it, then move it to `~/.config/codehalter/` to share across projects (a project-local file always wins over the global one, so delete it if you want the project to use the shared config).
+On first run with neither file present, codehalter prompts to write a commented skeleton into `<project>/.codehalter/settings.toml`. Edit it, then, to share it across projects, move it to `~/.config/codehalter/` on the host and restart the container (a project-local file always wins over the global one, so delete it if you want the project to use the shared config). The restart is needed because the container mounts the global file itself: when the file is replaced on the host (`mv`, `git checkout`, editors that save by renaming), the container keeps seeing the old one until it restarts. `--cli` leaves the container running when it exits, so restart it yourself: `docker restart codehalter-<project folder>`.
 
 ### Interactive setup
 
@@ -380,7 +380,12 @@ Codehalter edits files and runs build/test commands. Running it inside a [devcon
 
 Each image installs a **minimal** toolchain (git, curl, sudo, openssh, Firefox), creates a passwordless `dev` sudo user, and installs codehalter into `~/.local/bin` (added to `PATH`). Language toolchains (go, node, clang, rust, …) are added per project on demand, codehalter's skills and fix-cards offer to install what a given repo needs rather than baking everything into the base. All five seed a `devcontainer.json` that:
 
-1. Bind-mounts `~/.config/codehalter` read-only so `settings.toml` is shared across every project as the global fallback (a project-local `.codehalter/settings.toml` still wins when present).
+1. Bind-mounts `~/.config/codehalter/settings.toml` read-only, so it is shared across every project as the global fallback (a project-local `.codehalter/settings.toml` still wins when present). The file is mounted rather than its folder so that a symlinked `settings.toml` (common with dotfile managers) works: Docker follows a link that is itself the mount source, but a link inside a mounted folder dangles in the container. The source must exist on the host, so `install.sh`, the scaffold and `--cli` create an empty file when there is none; codehalter treats an empty global file as absent. A `devcontainer.json` that still mounts the folder keeps working, unless `settings.toml` is a symlink; codehalter then names the broken link and shows the line to use instead:
+
+   ```json
+   "source=${localEnv:HOME}/.config/codehalter/settings.toml,target=/home/dev/.config/codehalter/settings.toml,type=bind,readonly"
+   ```
+
 2. Sets `containerEnv.DEVCONTAINER=true` so codehalter's startup banner shows `Container: devcontainer` and the `run_command` tool is registered.
 3. Adds `--add-host host.docker.internal:host-gateway`, so the container can reach services on the host (e.g. a local LLM server) on Linux too, where Docker does not define that name by itself.
 

@@ -72,6 +72,13 @@ func devMounts(t *testing.T, raw string) ([]string, map[string]any) {
 	return m.Mounts, m.ContainerEnv
 }
 
+// The optional mounts are spliced in at configMountAnchor, so the template must hold it verbatim.
+func TestDevcontainerTemplateHoldsAnchor(t *testing.T) {
+	if n := strings.Count(defaultDevcontainerJSON, configMountAnchor); n != 1 {
+		t.Errorf("res/devcontainer.json holds configMountAnchor %d times, want 1:\n%s", n, defaultDevcontainerJSON)
+	}
+}
+
 // Base has only the config mount: .git is writable through the workspace bind,
 // no line of its own. A read-only .git, .gitconfig and ssh are opt-in.
 func TestBuildDevcontainerJSON(t *testing.T) {
@@ -79,7 +86,7 @@ func TestBuildDevcontainerJSON(t *testing.T) {
 		return slices.ContainsFunc(mounts, func(m string) bool { return strings.Contains(m, sub) })
 	}
 	bm, benv := devMounts(t, buildDevcontainerJSON(false, false, false))
-	if len(bm) != 1 || !has(bm, "/.config/codehalter") {
+	if len(bm) != 1 || bm[0] != "source=${localEnv:HOME}/.config/codehalter/settings.toml,target=/home/dev/.config/codehalter/settings.toml,type=bind,readonly" {
 		t.Errorf("base must be just the config mount, got %v", bm)
 	}
 	if _, ok := benv["SSH_AUTH_SOCK"]; ok {
