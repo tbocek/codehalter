@@ -128,8 +128,15 @@ func checkRefusalText(cmd, tail string, left int) string {
 		last = "This is the last time codehalter asks: the next `respond` ends the step as it is."
 	}
 	return fmt.Sprintf("[codehalter] Not done yet. codehalter ran the plan's check itself and it FAILS:\n\n`%s`\n\n%s\n\n"+
-		"Make it pass: fix what you changed, or put back the version that passed. %s If this step cannot make it pass, call `respond` with `failed` true and say why.",
+		"Make it pass: fix what you changed, or put back the version that passed. A failure from before your change is not yours: leave that code alone and call `respond` again, naming the failure. %s If this step cannot make it pass, call `respond` with `failed` true and say why.",
 		cmd, strings.TrimSpace(tail), last)
+}
+
+// unchangedSince: the files are as they were at tree, so a step that says done again after a
+// refusal has said why, and asking once more gets the same answer.
+func (s *Session) unchangedSince(tree string) bool {
+	now, err := snapTree(s.Cwd)
+	return tree != "" && err == nil && now == tree
 }
 
 // checkStatusLine tells a planner where the check stands.

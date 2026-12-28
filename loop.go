@@ -1186,6 +1186,7 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 	var nudgedUI bool             // the "repeating" UI warning fires only once
 	var failedRounds int
 	var checkRefusals int      // "done" answers sent back because the plan's check failed
+	var refusedTree string     // the files at the last of them
 	var readStreak int         // execute calls since the last edit, test or build
 	var abandoned []stoppedJob // this step's jobs the model stopped before they finished
 	abandonWarned := false
@@ -1256,8 +1257,10 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 			sess.saveOrLog()
 		}
 
-		// Prose ends the loop where the phase allows it; elsewhere one nudge per slip.
-		if len(calls) == 0 {
+		// A closing text is as good as `respond` when the plan's check decides whether the step
+		// is done. Otherwise prose ends the loop where the phase allows it, or gets one nudge.
+		prose := len(calls) == 0 && phase == "execute" && strings.TrimSpace(text) != "" && sess != nil && sess.checkCommand() != ""
+		if len(calls) == 0 && !prose {
 			empty := strings.TrimSpace(text) == ""
 			if policy.proseEnds || len(policy.terminals) == 0 || nudged {
 				res.EmptyExit = nudged && nudgedEmpty && empty
@@ -1292,6 +1295,9 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 		// The rest of the batch still runs, so its results land in history.
 		var terminalName, terminalMessage string
 		var terminalFailed bool
+		if prose {
+			terminalName, terminalMessage = respondToolName, text
+		}
 		var failedThisRound bool
 		var roundRepeats []repeatedCall // this round's calls that repeated
 		hitStuck := false               // one of them was an output that ended an earlier step
@@ -1371,7 +1377,7 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 			// the user's text) goes in first: the respond was written without it.
 			if terminalName == respondToolName {
 				if a.parkableJobs(sid, loopStart) != "" || loopSess != nil && loopSess.hasPending() {
-					if streams.text != nil && terminalMessage != "" {
+					if streams.text != nil && terminalMessage != "" && !prose {
 						streams.text(terminalMessage)
 						streams.flush()
 					}
@@ -1386,15 +1392,16 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 			}
 			// After the park: a check beside a job that still writes the files says nothing.
 			if terminalName == respondToolName && phase == "execute" && sess != nil && !terminalFailed {
-				if ran, passed, tail := a.runPlanCheck(ctx, sess, "step says done"); ran && !passed && checkRefusals < maxCheckRefusals {
+				if ran, passed, tail := a.runPlanCheck(ctx, sess, "step says done"); ran && !passed && checkRefusals < maxCheckRefusals && !sess.unchangedSince(refusedTree) {
 					checkRefusals++
+					refusedTree, _ = snapTree(sess.Cwd)
 					messages = a.addCorrective(sid, messages, checkRefusalText(sess.checkCommand(), tail, maxCheckRefusals-checkRefusals))
 					continue
 				}
 			}
 			switch {
-			case streams.text == nil:
-				// Silent internal pass, such as the planner.
+			case streams.text == nil || prose:
+				// Silent internal pass, such as the planner, or streamed already.
 			case terminalMessage != "":
 				streams.text(terminalMessage)
 				streams.flush() // the FINAL emit: never leave it batched

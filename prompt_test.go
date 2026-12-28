@@ -1068,6 +1068,48 @@ func TestPlanCheckDecidesDoneAndRestoresTheLastPassingState(t *testing.T) {
 	}
 }
 
+// With a check to decide it, a closing text ends the step as `respond` does: a pass is done, a
+// failure goes back with its output. The same files again after that end the step, since the
+// failure can be older than the change.
+func TestClosingTextIsJudgedByThePlanCheck(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	for name, c := range map[string]struct {
+		content string
+		replies []string
+		calls   int
+	}{
+		"passes":               {"good\n", []string{sseText("written")}, 2},
+		"fails, then the same": {"bad\n", []string{sseText("written"), sseText("that failure is older")}, 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			replies := append([]string{sseToolCall("p", submitPlanToolName, `{"clear":true,"check":"grep -q good out.txt","subtasks":[{"description":"write out.txt"}]}`)}, c.replies...)
+			// No edit in the turn, so neither the completion check nor the documentation runs.
+			a, s, mock := planPhaseAgent(t, append(replies,
+				sseToolCall("c", submitPlanToolName, `{"answer":"done"}`),
+				sseText("nothing to document"))...)
+			if err := os.WriteFile(filepath.Join(s.Cwd, "out.txt"), []byte(c.content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			s.AddUser("write out.txt")
+			if _, err := a.orchestrate(context.Background(), s.ID); err != nil {
+				t.Fatal(err)
+			}
+			if got := mock.callCount(); got != c.calls {
+				t.Errorf("%d model calls, want %d", got, c.calls)
+			}
+			b, _ := json.Marshal(s.Messages)
+			if strings.Contains(string(b), "ended without a tool call") {
+				t.Error("asked for a tool call although the check decides")
+			}
+			if got := strings.Contains(string(b), "Not done yet"); got != (c.content == "bad\n") {
+				t.Errorf("sent back: %v", got)
+			}
+		})
+	}
+}
+
 func TestPlanCheckIsNotRunAgainOnUnchangedFiles(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not installed")
