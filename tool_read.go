@@ -76,6 +76,12 @@ var readTool = Tool{Def: map[string]any{
 			a.FailToolCall(ctx, sid, tcId, err.Error())
 			return "error reading file: " + err.Error(), true
 		}
+		// Two compiled programs read as text were 26k tokens, sent again in 106 requests.
+		if looksBinary([]byte(content)) {
+			msg := fmt.Sprintf("error: %s is a binary file of %d bytes, not text. Use `file` or `xxd <file> | head` with run_command.", given, len(content))
+			a.FailToolCall(ctx, sid, tcId, msg)
+			return msg, true
+		}
 		from, _ := args.num("from")
 		to, _ := args.num("to")
 		switch {

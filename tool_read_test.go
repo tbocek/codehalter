@@ -36,6 +36,8 @@ func TestReadFile(t *testing.T) {
 		{"path may be left out of a search", `{"search":"func F7("}`, []string{"sub/big.go lines 38-41 of"}, []string{"F70"}, false},
 		{"a regular expression", `{"path":"sub","search":"func F(3|4)\\("}`, []string{"func F3()", "func F4()"}, []string{"func F5"}, false},
 		{"lines", `{"path":"sub/big.go","from":3,"to":"6"}`, []string{"sub/big.go lines 3-6 of 2002:\nfunc F0() int {", "\n}"}, []string{"F1"}, false},
+		{"a binary file is named, not shown", `{"path":"bin.dat"}`, []string{"bin.dat is a binary file of 5 bytes"}, []string{"One"}, true},
+		{"nor searched", `{"path":"bin.dat","search":"One"}`, []string{"is a binary file"}, []string{"lines"}, true},
 		{"a short file whole", `{"path":"small.go"}`, []string{"all 10 lines:\n" + strings.TrimSuffix(small, "\n")}, nil, false},
 		{"a long file as its outline", `{"path":"sub/big.go"}`, []string{"has 2002 lines", "3-6 func F0() int\n", "1998-2001 func F399() int\n"}, []string{"return x"}, false},
 		{"many matches are capped and counted", `{"path":"sub","search":"return x"}`, []string{"[40 of 400 matches shown"}, nil, false},
