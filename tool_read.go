@@ -34,7 +34,7 @@ var readTool = Tool{Def: map[string]any{
 			"type":     "object",
 			"required": []string{"path"},
 			"properties": map[string]any{
-				"path":   map[string]any{"type": "string", "description": "File, or with `search` also a directory (`.` for the project)."},
+				"path":   map[string]any{"type": "string", "description": "File, or a directory to list or search (`.` for the project)."},
 				"search": map[string]any{"type": "string", "description": "Plain text; a regular expression when the text itself is nowhere."},
 				"from":   map[string]any{"type": "integer"},
 				"to":     map[string]any{"type": "integer"},
@@ -59,18 +59,18 @@ var readTool = Tool{Def: map[string]any{
 	if err != nil {
 		return "error: " + given + " does not exist. List files with `git ls-files`.", true
 	}
-	if info.IsDir() && search == "" {
-		return "error: " + given + " is a directory. Give `search`, or list it with `git ls-files`.", true
-	}
 	title := "Reading: " + given
 	if search != "" {
 		title = fmt.Sprintf("Searching %s: %s", given, truncate(search, 80))
 	}
 	tcId := a.StartToolCall(ctx, sid, title, "read", []ToolCallLocation{{Path: path}})
 	var out string
-	if info.IsDir() {
+	switch {
+	case info.IsDir() && search == "":
+		out = listDir(path, given)
+	case info.IsDir():
 		out = searchFiles(path, given, search)
-	} else {
+	default:
 		content, err := fsRead(a, ctx, sid, path, nil, nil)
 		if err != nil {
 			a.FailToolCall(ctx, sid, tcId, err.Error())
@@ -96,6 +96,53 @@ var readTool = Tool{Def: map[string]any{
 	a.CompleteToolCall(ctx, sid, tcId, []ToolCallContent{TextContent(out)})
 	return out, false
 }}
+
+// readMaxList is what a list of files may take; a larger directory comes one level deep.
+const readMaxList = 4 * 1024
+
+// listDir answers a read of a directory: the files below it with their size. It was an error
+// before, and one run in eight started with it.
+func listDir(root, name string) string {
+	var all, top strings.Builder
+	n, below := 0, map[string]int{}
+	var order []string
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || p == root {
+			return nil
+		}
+		if d.IsDir() {
+			if skipWalkDir(d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		size := int64(0)
+		if info, err := d.Info(); err == nil {
+			size = info.Size()
+		}
+		rel, _ := filepath.Rel(root, p)
+		line := fmt.Sprintf("%s (%s bytes)\n", rel, humanCount(int(size)))
+		n++
+		all.WriteString(line)
+		if dir, _, ok := strings.Cut(rel, string(filepath.Separator)); !ok {
+			top.WriteString(line)
+		} else if below[dir]++; below[dir] == 1 {
+			order = append(order, dir)
+		}
+		return nil
+	})
+	if all.Len() <= readMaxList {
+		return strings.TrimSuffix(fmt.Sprintf("%s is a directory, %d files:\n%s", name, n, all.String()), "\n")
+	}
+	for _, dir := range order {
+		fmt.Fprintf(&top, "%s/ (%d files)\n", dir, below[dir])
+	}
+	out := top.String()
+	if len(out) > readMaxChars {
+		out = out[:strings.LastIndexByte(out[:readMaxChars], '\n')+1] + "[more; `search` for what you need]"
+	}
+	return strings.TrimSuffix(fmt.Sprintf("%s is a directory with %d files in all; its first level:\n%s", name, n, out), "\n")
+}
 
 func fileLines(content string) []string {
 	return strings.Split(strings.TrimSuffix(content, "\n"), "\n")

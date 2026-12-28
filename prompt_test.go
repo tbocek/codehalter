@@ -1120,7 +1120,7 @@ func TestPlanCheckDecidesDoneAndRestoresTheLastPassingState(t *testing.T) {
 		t.Fatalf("%d model calls, want at least 4: the first done was not sent back", got)
 	}
 	b, _ := json.Marshal(mock.request(2)["messages"])
-	if got := string(b); !strings.Contains(got, "Not done yet") || !strings.Contains(got, "grep -q good out.txt") {
+	if got := string(b); !strings.Contains(got, "it FAILS") || !strings.Contains(got, "grep -q good out.txt") {
 		t.Errorf("the executor was not told that the check fails:\n%s", got)
 	}
 	if s.check.passes != 1 || s.check.goodCommit == "" {
@@ -1175,7 +1175,7 @@ func TestClosingTextIsJudgedByThePlanCheck(t *testing.T) {
 			if strings.Contains(string(b), "ended without a tool call") {
 				t.Error("asked for a tool call although the check decides")
 			}
-			if got := strings.Contains(string(b), "Not done yet"); got != (c.content == "bad\n") {
+			if got := strings.Contains(string(b), "it FAILS"); got != (c.content == "bad\n") {
 				t.Errorf("sent back: %v", got)
 			}
 		})

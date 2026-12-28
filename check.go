@@ -123,12 +123,17 @@ func (a *agent) saveGoodState(sess *Session, cmd, why string) (int, error) {
 
 // checkRefusalText goes back to an executor that said done while the check fails.
 func checkRefusalText(cmd, tail string, left int) string {
-	last := "Call `respond` again only when it passes."
+	last := ""
 	if left == 0 {
-		last = "This is the last time codehalter asks: the next `respond` ends the step as it is."
+		last = "\n\nThis is the last time codehalter asks: the next `respond` ends the step as it is."
 	}
-	return fmt.Sprintf("[codehalter] Not done yet. codehalter ran the plan's check itself and it FAILS:\n\n`%s`\n\n%s\n\n"+
-		"Make it pass: fix what you changed, or put back the version that passed. A failure from before your change is not yours: leave that code alone and call `respond` again, naming the failure. %s If this step cannot make it pass, call `respond` with `failed` true and say why.",
+	// Three cases, each with its own way out. "Call `respond` again only when it passes" stood beside
+	// "a failure from before is not yours: call `respond` and name it", and a model went back and forth
+	// between the two for a hundred lines, then changed the code it was told to leave alone.
+	return fmt.Sprintf("[codehalter] codehalter ran the plan's check itself and it FAILS:\n\n`%s`\n\n%s\n\n"+
+		"- Your change causes it: fix that, or put back the version that passed, then call `respond`.\n"+
+		"- It failed before your change too and is not part of the task: leave that code alone and call `respond` now, naming the failure. The step then counts as done.\n"+
+		"- This step cannot make it pass: call `respond` with `failed` true and say why.%s",
 		cmd, strings.TrimSpace(tail), last)
 }
 

@@ -48,7 +48,7 @@ func TestReadFile(t *testing.T) {
 		{"a long Markdown file as its headings", `{"path":"long.md"}`, []string{"1-2 # One\n3-5 ## Two"}, []string{"xxx"}, false},
 		{"past the end", `{"path":"small.go","from":900}`, []string{"has only 10 lines"}, nil, false},
 		{"missing", `{"path":"nope.go"}`, []string{"does not exist"}, nil, true},
-		{"a directory without search", `{"path":"sub"}`, []string{"is a directory"}, nil, true},
+		{"a directory as its files", `{"path":"."}`, []string{". is a directory, 5 files:", "small.go (", "sub/big.go ("}, []string{".hidden"}, false},
 		{"outside the project", `{"path":"/etc/passwd"}`, []string{"outside project directory", "run_command"}, nil, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -67,5 +67,25 @@ func TestReadFile(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A directory too large for a list comes one level deep, so the model picks where to look.
+func TestReadFileLargeDirectory(t *testing.T) {
+	a, s := newTestAgent(t)
+	if err := os.MkdirAll(filepath.Join(s.Cwd, "many", "d"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 300 {
+		if err := os.WriteFile(filepath.Join(s.Cwd, "many", "d", fmt.Sprintf("f%d.txt", i)), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(s.Cwd, "many", "top.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := callTool(t, a, s.ID, "read_file", `{"path":"many"}`).Output
+	if want := "many is a directory with 301 files in all; its first level:\ntop.txt (5 bytes)\nd/ (300 files)"; got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
 }
