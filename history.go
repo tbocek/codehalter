@@ -401,7 +401,7 @@ func (a *agent) buildLLMContext(sess *Session) []llmMessage {
 // step stay, so a caching server reads the notes and nothing else again.
 var checkpointTokens = 40_000 // a var so tests can lower it
 
-const checkpointPrompt = `[codehalter] This step's transcript is long. It is replaced by your notes now, and you continue the step from the notes alone, so write down what you need. Plain text, NO tool call:
+const checkpointPrompt = `[codehalter] This step's transcript is long. It is replaced by your notes now, and you continue the step from the notes alone, so write down what you need. Call respond with the notes as its message; the step goes on after it, nothing ends:
 
 Goal: the step and its check, one line each.
 State: each file that matters and the state it is in (works, or broken and how); the exact commands that build and test.
@@ -412,7 +412,7 @@ Next: the one thing you were about to do.
 Exact paths, names and numbers. No code listings: the files hold the code.`
 
 // checkpointStep reports whether it cut the step's transcript; the caller then
-// rebuilds its messages. A reply that is a tool call or empty leaves all as it is.
+// rebuilds its messages. A reply that is another tool call or empty leaves all as it is.
 func (a *agent) checkpointStep(ctx context.Context, sess *Session, conn *LLMConnection, messages []llmMessage, tools []map[string]any) bool {
 	from, calls, first, last := sess.stepSpan()
 	if from < 0 || first == 0 || last-first < checkpointTokens || last < sess.checkpointNotBefore {
@@ -429,6 +429,11 @@ func (a *agent) checkpointStep(ctx context.Context, sess *Session, conn *LLMConn
 	ask.cacheLineage = false
 	msgs := append(slices.Clone(messages), llmMessage{Role: "user", Content: checkpointPrompt})
 	notes, toolCalls, _, err := a.llmStream(ctx, sess.ID, ask, msgs, tools, nil, nil, nil)
+	// Notes as a tool call: asked for plain text in the middle of a step, the model went on
+	// with its next tool call in 8 of 13 cases, and the transcript stayed.
+	if len(toolCalls) == 1 && toolCalls[0].Function.Name == respondToolName {
+		notes, toolCalls = parseArgs(toolCalls[0].Function.Arguments).str("message"), nil
+	}
 	if notes = strings.TrimSpace(notes); err != nil || notes == "" || len(toolCalls) > 0 {
 		a.logSession(sess.ID, "CHECKPOINT", "no notes (err=%v, %d tool calls, %d bytes of text): transcript kept", err, len(toolCalls), len(notes))
 		return false

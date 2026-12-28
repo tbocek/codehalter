@@ -810,12 +810,18 @@ func TestOrchestrateFoldsALongFinishedStep(t *testing.T) {
 // The request for the notes is the step's own prompt plus one message, and what follows
 // keeps every byte before the step: a caching server reads only what is new.
 func TestLongStepContinuesFromItsOwnNotes(t *testing.T) {
+	const notes = "Goal: write the coder. Failed: order-3 hashing. Next: run the round trip."
+	t.Run("through respond", func(t *testing.T) { longStepContinues(t, sseToolCall("n", respondToolName, `{"message":"`+notes+`"}`)) })
+	t.Run("as text", func(t *testing.T) { longStepContinues(t, sseText(notes)) })
+}
+
+func longStepContinues(t *testing.T, notes string) {
 	defer func(n int) { checkpointTokens = n }(checkpointTokens)
 	checkpointTokens = 0
 	a, s, mock := planPhaseAgent(t,
 		sseToolCall("p", submitPlanToolName, `{"clear":true,"subtasks":[{"description":"write the coder"}]}`),
 		sseToolCallUsing("x1", "probe", `{"n":1}`, 10),
-		sseText("Goal: write the coder. Failed: order-3 hashing. Next: run the round trip."),
+		notes,
 		sseToolCall("r", respondToolName, `{"message":"coder written"}`))
 	a.tools.add(fakeTool("probe", func(args string) (string, bool) { return "probe output " + args, false }))
 	s.AddUser("write the coder")
