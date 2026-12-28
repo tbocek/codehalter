@@ -32,7 +32,7 @@ const (
 // (not yet done)", and an executor that wrote "Task 3 was not completed" without `failed`
 // ended another. No count ends the asking: an open-ended request ("as well as possible")
 // is worked on while the planner can tie more work to the request's own words, the work
-// is not what an earlier check already named, and the last round changed something.
+// is not what an earlier check already named, and one of the last two rounds changed something.
 const completionCheckMark = "COMPLETION CHECK"
 
 // The first check quotes the request and its rules in full, and so does one after a compaction
@@ -50,6 +50,7 @@ func (s *Session) completionCheckText(request string) string {
 	return completionCheckMark + ": every subtask passed and the turn is about to end. The user's request, word for word:\n\n" + quote + "\n\n" +
 		"Read it once more, and what the executor reported above.\n" +
 		"- Something the request asks for is not done, or the executor named work as not done, not completed or a next step: call `submit_plan` with the `subtasks` for exactly that, without redoing what is done, and with `request_quote`: the words of the request this work serves, copied exactly. codehalter checks that they are there.\n" +
+		"- The request sets no end (\"keep improving\", \"as small as possible\"): it is fulfilled only when the last round of work brought no gain. Until then plan the next improvement, a different one than before.\n" +
 		"- The request is fulfilled: call `submit_plan` with no subtasks and `answer` set to \"done\".\n" +
 		"Plan nothing the request does not ask for: work with no words of the request behind it is not run."
 }
@@ -741,7 +742,7 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 	replans := 0
 	upserts := 0
 	checks := 0 // completion checks that added work
-	roundChanged := false
+	roundChanged, idleRounds := false, 0
 	var followBags []map[string]bool // what earlier checks named as remaining
 	changed, named := false, false   // named: the request names a file that a step edited
 
@@ -821,8 +822,15 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 			if !changed || sess.specFence() != "" {
 				break
 			}
-			if checks > 0 && !roundChanged {
-				a.say(ctx, sid, "ℹ The last round of remaining work changed no file: ending the turn here.\n")
+			// One try without a gain is no end: "the 4-byte hash was larger, not installed" was
+			// followed by better ideas. Two in a row are.
+			if roundChanged {
+				idleRounds = 0
+			} else if checks > 0 {
+				idleRounds++
+			}
+			if idleRounds >= 2 {
+				a.say(ctx, sid, "ℹ The last two rounds of remaining work changed no file: ending the turn here.\n")
 				break
 			}
 			a.sendPhase(ctx, sid, 0, false)
@@ -859,8 +867,10 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 				descs = append(descs, st.Description)
 			}
 			bag, repeated := issueBag(descs), false
+			// Near-identical, not similar: "improve the encoder beyond 797238 bytes" came again as
+			// "beyond 679914", and stopping there ended a turn right after its best round.
 			for _, prev := range followBags {
-				repeated = repeated || jaccard(bag, prev) >= failureSimilarityThreshold
+				repeated = repeated || jaccard(bag, prev) >= stuckOutputSimilarity
 			}
 			if repeated {
 				a.say(ctx, sid, "ℹ The planner named the same remaining work as after an earlier round, which did not get it done: ending the turn here.\n")

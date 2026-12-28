@@ -914,6 +914,11 @@ func TestCompletionCheckEndsOnRepeatsPolishAndIdleRounds(t *testing.T) {
 			more("add a match model for long repeats in src/match.c", "as well as possible"), write, ok,
 			more("add a match model for long repeats in src/match.c", "as well as possible"), doc},
 			"the same remaining work"},
+		{"the same goal with new numbers is not the same work", []string{first, write, ok,
+			more("improve the encoder in src/enc.c beyond the current 797238 bytes", "as well as possible"), write, ok,
+			more("improve the encoder in src/enc.c beyond the current 679914 bytes", "as well as possible"), write, ok,
+			sseToolCall("d", submitPlanToolName, `{"answer":"done"}`), doc},
+			""},
 		{"a quote that is not in the request gets one corrective, then the work is not run", []string{first, write, ok,
 			more("add a README and tidy the Makefile", "document the project"),
 			more("add a README and tidy the Makefile", "keep it tidy"), doc},
@@ -923,8 +928,9 @@ func TestCompletionCheckEndsOnRepeatsPolishAndIdleRounds(t *testing.T) {
 			more("add an order-2 context model", "compresses as well as possible"), write, ok,
 			sseToolCall("d", submitPlanToolName, `{"answer":"done"}`), doc},
 			""},
-		{"a round that changed no file ends it", []string{first, write, ok,
-			more("measure against gzip and xz", "as well as possible"), ok, doc},
+		{"one round that changed no file goes on, two in a row end it", []string{first, write, ok,
+			more("measure against gzip and xz", "as well as possible"), ok,
+			more("try a four-byte hash in a scratch copy", "as well as possible"), ok, doc},
 			"changed no file"},
 	}
 	for _, c := range cases {
