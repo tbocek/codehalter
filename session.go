@@ -712,6 +712,18 @@ func (s *Session) lastUserText() string {
 	return ""
 }
 
+// lastAssistantText is what the newest model reply said beside its tool calls.
+func (s *Session) lastAssistantText() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.Messages) - 1; i >= 0; i-- {
+		if s.Messages[i].Role == "assistant" {
+			return s.Messages[i].Content
+		}
+	}
+	return ""
+}
+
 func (s *Session) markTurnStart() {
 	s.mu.Lock()
 	defer s.mu.Unlock()

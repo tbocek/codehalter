@@ -35,10 +35,19 @@ const (
 // is not what an earlier check already named, and the last round changed something.
 const completionCheckMark = "COMPLETION CHECK"
 
-// The request is quoted in full: a long turn may have folded it out of the history.
-func completionCheckText(request string) string {
-	return completionCheckMark + ": every subtask passed and the turn is about to end. The user's request, word for word:\n\n" +
-		"<request>\n" + request + "\n</request>\n\n" +
+// The first check quotes the request and its rules in full, and so does one after a compaction
+// took them out of the history. Later ones point there: in a turn of 26 rounds the copies were
+// a third of the context.
+func (s *Session) completionCheckText(request string) string {
+	quote := "<request>\n" + request + "\n</request>"
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, m := range s.Messages[min(s.turnStartIdx, len(s.Messages)):] {
+		if m.Role == "user" && strings.Contains(m.Content, quote) {
+			return completionCheckMark + ": every subtask of this round passed. Decide again by the <request> and the rules of the first " + completionCheckMark + " above: `submit_plan` with the `subtasks` still needed and their `request_quote`, or no subtasks and `answer` set to \"done\"."
+		}
+	}
+	return completionCheckMark + ": every subtask passed and the turn is about to end. The user's request, word for word:\n\n" + quote + "\n\n" +
 		"Read it once more, and what the executor reported above.\n" +
 		"- Something the request asks for is not done, or the executor named work as not done, not completed or a next step: call `submit_plan` with the `subtasks` for exactly that, without redoing what is done, and with `request_quote`: the words of the request this work serves, copied exactly. codehalter checks that they are there.\n" +
 		"- The request is fulfilled: call `submit_plan` with no subtasks and `answer` set to \"done\".\n" +
@@ -762,6 +771,24 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 				named = named || namesEditedFile(request, outcome.Result.ToolUses)
 			}
 
+			if outcome.Upsert != nil || outcome.Success {
+				// The next step works from the result and the files, not from how this one
+				// got there: the transcript is the tail, so cutting it keeps the cached prefix.
+				// A short step goes too once the context is large: 26 small rounds grew it to 190k tokens.
+				result := outcome.Result.Text
+				if outcome.Upsert != nil {
+					result = sess.lastAssistantText() + "\n\nThe plan from here on: " + result
+				}
+				_, _, _, size := sess.stepSpan()
+				if n := len(outcome.Result.ToolUses); (n >= foldFailedMinCalls || n > 1 && size >= checkpointTokens) && strings.TrimSpace(result) != "" {
+					note := fmt.Sprintf("[codehalter] This step is done; it took %d tool calls. Its transcript is left out from here on: read a file again when you need its content. Its result:\n\n%s",
+						n, result)
+					sess.waitSummarise()
+					if sess.foldSpan(execFrom+1, sess.messageCount(), note) {
+						slog.Info("folded a finished step", "sid", sid, "calls", n, "from", execFrom+1)
+					}
+				}
+			}
 			if outcome.Upsert != nil {
 				plan = outcome.Upsert
 				takeCheck(plan)
@@ -769,16 +796,6 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 				break
 			}
 			if outcome.Success {
-				// The next step works from the result and the files, not from how this one
-				// got there: the transcript is the tail, so cutting it keeps the cached prefix.
-				if n := len(outcome.Result.ToolUses); n >= foldFailedMinCalls && strings.TrimSpace(outcome.Result.Text) != "" {
-					note := fmt.Sprintf("[codehalter] This step is done; it took %d tool calls. Its transcript is left out from here on: read a file again when you need its content. Its result:\n\n%s",
-						n, outcome.Result.Text)
-					sess.waitSummarise()
-					if sess.foldSpan(execFrom+1, sess.messageCount(), note) {
-						slog.Info("folded a finished step", "sid", sid, "calls", n, "from", execFrom+1)
-					}
-				}
 				continue
 			}
 			allOk = false
@@ -809,7 +826,7 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 				break
 			}
 			a.sendPhase(ctx, sid, 0, false)
-			checkText := completionCheckText(request)
+			checkText := sess.completionCheckText(request)
 			if status := sess.checkStatusLine(); status != "" {
 				checkText += "\n\n" + status
 			}

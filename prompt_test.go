@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -945,6 +946,65 @@ func TestCompletionCheckEndsOnRepeatsPolishAndIdleRounds(t *testing.T) {
 				t.Errorf("the check does not quote the request")
 			}
 		})
+	}
+}
+
+// A turn of many small rounds stays small: the request is quoted once, and in a large
+// context a finished step leaves its result, however short it was.
+func TestManyRoundsDoNotGrowTheContext(t *testing.T) {
+	defer func(n int) { checkpointTokens = n }(checkpointTokens)
+	checkpointTokens = 0
+	round := func(desc string) []string {
+		args, _ := json.Marshal(map[string]any{"subtasks": []map[string]string{{"description": desc}}, "request_quote": "as small as possible"})
+		return []string{sseToolCall("p", submitPlanToolName, string(args)), sseToolCall("w", "write_file", `{"path":"a.txt","content":"x"}`),
+			sseToolCall("r", respondToolName, `{"message":"result of `+desc+`"}`)}
+	}
+	resps := slices.Concat(round("alpha"), round("beta"), round("gamma"),
+		[]string{sseToolCall("d", submitPlanToolName, `{"answer":"done"}`), sseText("No documentation change needed.")})
+	a, s, mock := planPhaseAgent(t, resps...)
+	a.tools.add(fakeTool("write_file", func(string) (string, bool) { return "file written successfully", false }))
+	s.AddUser("Make it as small as possible.")
+	if _, err := a.orchestrate(context.Background(), s.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := mock.callCount(); got != len(resps) {
+		t.Fatalf("%d model calls, want %d", got, len(resps))
+	}
+	last := fmt.Sprint(mock.request(9)["messages"])
+	if n := strings.Count(last, "<request>\nMake it"); n != 1 {
+		t.Errorf("the request is quoted %d times, want once", n)
+	}
+	for _, want := range []string{"result of alpha", "result of beta", "result of gamma", "every subtask of this round passed"} {
+		if !strings.Contains(last, want) {
+			t.Errorf("the last check lacks %q", want)
+		}
+	}
+	if strings.Contains(last, "file written successfully") {
+		t.Errorf("a finished step's transcript is still in the context")
+	}
+}
+
+// A step that ends by revising the plan is finished too: what it said and the new plan
+// stay, its transcript goes.
+func TestARevisedPlanFoldsItsStep(t *testing.T) {
+	defer func(n int) { checkpointTokens = n }(checkpointTokens)
+	checkpointTokens = 0
+	a, s, mock := planPhaseAgent(t,
+		sseToolCall("p", submitPlanToolName, `{"check":"none","subtasks":[{"description":"try a delta filter"}]}`),
+		sseToolCall("x", "probe", `{"n":1}`),
+		sseToolCall("u", submitPlanToolName, `{"subtasks":[{"description":"store the delta distance in the header"}]}`),
+		sseToolCall("r", respondToolName, `{"message":"stored"}`))
+	a.tools.add(fakeTool("probe", func(args string) (string, bool) { return "probe output " + args, false }))
+	s.AddUser("try a delta filter")
+	if _, err := a.orchestrate(context.Background(), s.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := mock.callCount(); got != 4 {
+		t.Fatalf("%d model calls, want 4", got)
+	}
+	next := fmt.Sprint(mock.request(3)["messages"])
+	if strings.Contains(next, "probe output") || !strings.Contains(next, "The plan from here on: ") || !strings.Contains(next, "store the delta distance in the header") {
+		t.Errorf("the next step still sees the transcript, or lacks the plan:\n%s", next)
 	}
 }
 

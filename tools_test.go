@@ -305,3 +305,16 @@ func TestLiveToolOutputDropsOwnFiles(t *testing.T) {
 		t.Errorf("a command naming .codehalter lost its lines:\n%s", got)
 	}
 }
+
+func TestTerminalToolsDoNotEchoTheirText(t *testing.T) {
+	plan := `{"subtasks":[{"description":"do it"}]}`
+	if got := liveToolOutput(submitPlanToolName, plan, plan); got != "ok" {
+		t.Errorf("submit_plan's output repeats the plan: %q", got)
+	}
+	if got := liveToolOutput(respondToolName, `{"message":"a \"b\""}`, `a "b"`); got != "ok" {
+		t.Errorf("respond's output repeats the message: %q", got)
+	}
+	if got := liveToolOutput(submitPlanToolName, plan, "not available here"); got != "not available here" {
+		t.Errorf("a refusal was dropped: %q", got)
+	}
+}

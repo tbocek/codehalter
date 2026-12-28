@@ -567,6 +567,11 @@ const (
 // for old sessions, which hold their calls.
 func liveToolOutput(toolName, args, content string) string {
 	switch toolName {
+	case submitPlanToolName, respondToolName:
+		// The call already holds the text; an echo would keep the plan in the context twice.
+		if content == args || content == parseArgs(args).str("message") {
+			return "ok"
+		}
 	case "run_command":
 		// A shell read clipped to 600 + 600 chars was re-read 60% of the time, one
 		// window at a time. It gets read_file's allowance, still start and end.
