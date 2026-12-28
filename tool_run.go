@@ -24,7 +24,7 @@ func (a *agent) discoverSandbox() {
 		"type": "function",
 		"function": map[string]any{
 			"name":        "run_command",
-			"description": "Run a shell command: builds, tests, installs, git, and reading or searching files (`grep -rn`, `sed -n '120,180p' <file>`). Change files with `edit_file` and `write_file`, not the shell. Waits up to two minutes. Still running then, it goes on as a background job, and its exit code and last output arrive by themselves before your next step; if nothing else is left, call `respond` saying you wait. Over two minutes: `run_background`. Never ends (dev server, watcher): `run_server`. No trailing `&`. Output is capped keeping its START and END, so do not pipe to `head` or `tail`; use `grep` to filter for a match, not to trim length.",
+			"description": "Run a shell command: builds, tests, installs, git. Read and search files with `read_file`, change them with `edit_file` and `write_file`, not the shell. Waits up to two minutes. Still running then, it goes on as a background job, and its exit code and last output arrive by themselves before your next step; if nothing else is left, call `respond` saying you wait. Over two minutes: `run_background`. Never ends (dev server, watcher): `run_server`. No trailing `&`. Output is capped keeping its START and END, so do not pipe to `head` or `tail`; use `grep` to filter for a match, not to trim length.",
 			"parameters": map[string]any{
 				"type":     "object",
 				"required": []string{"command"},

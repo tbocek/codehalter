@@ -126,6 +126,7 @@ func (r *toolRegistry) seedLocked() {
 	// run_command/run_background/run_server come from discovery and MCP tools from the
 	// reconciler, both through add.
 	builtin := slices.Concat(fileTools, webTools, []Tool{
+		readTool,
 		askUserTool, submitPlanTool, respondTool,
 		screenshotTool, viewImageTool,
 	})
