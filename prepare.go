@@ -750,7 +750,9 @@ func (a *agent) proposeFix(ctx context.Context, sid string, p fixProblem) {
 	if !strings.HasSuffix(title, "?") {
 		title += " (fix it?)"
 	}
-	ok, tcId, err := a.askYesNoWithCard(ctx, sid, title, "think", "Do it", "Skip")
+	// Skip listed first: a scripted run takes the first option, and an unasked AGENT.md
+	// cost one of them 16 of its 196 requests.
+	ok, tcId, err := a.askNoYesWithCard(ctx, sid, title, "think", "Do it", "Skip")
 	if err != nil {
 		a.FailToolCall(ctx, sid, tcId, err.Error())
 		return
