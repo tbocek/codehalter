@@ -421,7 +421,7 @@ func TestSpecRoundSkipsTheDocumenter(t *testing.T) {
 		if fenced {
 			s.setSpecFence(filepath.Join(s.Cwd, "spec"))
 		}
-		s.AddUser("change a.rs")
+		s.AddUser("make main empty")
 		if _, err := a.orchestrate(context.Background(), s.ID); err != nil {
 			t.Fatal(err)
 		}
@@ -1107,6 +1107,40 @@ func TestClosingTextIsJudgedByThePlanCheck(t *testing.T) {
 				t.Errorf("sent back: %v", got)
 			}
 		})
+	}
+}
+
+func TestRequestNamingTheEditedFileNeedsNoDocumentation(t *testing.T) {
+	uses := []ToolUse{
+		{Name: "edit_file", Input: `{"path":"src/net.py"}`, Output: "file written successfully"},
+		{Name: "edit_file", Input: `{"path":"src/other.py"}`, Output: "old_text not found"},
+	}
+	for request, want := range map[string]bool{
+		"Set TIMEOUT in src/net.py to 30":   true,
+		"net.py: set TIMEOUT to 30.":        true,
+		"Set the timeout to 30":             false,
+		"Set TIMEOUT in src/other.py to 30": false, // that edit did not happen
+		"Set TIMEOUT in subnet.py to 30":    false,
+	} {
+		if got := namesEditedFile(request, uses); got != want {
+			t.Errorf("namesEditedFile(%q) = %v, want %v", request, got, want)
+		}
+	}
+	for request, calls := range map[string]int{"write out.txt": 4, "write the greeting": 5} {
+		a, s, mock := planPhaseAgent(t,
+			sseToolCall("p", submitPlanToolName, `{"clear":true,"subtasks":[{"description":"write out.txt"}]}`),
+			sseToolCall("w", "write_file", `{"path":"out.txt","content":"hello"}`),
+			sseToolCall("r", respondToolName, `{"message":"written"}`),
+			sseToolCall("c", submitPlanToolName, `{"answer":"done"}`),
+			sseText("No documentation change needed."))
+		a.tools.add(fakeTool("write_file", func(string) (string, bool) { return "file written successfully", false }))
+		s.AddUser(request)
+		if _, err := a.orchestrate(context.Background(), s.ID); err != nil {
+			t.Fatal(err)
+		}
+		if got := mock.callCount(); got != calls {
+			t.Errorf("%q: %d model calls, want %d", request, got, calls)
+		}
 	}
 }
 

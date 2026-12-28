@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -733,7 +734,7 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 	checks := 0 // completion checks that added work
 	roundChanged := false
 	var followBags []map[string]bool // what earlier checks named as remaining
-	changed := false
+	changed, named := false, false   // named: the request names a file that a step edited
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -758,6 +759,7 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 			lastResult = outcome.Result
 			if changedProject(outcome.Result.ToolUses) {
 				changed, roundChanged = true, true
+				named = named || namesEditedFile(request, outcome.Result.ToolUses)
 			}
 
 			if outcome.Upsert != nil {
@@ -922,14 +924,25 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 	}
 
 	// A /spec round plans its own docs step; a documenter after it edits past the round's test
-	// run. A turn that changed nothing has nothing to document.
-	if changed && sess.specFence() == "" {
+	// run. A turn that changed nothing has nothing to document, and a request that named the
+	// file to change asked for that file only.
+	if changed && !named && sess.specFence() == "" {
 		a.sendPhase(ctx, sid, 2, false)
 		lastResult = a.runDocumentPhase(ctx, sid, lastResult)
 	}
 	a.sendPhase(ctx, sid, 2, true)
 
 	return lastResult, nil
+}
+
+func namesEditedFile(request string, uses []ToolUse) bool {
+	return slices.ContainsFunc(uses, func(u ToolUse) bool {
+		path := parseArgs(u.Input).str("path")
+		if path == "" || !wroteFile(u.Name, u.Output) {
+			return false
+		}
+		return regexp.MustCompile(`(^|[^\w.-])` + regexp.QuoteMeta(filepath.Base(path)) + `($|\W)`).MatchString(request)
+	})
 }
 
 // foldFailedMinCalls: a failed attempt this long is folded out of the next executor's
