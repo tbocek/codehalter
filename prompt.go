@@ -423,6 +423,9 @@ func (a *agent) Prompt(ctx context.Context, req PromptRequest) (PromptResponse, 
 	// Fix cards are held until after the turn, so an accepted one can't jump
 	// ahead of the user's request.
 	pendingFixes := sess.takeFixes(a.prepareChecks(ctx, sess, req.SessionId))
+	if sess.llmProblem != "" {
+		return PromptResponse{}, errors.New("no usable LLM, nothing was run. " + sess.llmProblem)
+	}
 
 	userText, images := promptContent(sess.Cwd, req.Content)
 

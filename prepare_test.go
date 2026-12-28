@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func hasFormatterNeed(needs []formatterNeed, bin string) bool {
@@ -702,5 +703,88 @@ func TestSettingsReloadKeepsWhatWasLearned(t *testing.T) {
 	a.ensureLLM(context.Background(), s, s.ID)
 	if p := a.settings.LLM[0].Parallel; p == nil || *p != 2 || cap(a.connSem) != 2 {
 		t.Fatalf("after another session opened: parallel = %v, want 2 from the probe", p)
+	}
+}
+
+// A gateway answers bare /props with a 404 and the model's own with its size. The size is asked
+// for that way only when nothing else gave it: a configured one must not wait for a model to load.
+func TestProbePropsByModelAfterA404(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		size   *int
+		models string
+		asked  int32
+		want   int64
+	}{
+		{"size known from nowhere else", nil, `{"data":[{"id":"other"}]}`, 1, 65536},
+		{"size configured", ptr(40000), `{"data":[{"id":"other"}]}`, 0, 40000},
+		{"size in /v1/models", nil, `{"data":[{"id":"m","status":{"args":["-c","50000"]}}]}`, 0, 50000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var asked atomic.Int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/v1/models"):
+					fmt.Fprint(w, tc.models)
+				case strings.HasSuffix(r.URL.Path, "/props") && r.URL.Query().Get("model") == "m":
+					asked.Add(1)
+					fmt.Fprint(w, `{"default_generation_settings":{"n_ctx":65536},"total_slots":2,"modalities":{"vision":true}}`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer ts.Close()
+			a := &agent{settings: Settings{LLM: []LLMConnection{{Server: ts.URL, Model: "m", ContextSize: tc.size}}}}
+			a.probeLLMEntry(context.Background())
+			if got := a.mainSlotTokens.Load(); got != tc.want || asked.Load() != tc.asked {
+				t.Errorf("mainSlotTokens = %d, want %d; ?model= asked %d times, want %d", got, tc.want, asked.Load(), tc.asked)
+			}
+		})
+	}
+}
+
+// With a client that answers Retry at once, the probe is repeated a few times with pauses, then
+// given up with the reason, which the next prompt reports instead of running. A server that has
+// come up since is used again.
+func TestEnsureLLMGivesUpWithNobodyThere(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	old := llmRetryPauses
+	llmRetryPauses = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
+	defer func() { llmRetryPauses = old }()
+	var probes atomic.Int32
+	var up atomic.Bool
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/v1/models"):
+			probes.Add(1)
+			fmt.Fprint(w, `{"data":[{"id":"m"}]}`)
+		case strings.HasSuffix(r.URL.Path, "/props") && up.Load():
+			fmt.Fprint(w, `{"default_generation_settings":{"n_ctx":65536},"total_slots":1}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+	a, s := newTestAgent(t)
+	answerFirstOption(t, a)
+	if err := os.MkdirAll(filepath.Join(s.Cwd, ".codehalter"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := fmt.Sprintf("[[llm]]\nserver = %q\nmodel = \"m\"\n", ts.URL)
+	if err := os.WriteFile(filepath.Join(s.Cwd, ".codehalter", "settings.toml"), []byte(cfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a.ensureLLM(context.Background(), s, s.ID)
+	if got := probes.Load(); got != 4 || !strings.Contains(s.llmProblem, "context size") {
+		t.Fatalf("probes = %d, want 4 (one, and one after each pause); problem = %q", got, s.llmProblem)
+	}
+	_, err := a.Prompt(context.Background(), PromptRequest{SessionId: s.ID, Content: []ContentBlock{{Type: "text", Text: "hi"}}})
+	if err == nil || !strings.Contains(err.Error(), "no usable LLM") || probes.Load() != 5 {
+		t.Errorf("prompt after giving up: err = %v, probes = %d, want 5 (one more look)", err, probes.Load())
+	}
+	up.Store(true)
+	a.ensureLLM(context.Background(), s, s.ID)
+	if s.llmProblem != "" || a.mainSlotTokens.Load() != 65536 {
+		t.Errorf("the server is up: problem = %q, tokens = %d", s.llmProblem, a.mainSlotTokens.Load())
 	}
 }

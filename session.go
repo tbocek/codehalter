@@ -122,7 +122,9 @@ type Session struct {
 	// promptSkills are the skills in SystemPrompt (see checkEnv).
 	promptSkills []string
 	// llmHash is the settings files' hash at the last successful probe.
-	llmHash           string   `toml:"-"`
+	llmHash string `toml:"-"`
+	// llmProblem says why ensureLLM gave up; empty once an LLM is usable.
+	llmProblem        string   `toml:"-"`
 	knownStacks       []string `toml:"-"`
 	capabilitiesShown bool     `toml:"-"`
 	// toolLog holds every tool call since the /spec loop last trimmed it (guarded by

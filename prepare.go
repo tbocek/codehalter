@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 )
 
 // Fix-card prompts stay inline, not in res/*.md: nothing reads them at runtime, and a file would
@@ -205,8 +206,18 @@ func (a *agent) drainFixes(ctx context.Context, sid string, fixes []fixProblem) 
 // Below this per-slot n_ctx there is no room for a compaction tail, so startup refuses.
 const minSlotTokens = 32 * 1024
 
+// llmRetryPauses are the waits after Retry answers that came too fast for anyone to have read
+// the card: a script's client takes the first option at once, and without a pause it sent the
+// server 260 probes a second for as long as it ran. About a minute, for a server still starting.
+// A var so tests can shorten it.
+var llmRetryPauses = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 15 * time.Second, 30 * time.Second}
+
+// unreadAnswer: an answer faster than this came from no person.
+const unreadAnswer = time.Second
+
 // ensureLLM blocks until some [[llm]] answers and llm[0] has minSlotTokens per slot. The Retry
-// card has no Abort (codehalter cannot work without an LLM).
+// card has no Abort (codehalter cannot work without an LLM). With nobody reading the card it
+// gives up after llmRetryPauses and leaves the reason in sess.llmProblem.
 func (a *agent) ensureLLM(ctx context.Context, sess *Session, sid string) {
 	ready := func() bool {
 		return a.hasReachableLLM() && a.mainSlotTokens.Load() >= minSlotTokens
@@ -224,10 +235,16 @@ func (a *agent) ensureLLM(ctx context.Context, sess *Session, sid string) {
 		}
 		return a.settings.path != ""
 	}
+	unread := 0
+	// Startup already waited in vain: the prompt after it looks once more, not a minute more.
+	if sess.llmProblem != "" {
+		unread = len(llmRetryPauses)
+	}
 	for attempt := 0; ; attempt++ {
 		// Unchanged file and gates holding: nothing to reload or probe.
 		currentHash := hashSettingsFiles(sess.Cwd)
 		if !forceRetry && currentHash != "" && currentHash == sess.llmHash && ready() {
+			sess.llmProblem = ""
 			return
 		}
 		if !reload() {
@@ -240,29 +257,48 @@ func (a *agent) ensureLLM(ctx context.Context, sess *Session, sid string) {
 		stopBeat()
 		sess.llmHash = currentHash
 		if ready() {
+			sess.llmProblem = ""
 			return
 		}
 		var msg string
 		switch {
 		case !a.hasReachableLLM():
-			msg = "LLM not reachable: edit settings.toml, then click Retry"
+			msg = "LLM not reachable: check the server, or edit settings.toml."
 		case a.mainSlotTokens.Load() == 0:
-			probed := "GET /v1/models and GET /props"
+			probed := "GET /v1/models and GET /props (also with ?model=)"
 			a.cfgMu.RLock()
 			if len(a.settings.LLM) > 0 {
 				c := &a.settings.LLM[0]
-				probed = "GET " + c.endpoint("/v1/models") + " and GET " + c.endpoint("/props")
+				probed = "GET " + c.endpoint("/v1/models") + " and GET " + c.endpoint("/props") + " (also with ?model=)"
 			}
 			where := orElse(a.settings.path, "your settings.toml")
 			a.cfgMu.RUnlock()
-			msg = fmt.Sprintf("LLM reachable but neither metadata endpoint reported a context size (n_ctx): codehalter probed %s. It needs the model's context window to size compaction safely. Fix it one of two ways: (1) set `context_size = N` (the model's max prompt+output tokens) on the [[llm]] entry in %s, use this when your backend doesn't expose n_ctx; or (2) restart your server with the size on the launch command (llama.cpp: `-c N`, vLLM: `--max-model-len N`, llama-server: ensure /props is enabled). Then click Retry.", probed, where)
+			msg = fmt.Sprintf("LLM reachable but neither metadata endpoint reported a context size (n_ctx): codehalter probed %s. It needs the model's context window to size compaction safely. Fix it one of two ways: (1) set `context_size = N` (the model's max prompt+output tokens) on the [[llm]] entry in %s, use this when your backend doesn't expose n_ctx; or (2) restart your server with the size on the launch command (llama.cpp: `-c N`, vLLM: `--max-model-len N`, llama-server: ensure /props is enabled).", probed, where)
 		default:
-			msg = fmt.Sprintf("LLM reachable but per-slot context window is only %d tokens; codehalter requires at least %d. Restart your server with a larger `-c N` (llama.cpp) / `--max-model-len N` (vLLM), or reduce the `parallel` slot count in settings.toml, then click Retry.", a.mainSlotTokens.Load(), minSlotTokens)
+			msg = fmt.Sprintf("LLM reachable but per-slot context window is only %d tokens; codehalter requires at least %d. Restart your server with a larger `-c N` (llama.cpp) / `--max-model-len N` (vLLM), or reduce the `parallel` slot count in settings.toml.", a.mainSlotTokens.Load(), minSlotTokens)
 		}
-		_, tcId, err := a.askCard(ctx, sid, msg, "think", []permissionOption{{OptionId: "ack", Name: "Retry", Kind: "allow_once"}})
+		asked := time.Now()
+		_, tcId, err := a.askCard(ctx, sid, msg+" Then click Retry.", "think", []permissionOption{{OptionId: "ack", Name: "Retry", Kind: "allow_once"}})
 		if err != nil {
 			a.FailToolCall(ctx, sid, tcId, err.Error())
 			return
+		}
+		if time.Since(asked) >= unreadAnswer {
+			unread = 0
+		} else if unread == len(llmRetryPauses) {
+			a.FailToolCall(ctx, sid, tcId, "still no usable LLM, and nobody is answering this card: giving up")
+			sess.llmProblem = msg
+			return
+		} else {
+			pause := llmRetryPauses[unread]
+			unread++
+			a.retitleToolCall(ctx, sid, tcId, fmt.Sprintf("Retrying the LLM probe in %s (%d of %d)", pause, unread, len(llmRetryPauses)), "in_progress")
+			select {
+			case <-ctx.Done():
+				a.FailToolCall(ctx, sid, tcId, ctx.Err().Error())
+				return
+			case <-time.After(pause):
+			}
 		}
 		a.CompleteToolCall(ctx, sid, tcId, []ToolCallContent{TextContent("Retrying LLM probe")})
 		forceRetry = true

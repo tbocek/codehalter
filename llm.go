@@ -710,9 +710,12 @@ func probeLLM(ctx context.Context, conn *LLMConnection) probeResult {
 
 	r := probeViaModels(probeCtx, conn)
 	p := probeViaProps(probeCtx, conn, "/props")
-	// A llama.cpp router reports n_ctx=0 on bare /props; ?model= routes to the model
-	// and autoloads it (hence the timeout). QueryEscape: ids carry spaces and ';'.
-	if p.Reachable && p.ContextSize == 0 && p.SlotCtx == 0 {
+	// A llama.cpp router reports n_ctx=0 on bare /props, and a gateway may answer it with a 404;
+	// ?model= routes to the model and autoloads it (hence the timeout). After a 404 it is asked
+	// only when the size is known from nowhere else. QueryEscape: ids carry spaces and ';'.
+	unknown := p.ContextSize == 0 && p.SlotCtx == 0
+	refused := !p.Reachable && r.Reachable && r.ContextSize == 0 && conn.ContextSize == nil
+	if unknown && (p.Reachable || refused) {
 		upCtx, upCancel := context.WithTimeout(ctx, 180*time.Second)
 		if up := probeViaProps(upCtx, conn, "/props?model="+url.QueryEscape(conn.Model)); up.Reachable {
 			p = up
