@@ -21,15 +21,14 @@ import (
 	"time"
 )
 
-// ResponseHeaderTimeout bounds the hang when a network switch breaks the TCP
-// connection. No Client.Timeout: generations stream unbounded until ctx cancel.
+// No Client.Timeout: generations stream unbounded until ctx cancel. The wait for the first
+// byte is postChat's.
 var llmHTTPClient = &http.Client{
 	Transport: &http.Transport{
 		DialContext: (&net.Dialer{
 			Timeout:   30 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
-		ResponseHeaderTimeout: 90 * time.Second,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          100,
 		IdleConnTimeout:       90 * time.Second,
@@ -175,7 +174,7 @@ func isTransientStreamError(err error) bool {
 	if err == nil || isCancelled(err) {
 		return false
 	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+	if errors.Is(err, errNoAnswer) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
 	var ne net.Error
@@ -649,7 +648,9 @@ func (a *agent) llmStream(ctx context.Context, sid string, conn *LLMConnection, 
 	a.logPrevMu.Unlock()
 	a.logSession(sid, connLabel+" REQUEST", "%s", requestLogDelta(prevBody, body))
 
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", conn.endpoint("/v1/chat/completions"), bytes.NewReader(body))
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(reqCtx, "POST", conn.endpoint("/v1/chat/completions"), bytes.NewReader(body))
 	if err != nil {
 		return "", nil, "", err
 	}
@@ -659,7 +660,7 @@ func (a *agent) llmStream(ctx context.Context, sid string, conn *LLMConnection, 
 		httpReq.Header.Set("Authorization", "Bearer "+conn.APIKey)
 	}
 
-	resp, err := llmHTTPClient.Do(httpReq)
+	resp, err := a.postChat(sid, conn, httpReq, cancel)
 	if err != nil {
 		a.logSession(sid, connLabel, "[transport error] %v", err)
 		return "", nil, "", err
@@ -683,6 +684,92 @@ func (a *agent) llmStream(ctx context.Context, sid string, conn *LLMConnection, 
 	}
 	a.logStreamResponse(sid, connLabel, res, err)
 	return res.text.String(), res.calls, res.reasoning.String(), err
+}
+
+// errNoAnswer: no first byte, and the server does not say that it is working.
+var errNoAnswer = errors.New("the LLM server did not answer and reports no work in progress")
+
+// loadPoll is how often a request without a first byte asks what the server is doing;
+// after maxQuietPolls without a sign of work the request is given up and sent again.
+var loadPoll = 30 * time.Second
+
+const maxQuietPolls = 3
+
+// postChat waits as long as the server says it is working. A fixed limit of 90 seconds ended
+// a step while another session's long prompt was being read; without any limit a request
+// lost to a network switch would hang.
+func (a *agent) postChat(sid string, conn *LLMConnection, req *http.Request, cancel func()) (*http.Response, error) {
+	type answer struct {
+		resp *http.Response
+		err  error
+	}
+	done := make(chan answer, 1)
+	go func() {
+		resp, err := llmHTTPClient.Do(req)
+		done <- answer{resp, err}
+	}()
+	quiet, told := 0, false
+	for {
+		select {
+		case r := <-done:
+			return r.resp, r.err
+		case <-time.After(loadPoll):
+		}
+		working, waiting := serverLoad(req.Context(), conn)
+		if working+waiting == 0 {
+			if quiet++; quiet < maxQuietPolls {
+				continue
+			}
+			cancel()
+			if r := <-done; r.resp != nil {
+				r.resp.Body.Close()
+			}
+			return nil, errNoAnswer
+		}
+		quiet = 0
+		// One request is our own.
+		if working+waiting > 1 && !told && sid != "" && !conn.noTurnStats {
+			told = true
+			a.say(req.Context(), sid, fmt.Sprintf("\n⏳ The LLM server is busy (%d in work, %d waiting for a slot): waiting for its answer.\n", working, waiting))
+		}
+	}
+}
+
+// serverLoad reads the llama.cpp gauges, which llama-swap serves per model under /upstream.
+// 0, 0 also stands for a server that does not tell.
+func serverLoad(ctx context.Context, conn *LLMConnection) (working, waiting int) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	for _, path := range []string{"/upstream/" + url.PathEscape(conn.Model) + "/metrics", "/metrics"} {
+		req, err := http.NewRequestWithContext(ctx, "GET", conn.endpoint(path), nil)
+		if err != nil {
+			return 0, 0
+		}
+		req.Header.Set("User-Agent", userAgent())
+		if conn.APIKey != "" {
+			req.Header.Set("Authorization", "Bearer "+conn.APIKey)
+		}
+		resp, err := metaHTTPClient.Do(req)
+		if err != nil {
+			return 0, 0
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		for line := range strings.Lines(string(body)) {
+			name, value, _ := strings.Cut(strings.TrimSpace(line), " ")
+			n, _ := strconv.ParseFloat(value, 64)
+			switch {
+			case strings.HasSuffix(name, ":requests_processing"):
+				working = int(n)
+			case strings.HasSuffix(name, ":requests_deferred"):
+				waiting = int(n)
+			}
+		}
+		if working+waiting > 0 {
+			break
+		}
+	}
+	return working, waiting
 }
 
 // The zero value means the server could not be reached.

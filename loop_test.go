@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1428,6 +1430,60 @@ func TestToolLoopWaitsForARestartingServer(t *testing.T) {
 	conn.Server = "http://" + closed.Addr().String()
 	if _, err := a.runToolLoopSeeded(context.Background(), s.ID, conn, []llmMessage{{Role: "user", Content: "go"}}, phasePolicy{}, "execute", false, 0); err == nil || !strings.Contains(err.Error(), "refused connections") {
 		t.Errorf("err = %v, want the give-up after the patience", err)
+	}
+}
+
+// While the server says it is working, its answer is waited for however long it takes.
+// One that reports no work has lost the request, which is then sent again.
+func TestToolLoopWaitsWhileTheServerIsBusy(t *testing.T) {
+	old, oldBackoff := loadPoll, transientStreamBackoff
+	loadPoll, transientStreamBackoff = 20*time.Millisecond, 10*time.Millisecond
+	defer func() { loadPoll, transientStreamBackoff = old, oldBackoff }()
+
+	for _, tc := range []struct {
+		name, metricsPath string
+		working           int
+		wantPosts         int32
+	}{
+		{"busy, behind llama-swap", "/upstream/m/metrics", 2, 1},
+		{"busy, asked directly", "/metrics", 2, 1},
+		{"idle: the request was lost", "/metrics", 0, 2},
+		{"a server that does not tell", "/none", 0, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newMockLLM(t, sseText("here"))
+			defer mock.Close()
+			var posts atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == "POST":
+					if posts.Add(1) == 1 {
+						io.ReadAll(r.Body)
+						select { // ten polls, far past what a quiet server gets
+						case <-time.After(10 * loadPoll):
+						case <-r.Context().Done():
+							return
+						}
+						r.Body = io.NopCloser(strings.NewReader(`{"messages":[]}`))
+					}
+					mock.ts.Config.Handler.ServeHTTP(w, r)
+				case r.URL.Path == tc.metricsPath:
+					fmt.Fprintf(w, "# TYPE llamacpp:requests_processing gauge\nllamacpp:requests_processing %d\nllamacpp:requests_deferred 0\n", tc.working)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			a, s := newTestAgent(t)
+			res, err := a.runToolLoopSeeded(context.Background(), s.ID, &LLMConnection{Server: srv.URL, Model: "m"},
+				[]llmMessage{{Role: "user", Content: "go"}}, phasePolicy{}, "execute", false, 0)
+			if err != nil || res.Text != "here" {
+				t.Fatalf("res=%q err=%v, want the answer", res.Text, err)
+			}
+			if got := posts.Load(); got != tc.wantPosts {
+				t.Errorf("the request was sent %d times, want %d", got, tc.wantPosts)
+			}
+		})
 	}
 }
 
