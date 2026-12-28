@@ -1182,6 +1182,66 @@ func TestClosingTextIsJudgedByThePlanCheck(t *testing.T) {
 	}
 }
 
+// A check that never passed may need the steps still to come, so only the last step is held to
+// it; once it has passed, an earlier step that breaks it is sent back too.
+func TestPlanCheckWaitsForLaterSteps(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	const plan = `{"clear":true,"check":"grep -q good out.txt","subtasks":[{"description":"step one"},{"description":"step two"}]}`
+	for _, tc := range []struct {
+		name  string
+		first string // what step one leaves in out.txt before it says done
+		sent  int    // refusals
+	}{
+		{"never passed: step one goes through, step two is held to it", "", 1},
+		{"passed, then broken in step one: sent back there", "good", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var replies []string
+			replies = append(replies, sseToolCall("p", submitPlanToolName, plan))
+			if tc.first != "" {
+				replies = append(replies, sseToolCall("b", "breakit", `{}`), sseToolCall("r0", respondToolName, `{"message":"one"}`))
+			}
+			replies = append(replies,
+				sseToolCall("r1", respondToolName, `{"message":"one"}`), sseToolCall("r2", respondToolName, `{"message":"two"}`),
+				sseToolCall("r3", respondToolName, `{"message":"two, still failing"}`), sseToolCall("c", submitPlanToolName, `{"answer":"done"}`),
+				sseText("nothing to document"))
+			a, s, _ := planPhaseAgent(t, replies...)
+			out := filepath.Join(s.Cwd, "out.txt")
+			if err := os.WriteFile(out, []byte("good\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if tc.first == "" {
+				if err := os.WriteFile(out, []byte("bad\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				s.setCheck("grep -q good out.txt")
+				if _, passed, _ := a.runPlanCheck(context.Background(), s, "test"); !passed {
+					t.Fatal("the check should pass at first")
+				}
+			}
+			a.tools.add(fakeTool("breakit", func(string) (string, bool) {
+				return "broken", os.WriteFile(out, []byte("bad\n"), 0o644) != nil
+			}))
+			s.AddUser("write out.txt")
+			if _, err := a.orchestrate(context.Background(), s.ID); err != nil {
+				t.Fatal(err)
+			}
+			sent := 0
+			for _, m := range s.Messages {
+				if m.Role == "user" && strings.Contains(m.Content, "it FAILS") {
+					sent++
+				}
+			}
+			if sent != tc.sent {
+				t.Errorf("%d refusals, want %d", sent, tc.sent)
+			}
+		})
+	}
+}
+
 func TestRequestNamingTheEditedFileNeedsNoDocumentation(t *testing.T) {
 	uses := []ToolUse{
 		{Name: "edit_file", Input: `{"path":"src/net.py"}`, Output: "file written successfully"},

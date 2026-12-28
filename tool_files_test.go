@@ -551,3 +551,14 @@ func TestRewriteNoteCountsUnchangedLines(t *testing.T) {
 		t.Errorf("a small file got a note: %q", got)
 	}
 }
+
+// A new file in a folder that does not exist yet: the folder comes with it, as every editor does.
+func TestWriteFileMakesItsFolder(t *testing.T) {
+	a, s := newTestAgent(t)
+	if tu := callTool(t, a, s.ID, "write_file", `{"path":"tests/unit/test_a.py","content":"x = 1\n"}`); tu.Failed {
+		t.Fatalf("write_file failed: %s", tu.Output)
+	}
+	if b, err := os.ReadFile(filepath.Join(s.Cwd, "tests", "unit", "test_a.py")); err != nil || string(b) != "x = 1\n" {
+		t.Errorf("read back %q, %v", b, err)
+	}
+}

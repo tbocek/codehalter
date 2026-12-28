@@ -419,7 +419,7 @@ func (a *agent) runExecutePhase(ctx context.Context, sid string, st subtask, idx
 	}
 
 	// submit_plan revises the remaining plan in place (see subtaskOutcome.Upsert).
-	policy := phasePolicy{terminals: map[string]bool{respondToolName: true, submitPlanToolName: true}}
+	policy := phasePolicy{terminals: map[string]bool{respondToolName: true, submitPlanToolName: true}, moreSteps: idx+1 < total}
 	// tool_choice=auto, not required: this phase ends only on a terminal tool, so prose is a slip the
 	// phase contract corrects, but a forced call is decided before the model has weighed what it was
 	// just told. Halogen starts the call for the model under "required", and the name that comes out is
@@ -1392,7 +1392,7 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 			}
 			// After the park: a check beside a job that still writes the files says nothing.
 			if terminalName == respondToolName && phase == "execute" && sess != nil && !terminalFailed {
-				if ran, passed, tail := a.runPlanCheck(ctx, sess, "step says done"); ran && !passed && checkRefusals < maxCheckRefusals && !sess.unchangedSince(refusedTree) {
+				if ran, passed, tail := a.runPlanCheck(ctx, sess, "step says done"); ran && !passed && checkRefusals < maxCheckRefusals && (!policy.moreSteps || sess.checkHasPassed()) && !sess.unchangedSince(refusedTree) {
 					checkRefusals++
 					refusedTree, _ = snapTree(sess.Cwd)
 					messages = a.addCorrective(sid, messages, checkRefusalText(sess.checkCommand(), tail, maxCheckRefusals-checkRefusals))

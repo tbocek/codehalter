@@ -371,7 +371,7 @@ func (a *agent) commitWrite(ctx context.Context, sid, tcId, path, old, next, dri
 	}
 	if err := fsWrite(a, ctx, sid, path, next); err != nil {
 		a.FailToolCall(ctx, sid, tcId, err.Error())
-		return "error writing file: " + err.Error(), false
+		return "error writing file: " + err.Error(), true
 	}
 	a.CompleteToolCall(ctx, sid, tcId, []ToolCallContent{DiffContent(path, &old, next)})
 	return "", false
@@ -753,7 +753,9 @@ func fsRead(a *agent, ctx context.Context, sid string, path string, line, limit 
 func fsWrite(a *agent, ctx context.Context, sid string, path, content string) error {
 	var err error
 	if !a.clientCan("write") {
-		err = os.WriteFile(path, []byte(content), 0644)
+		if err = os.MkdirAll(filepath.Dir(path), 0o755); err == nil {
+			err = os.WriteFile(path, []byte(content), 0644)
+		}
 	} else {
 		_, err = a.conn.sendRequest(ctx, "fs/write_text_file", struct {
 			SessionId string `json:"sessionId"`

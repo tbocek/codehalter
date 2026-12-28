@@ -48,6 +48,15 @@ func (s *Session) checkCommand() string {
 	return s.Check
 }
 
+// checkHasPassed: this check passed before, so a failure now is something that broke. One that never
+// passed may need the steps still to come: a step sent back because the tests of the next step were
+// missing wrote those too, and the next step then found them done.
+func (s *Session) checkHasPassed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.check.goodTree != "" && s.check.goodCmd == s.Check
+}
+
 // runPlanCheck runs the check and, when it passes, saves the project as it is. It
 // returns whether there is a verdict at all, the verdict, and the end of the output.
 func (a *agent) runPlanCheck(ctx context.Context, sess *Session, why string) (ran, passed bool, tail string) {

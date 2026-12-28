@@ -89,6 +89,8 @@ type phasePolicy struct {
 	// proseEnds: a reply without a tool call is a valid exit (the documenter).
 	// Otherwise it gets one contract nudge (see contractNudge).
 	proseEnds bool
+	// moreSteps: later steps of the plan follow, so a check that has never passed may be waiting for them.
+	moreSteps bool
 }
 
 // contractNudge is the one corrective for a reply that missed its phase's exit:
