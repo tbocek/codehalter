@@ -603,6 +603,29 @@ func TestToolLoopEndsAReadOnlyStreak(t *testing.T) {
 	}
 }
 
+// A step that goes on for long is asked to step back, at every stepBackCalls calls and not before.
+func TestToolLoopAsksALongStepToStepBack(t *testing.T) {
+	a, s := newTestAgent(t)
+	withTools(a, fakeTool("run_command", func(args string) (string, bool) { return "size after " + args, false }))
+	var resp []string
+	for i := range 2 * stepBackCalls {
+		resp = append(resp, sseToolCall(fmt.Sprintf("c%d", i), "run_command", fmt.Sprintf(`{"command":"try %c%c"}`, 'a'+i/26, 'a'+i%26)))
+	}
+	mock := newMockLLM(t, append(resp, sseToolCall("r", respondToolName, `{"message":"done"}`))...)
+	defer mock.Close()
+	a.settings = Settings{LLM: []LLMConnection{{Server: mock.ts.URL, Model: "m"}}}
+	_, err := a.runToolLoopSeeded(context.Background(), s.ID, a.llmConn(),
+		[]llmMessage{{Role: "user", Content: "go"}}, phasePolicy{terminals: map[string]bool{respondToolName: true}}, "execute", true, 0)
+	if err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	for calls, want := range map[int]int{stepBackCalls - 1: 0, stepBackCalls: 1, 2*stepBackCalls - 1: 1, 2 * stepBackCalls: 2} {
+		if got := strings.Count(fmt.Sprint(mock.request(calls)["messages"]), "stop fixing"); got != want {
+			t.Errorf("after %d calls: %d messages to step back, want %d", calls, got, want)
+		}
+	}
+}
+
 // A nudge each stuck round, a graceful bail at stuckBailRounds.
 func TestToolLoopRepetitionLadder(t *testing.T) {
 	const toolName = "test_probe_a3f"

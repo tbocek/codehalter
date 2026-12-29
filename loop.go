@@ -655,6 +655,14 @@ const executeFailCap = 8
 // stuckBailRounds: rounds of repeats with no new information before the step ends.
 const stuckBailRounds = 5
 
+// stepBackCalls: a step this long is often stuck on a fault it tests around: no error repeats, a
+// number just does not get better. A compressor whose learning rule ran backwards took 150 calls.
+// Asked again at six points of it, 30 times each: the fault was named 0 times as it was, 0 times
+// with this text in EXECUTE.md, 13 times with it as the last message. 34 of 1850 steps get here.
+const stepBackCalls = 40
+
+const stepBackText = "[codehalter] This step has taken %d calls. If the last fixes did not help, stop fixing: read the code behind it once from the top and check each line against what it should do, or replace it with the simplest version that works."
+
 type toolLoopResult struct {
 	Text string
 	// The prose beside the calls. On a terminal exit Text is the terminal's output
@@ -1230,6 +1238,7 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 	abandonWarned := false
 	limit, extended := maxToolLoopIterations, false
 	readNudged := false
+	nextStepBack := stepBackCalls
 	for iter := 0; ; iter++ {
 		if iter >= limit {
 			// Still editing and building at the cap is big work, not a spiral (the read
@@ -1489,6 +1498,12 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 			messages = a.addCorrective(sid, messages, fmt.Sprintf(
 				"You have read for %d calls in a row without changing a file or running a test. Stop gathering: make the edit, run the test, or call `respond` with what blocks you. At %d reads in a row this subtask ends and is planned again.", readStreak, readStreakBail))
 			a.say(ctx, sid, "⚠ Reading without acting: nudged the model to act.\n")
+		}
+
+		if n := len(res.ToolUses); phase == "execute" && n >= nextStepBack {
+			nextStepBack = n + stepBackCalls
+			messages = a.addCorrective(sid, messages, fmt.Sprintf(stepBackText, n))
+			a.say(ctx, sid, fmt.Sprintf("⚠ This step has taken %d calls: asked the model to step back.\n", n))
 		}
 
 		if !roundStuck {
