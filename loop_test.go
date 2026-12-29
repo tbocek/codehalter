@@ -1872,6 +1872,26 @@ func TestRedFirstReadsTheRealRun(t *testing.T) {
 	}
 }
 
+// A fix for speed: its test hardly ends without it, and was given ten minutes.
+func TestRedFirstStopsARunThatDoesNotEnd(t *testing.T) {
+	old := redFirstTimeout
+	redFirstTimeout = 300 * time.Millisecond
+	defer func() { redFirstTimeout = old }()
+	dir := gitRepo(t, map[string]string{"src/a.dat": "old\n", "tests/a_test.txt": "old\n", "tests/slow.sh": "grep -q fixed src/a.dat || sleep 60\n"})
+	a, s := newTestAgent(t)
+	s.Cwd = dir
+	_, before := dirtyFiles(dir)
+	writeTree(t, dir, map[string]string{"src/a.dat": "fixed\n", "tests/a_test.txt": "fixed\n"})
+	start := time.Now()
+	got := a.testShowsFault(context.Background(), s.ID, dir, before, []ToolUse{{Name: "run_command", Input: `{"command":"sh tests/slow.sh"}`, DurationMs: 20}})
+	if took := time.Since(start); got != "" || took > 20*time.Second {
+		t.Errorf("reason %q after %s, want none soon", got, took)
+	}
+	if now, _ := os.ReadFile(filepath.Join(dir, "src/a.dat")); string(now) != "fixed\n" {
+		t.Errorf("the fix was not put back: %q", now)
+	}
+}
+
 // From a replay: 8 of 39 submit_plan calls wrapped the plan, one as JSON text cut off at
 // the end. Its subtasks were lost and the prose beside it was shown as the answer.
 func TestPlanUnwrapsCutOffPlanText(t *testing.T) {

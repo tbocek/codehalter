@@ -1546,6 +1546,11 @@ type fileState struct {
 // Files above this are not kept for the red-first check; a step that changed one is not checked.
 const redFirstMaxBytes = 4 << 20
 
+// redFirstTimeout bounds the run without the fix, or five times what the run with it took if
+// that is more. Without a fix for speed a test ran on for ten minutes, and a codehalter killed
+// meanwhile left the project without the fix. A run that does not end shows the difference too.
+var redFirstTimeout = time.Minute // a var so tests can lower it
+
 // dirtyFiles reads every file git reports as changed or new, by absolute path. Empty
 // outside a git work tree; a file too large to keep is there with a nil state.
 func dirtyFiles(cwd string) (root string, files map[string]*fileState) {
@@ -1628,7 +1633,7 @@ func (a *agent) testShowsFault(ctx context.Context, sid, root string, before map
 	if sess == nil || root == "" {
 		return ""
 	}
-	cmd := ""
+	cmd, limit := "", redFirstTimeout
 	for i := len(uses) - 1; i >= 0 && cmd == ""; i-- {
 		if u := uses[i]; u.Name == "run_command" {
 			c := parseArgs(u.Input).str("command")
@@ -1643,7 +1648,7 @@ func (a *agent) testShowsFault(ctx context.Context, sid, root string, before map
 			if strings.ContainsAny(c, "|;") {
 				return ""
 			}
-			cmd = c
+			cmd, limit = c, max(limit, 5*time.Duration(u.DurationMs)*time.Millisecond)
 		}
 	}
 	if cmd == "" {
@@ -1700,10 +1705,16 @@ func (a *agent) testShowsFault(ctx context.Context, sid, root string, before map
 		}
 	}
 	a.say(ctx, sid, fmt.Sprintf("🧪 Does the test show the fault? Running `%s` with this step's changes to %s taken out, its tests kept\n", cmd, strings.Join(code, ", ")))
-	passed, _, took := a.runCheckCommand(ctx, sid, sess.Cwd, "Checking without the fix: "+cmd, cmd)
+	cctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	passed, _, took := a.runCheckCommand(cctx, sid, sess.Cwd, "Checking without the fix: "+cmd, cmd)
 	slog.Info("red-first check", "cmd", cmd, "code", code, "tests", tests, "passed_without", passed, "took", took)
 	if ctx.Err() != nil || !passed {
-		if ctx.Err() == nil {
+		switch {
+		case ctx.Err() != nil:
+		case cctx.Err() != nil:
+			a.say(ctx, sid, fmt.Sprintf("🧪 it does not end without the change (stopped after %s): that shows the difference too\n", took))
+		default:
 			a.say(ctx, sid, fmt.Sprintf("🧪 it fails without the change (%s), as it should\n", took))
 		}
 		return ""
