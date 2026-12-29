@@ -482,9 +482,14 @@ func TestRunCommandSweepsWhatItLeftBehind(t *testing.T) {
 	h := newTerminalHarness(t)
 	defer h.agent.shutdownBackground()
 	log := filepath.Join(t.TempDir(), "child.pid")
-	out, _ := runCmdExecute(context.Background(), h.agent, h.sess.ID, `{"command":"sleep 30 & echo $! > `+log+`; echo left a child"}`)
-	if !strings.HasPrefix(out, "exit 0\n") {
+	start := time.Now()
+	out, _ := runCmdExecute(context.Background(), h.agent, h.sess.ID, `{"command":"sleep 300 & echo $! > `+log+`; echo left a child; exit 3"}`)
+	if !strings.HasPrefix(out, "exit 3\n\nleft a child\n") {
 		t.Fatalf("command: %q", out)
+	}
+	// The child holds the output open: the call used to last until it closed it.
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("the command waited %s for its leftover", took)
 	}
 	pidText, err := os.ReadFile(log)
 	if err != nil {

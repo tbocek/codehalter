@@ -74,7 +74,7 @@ const jobSweepFn = `sweep() {
   local sig=$1 me=$$ own p line n=0
   read -r line < /proc/$me/stat; set -- ${line##*) }; own=$4
   for p in /proc/[0-9]*; do
-    p=${p#/proc/}; [ "$p" = "$me" ] && continue
+    p=${p#/proc/}; [ "$p" = "$me" ] || [ "$p" = "$tee" ] && continue
     read -r line < /proc/$p/stat 2>/dev/null || continue
     set -- ${line##*) }
     if [ "$3" = "$me" ] || { [ "$own" = "$me" ] && [ "$4" = "$me" ]; }; then kill -$sig $p 2>/dev/null && n=$((n+1)); fi
@@ -152,12 +152,30 @@ func (a *agent) launchJob(ctx context.Context, sid, rawArgs string, kind jobKind
 		exited:    make(chan jobExit, 1),
 	}
 	// oomVictim marks the command, not this wrapper, which has to outlive it to report.
-	// pipefail + wait: the exit status is the command's, not tee's. Leftovers are
-	// swept on every exit, by group and by session (timeout moves its command out
-	// of the group; an xvfb-run suite left its Xvfb behind).
+	// Waited for is the command, not tee: tee ends only when the last leftover closes its
+	// output, so a server put in the background held the call until its handover. Leftovers
+	// are swept on every exit, by group and by session (timeout moves its command out
+	// of the group; an xvfb-run suite left its Xvfb behind); tee then writes out the rest,
+	// for two seconds at most, since a daemon in a session of its own may still hold it.
 	quoted := "'" + strings.ReplaceAll(cmdStr, "'", `'\''`) + "'"
-	script := fmt.Sprintf("echo $$ > %s\nset -o pipefail\n%s\ntrap 'trap - TERM INT HUP; sweep TERM; exit 143' TERM INT HUP\n( "+oomVictim+" exec bash -c %s ) 2>&1 | tee %s &\nwait $!\nrc=$?\ntrap '' TERM\nif sweep TERM; then sleep 3; sweep KILL; fi\nexit $rc",
-		job.pidPath, jobSweepFn, quoted, job.logPath)
+	script := fmt.Sprintf(`echo $$ > %s
+%s
+trap 'trap - TERM INT HUP; sweep TERM; exit 143' TERM INT HUP
+exec 3> >(trap '' TERM INT HUP; exec tee %s)
+tee=$!
+( %s exec bash -c %s ) >&3 2>&1 3>&- &
+cmd=$!
+exec 3>&-
+wait $cmd
+rc=$?
+trap '' TERM
+if sweep TERM; then
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do sweep 0 || break; sleep 0.2; done
+  sweep KILL
+fi
+for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 $tee 2>/dev/null || break; sleep 0.2; done
+exit $rc`,
+		job.pidPath, jobSweepFn, job.logPath, oomVictim, quoted)
 	tid, err := a.terminalCreate(ctx, sid, "bash", []string{"-c", script}, sess.Cwd)
 	if err != nil {
 		a.FailToolCall(ctx, sid, tcId, err.Error())

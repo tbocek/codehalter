@@ -396,8 +396,8 @@ func bgSleepHint(cmd string) (string, string) {
 	if job == "" {
 		job = "<the command you put in the background>"
 	}
-	return "\n[codehalter: that line put a command in the background with `&` and slept " + m[2] + " s to wait for it, which is a guess, and the backgrounded command also kept this terminal open. " +
+	return "\n[codehalter: that line put a command in the background with `&` and slept " + m[2] + " s to wait for it, which is a guess, and what still ran when the line ended was stopped. " +
 			"run_background does it properly, and tells you the exit code and the last output the moment it finishes, with nothing to poll: {\"command\": " + strconv.Quote(job) + "}" +
-			" (add \"wake_after\": seconds only if you want a look before it finishes). Meanwhile do other work, or call `respond` saying you are waiting.]",
+			" (add \"wake_after\": seconds only if you want a look before it finishes). Meanwhile do other work, or call `respond` saying you are waiting. A server goes to `run_server`.]",
 		"💡 told the model: run_background instead of `& sleep`"
 }
