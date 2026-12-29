@@ -1541,6 +1541,7 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 type fileState struct {
 	data   []byte
 	exists bool
+	mode   os.FileMode // 0 when not known
 }
 
 // Files above this are not kept for the red-first check; a step that changed one is not checked.
@@ -1593,7 +1594,7 @@ func readState(path string) *fileState {
 	if err != nil {
 		return nil
 	}
-	return &fileState{data: data, exists: true}
+	return &fileState{data: data, exists: true, mode: info.Mode().Perm()}
 }
 
 // headState is a clean file's content: the committed one, or none for a file git does not track.
@@ -1690,20 +1691,17 @@ func (a *agent) testShowsFault(ctx context.Context, sid, root string, before map
 	for path := range was {
 		now[path] = readState(path)
 	}
+	putBack, err := takeOut(sess.Cwd, limit, now, was)
+	if err != nil {
+		slog.Warn("red-first: could not take the change out", "err", err)
+		return ""
+	}
 	defer func() {
-		for path, st := range now {
-			if err := putState(path, st); err != nil {
-				slog.Error("red-first: could not put a file back", "path", path, "err", err)
-				a.say(context.Background(), sid, fmt.Sprintf("⚠️ could not put back `%s` after the red-first check: %v\n", path, err))
-			}
+		if err := putBack(); err != nil {
+			slog.Error("red-first: could not put a file back", "err", err)
+			a.say(context.Background(), sid, fmt.Sprintf("⚠️ could not put back this step's changes after the red-first check: %v\n", err))
 		}
 	}()
-	for path, st := range was {
-		if err := putState(path, st); err != nil {
-			slog.Warn("red-first: could not take a change out", "path", path, "err", err)
-			return ""
-		}
-	}
 	a.say(ctx, sid, fmt.Sprintf("🧪 Does the test show the fault? Running `%s` with this step's changes to %s taken out, its tests kept\n", cmd, strings.Join(code, ", ")))
 	cctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
@@ -1744,7 +1742,7 @@ func putState(path string, st *fileState) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(path, st.data, 0o644)
+	return os.WriteFile(path, st.data, cmp.Or(st.mode, 0o644))
 }
 
 func planTokenNudgeText(spent int) string {

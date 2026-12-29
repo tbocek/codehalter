@@ -67,7 +67,7 @@ func TestUnprovenHunks(t *testing.T) {
 	if now, _ := os.ReadFile(filepath.Join(sess.Cwd, "out/src/a.rs")); string(now) != round {
 		t.Errorf("the file is not as the round left it:\n%s", now)
 	}
-	if _, err := os.Stat(filepath.Join(sess.Cwd, sessionDir, specMutantFile)); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(sess.Cwd, sessionDir, takenOutFile)); !os.IsNotExist(err) {
 		t.Errorf("the mutant backup is left behind: %v", err)
 	}
 
@@ -78,22 +78,6 @@ func TestUnprovenHunks(t *testing.T) {
 	cfg.MutationCmd = "off"
 	if got := r.unprovenHunks(t.Context(), "F1.2", "HEAD", "", ch); got != nil {
 		t.Errorf("off is off, got %v", got)
-	}
-}
-
-// A codehalter stopped while a change was taken out puts the file back on the next run.
-func TestRestoreSpecMutant(t *testing.T) {
-	cwd := t.TempDir()
-	path := filepath.Join(cwd, "a.rs")
-	writeTree(t, cwd, map[string]string{"a.rs": "mutated\n", sessionDir + "/" + specMutantFile: `{"path":"` + path + `","content":"original\n"}`})
-	if got := restoreSpecMutant(cwd); got != path {
-		t.Fatalf("restored %q, want %q", got, path)
-	}
-	if now, _ := os.ReadFile(path); string(now) != "original\n" {
-		t.Errorf("file = %q", now)
-	}
-	if restoreSpecMutant(cwd) != "" {
-		t.Error("the backup is gone once used")
 	}
 }
 

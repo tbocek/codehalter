@@ -10,7 +10,6 @@ package main
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -26,9 +25,6 @@ import (
 // specMutationHunks is how many changes one round puts back by default: each costs a filtered test
 // run, and the largest changes carry the most behaviour.
 const specMutationHunks = 6
-
-// specMutantFile holds the file a mutant run changed, so a codehalter stopped mid-run puts it back.
-const specMutantFile = "spec-mutant.json"
 
 // specHunk is one change the round made to a program file: the new lines from start (1-based;
 // for a pure deletion, the line the old lines followed) and the old lines they replaced.
@@ -205,66 +201,24 @@ func justRecipeTakesArg(dir, name string) bool {
 	return false
 }
 
-// specMutantBackup is the file a mutant run has changed, as it was.
-type specMutantBackup struct {
-	Path    string `json:"path"`
-	Content string `json:"content"`
-}
-
-// restoreSpecMutant puts back a file a stopped mutant run left changed; the path it restored, or "".
-func restoreSpecMutant(cwd string) string {
-	file := filepath.Join(cwd, sessionDir, specMutantFile)
-	data, err := os.ReadFile(file)
-	if err != nil {
-		return ""
-	}
-	var b specMutantBackup
-	if err := json.Unmarshal(data, &b); err != nil || b.Path == "" {
-		slog.Debug("spec: unreadable mutant backup", "err", err)
-		return ""
-	}
-	if err := os.WriteFile(b.Path, []byte(b.Content), 0o644); err != nil {
-		slog.Warn("spec: restoring the file a mutant run changed", "path", b.Path, "err", err)
-		return ""
-	}
-	if err := os.Remove(file); err != nil {
-		slog.Debug("spec: removing the mutant backup", "err", err)
-	}
-	return b.Path
-}
-
 // tryMutant writes h undone into its file, runs cmd, and puts the file back whatever happened. It
 // answers whether the tests passed without the change.
 func (r *specRun) tryMutant(ctx context.Context, h specHunk, n, of int, cmd string) (bool, error) {
 	path := filepath.Join(r.outAbs, h.file)
-	info, err := os.Stat(path)
-	if err != nil {
-		return false, err
+	orig := readState(path)
+	if orig == nil || !orig.exists {
+		return false, fmt.Errorf("cannot read %s", path)
 	}
-	orig, err := os.ReadFile(path)
+	undone := &fileState{data: []byte(h.undo(string(orig.data))), exists: true, mode: orig.mode}
+	putBack, err := takeOut(r.sess.Cwd, specTestTimeout, map[string]*fileState{path: orig}, map[string]*fileState{path: undone})
 	if err != nil {
-		return false, err
-	}
-	backup, err := json.Marshal(specMutantBackup{Path: path, Content: string(orig)})
-	if err != nil {
-		return false, err
-	}
-	mark := filepath.Join(r.sess.Cwd, sessionDir, specMutantFile)
-	if err := os.WriteFile(mark, backup, 0o644); err != nil {
 		return false, err
 	}
 	defer func() {
-		if err := os.WriteFile(path, orig, info.Mode().Perm()); err != nil {
+		if err := putBack(); err != nil {
 			slog.Warn("spec: putting a mutated file back", "path", path, "err", err)
-			return
-		}
-		if err := os.Remove(mark); err != nil {
-			slog.Debug("spec: removing the mutant backup", "err", err)
 		}
 	}()
-	if err := os.WriteFile(path, []byte(h.undo(string(orig))), info.Mode().Perm()); err != nil {
-		return false, err
-	}
 	ok, _, _ := r.a.runCheckCommand(ctx, r.sid, r.outAbs, fmt.Sprintf("Mutant %d/%d: %s put back as it was: %s", n, of, h.where(), cmd), cmd)
 	return ok, ctx.Err()
 }

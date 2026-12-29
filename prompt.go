@@ -426,6 +426,8 @@ func (a *agent) Prompt(ctx context.Context, req PromptRequest) (PromptResponse, 
 		}
 	}()
 
+	a.restoreTakenOut(ctx, req.SessionId, sess.Cwd)
+
 	// Seeded before prepareChecks, whose LLM calls need a system prompt.
 	isFirstMessage := len(sess.Messages) == 0 && sess.Summary == ""
 	if sess.SystemPrompt == "" {

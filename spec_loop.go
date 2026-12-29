@@ -544,9 +544,6 @@ func (a *agent) runSpec(ctx context.Context, sid string, sess *Session, args str
 	}
 	r := &specRun{a: a, sid: sid, sess: sess, cfg: cfg, outAbs: filepath.Join(sess.Cwd, cfg.OutDir),
 		reasons: map[string]string{}, blocked: map[string]string{}}
-	if path := restoreSpecMutant(sess.Cwd); path != "" {
-		r.say(ctx, "🧬 put back `"+path+"`: a mutation check was stopped while it had a change of the last round taken out\n")
-	}
 	if err := r.scan(); err != nil {
 		r.say(ctx, "⚠ /spec: reading the spec: "+err.Error()+"\n")
 		return end, nil
