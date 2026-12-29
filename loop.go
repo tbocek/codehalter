@@ -589,9 +589,9 @@ func abandonCorrective(jobs []stoppedJob) string {
 	return fmt.Sprintf("You stopped %s before it finished, and each restart starts the work over from zero: none of them got a result.%s "+
 		"At %d stopped jobs this step ends and is planned again. Do one of these instead: "+
 		"let the next job finish (call `respond` saying you are waiting for it: that parks the step, and its exit code and output come to you); "+
-		"make the work small enough to finish within the 2-minute wait (fewer iterations, a smaller input); "+
+		"make the work small enough to finish within %s (fewer iterations, a smaller input); "+
 		"or stop running it and find the answer another way, by reading the code involved.",
-		describeStopped(jobs), out, abandonBailAt)
+		describeStopped(jobs), out, abandonBailAt, humanDuration(cmdHandoverWait.Milliseconds()))
 }
 
 // An execute subtask that only reads for this long is lost: in the logs, no
@@ -1479,7 +1479,7 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 
 		// Stopping its own jobs before they finish defeats the ladder above: every restart is
 		// a new command with a new job number, so nothing repeats. Seen live: a minimiser
-		// stopped at each 2-minute handover and started again with a new seed, 40 times.
+		// stopped at each handover and started again with a new seed, 40 times.
 		if len(abandoned) >= abandonBailAt {
 			return finish(fmt.Errorf("stopped %d of its own jobs before they finished (%s)", len(abandoned), describeStopped(abandoned)))
 		}

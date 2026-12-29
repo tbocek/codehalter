@@ -24,7 +24,7 @@ func (a *agent) discoverSandbox() {
 		"type": "function",
 		"function": map[string]any{
 			"name":        "run_command",
-			"description": "Run a shell command: builds, tests, installs, git. Read and search files with `read_file`, change them with `edit_file` and `write_file`, not the shell. Waits up to two minutes. Still running then, it goes on as a background job, and its exit code and last output arrive by themselves before your next step; if nothing else is left, call `respond` saying you wait. Over two minutes: `run_background`. Never ends (dev server, watcher): `run_server`. No trailing `&`. Output is capped keeping its START and END, so do not pipe to `head` or `tail`; use `grep` to filter for a match, not to trim length.",
+			"description": "Run a shell command: builds, tests, installs, git. Read and search files with `read_file`, change them with `edit_file` and `write_file`, not the shell. Waits up to 30 seconds. Still running then, it goes on as a background job, and its exit code and last output arrive by themselves before your next step; if nothing else is left, call `respond` saying you wait. Over two minutes: `run_background`. Never ends (dev server, watcher): `run_server`. No trailing `&`. Output is capped keeping its START and END, so do not pipe to `head` or `tail`; use `grep` to filter for a match, not to trim length.",
 			"parameters": map[string]any{
 				"type":     "object",
 				"required": []string{"command"},
@@ -244,8 +244,10 @@ func onlyReads(cmd string) bool {
 var cmdOutputCap = 64 * 1024
 
 // cmdHandoverWait is when run_command hands a still-running command to the
-// background; nothing is killed. A var so tests can shorten it.
-var cmdHandoverWait = 120 * time.Second
+// background; nothing is killed. 99 of 100 commands end within 30 seconds, and the longer
+// ones were mostly a program in an endless loop, stopped by the model as soon as it was told:
+// at two minutes each that took 4 to 8 of the 45 minutes a compressor had. A var so tests can shorten it.
+var cmdHandoverWait = 30 * time.Second
 
 // boundedCapture keeps the first quarter and the last three quarters; the byte
 // cuts may split a rune, which ToValidUTF8 drops.
