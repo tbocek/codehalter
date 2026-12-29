@@ -49,7 +49,7 @@ func (s *Session) completionCheckText(request string) string {
 	}
 	return completionCheckMark + ": every subtask passed and the turn is about to end. The user's request, word for word:\n\n" + quote + "\n\n" +
 		"Read it once more, and what the executor reported above.\n" +
-		"- Something the request asks for is not done, or the executor named work as not done, not completed or a next step: call `submit_plan` with the `subtasks` for exactly that, without redoing what is done, and with `request_quote`: the words of the request this work serves, copied exactly. codehalter checks that they are there.\n" +
+		"- Something the request asks for is not done, or the executor named work as not done, not completed or a next step: call `submit_plan` with the `subtasks` for exactly that, without redoing what is done, and with `request_quote`: the words of the request this work serves, copied exactly. codehalter checks that they are there. Name all that is missing now, in one plan: a round for each part costs far more than the part.\n" +
 		"- The request sets no end (\"keep improving\", \"as small as possible\"): it is fulfilled only when the last round of work brought no gain. Until then plan the next improvement, a different one than before.\n" +
 		"- The request is fulfilled: call `submit_plan` with no subtasks and `answer` set to \"done\".\n" +
 		"Plan nothing the request does not ask for: work with no words of the request behind it is not run."
@@ -694,14 +694,23 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 	sess.rt.mu.Unlock()
 
 	request := sess.lastUserText() // before planning adds its own user messages
-	a.sendPhase(ctx, sid, 0, false)
-	p, err := a.runPlanPhase(ctx, sid, "")
-	if err != nil {
-		return toolLoopResult{}, err
-	}
 	sess.rt.mu.Lock()
 	audit, verify := sess.rt.specAudit, sess.rt.specVerify
 	sess.rt.mu.Unlock()
+	// The first step gets the request itself and decides how big it is: it answers a question and
+	// makes a small change at once, and plans only work of several parts (its submit_plan is the plan).
+	// A planning pass before every request cost a small one more tokens than the work.
+	if a.llmConn() == nil {
+		return toolLoopResult{}, errNoLLM
+	}
+	p := &planResult{Subtasks: []subtask{{request: true}}}
+	if sess.specFence() != "" || audit || verify {
+		a.sendPhase(ctx, sid, 0, false)
+		var err error
+		if p, err = a.runPlanPhase(ctx, sid, ""); err != nil {
+			return toolLoopResult{}, err
+		}
+	}
 	if verify {
 		p.Subtasks = nil // it reports; a plan that survived the retry must not change anything
 	}
@@ -719,15 +728,9 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 		a.say(ctx, sid, p.answer+"\n\nℹ Answered directly, no code change to execute.\n")
 		return toolLoopResult{Text: p.answer}, nil
 	}
-	// Work of several steps with nothing that says whether it works: ask once.
-	if len(p.Subtasks) >= 2 && strings.TrimSpace(p.Check) == "" && sess.checkCommand() == "" && sess.specFence() == "" {
-		if again, err := a.runPlanPhase(ctx, sid, checkMissingText); err == nil && len(again.Subtasks) > 0 {
-			p = again
-		} else if ctx.Err() != nil {
-			return toolLoopResult{}, ctx.Err()
-		}
+	if !p.Subtasks[0].request {
+		a.renderPlan(ctx, sid, "Plan:", p.Subtasks)
 	}
-	a.renderPlan(ctx, sid, "Plan:", p.Subtasks)
 	plan := p
 	// takeCheck adopts the check a plan names; a later plan may replace it.
 	takeCheck := func(p *planResult) {
@@ -762,11 +765,16 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 				return lastResult, err
 			}
 			a.sendPhase(ctx, sid, 1, false)
-			a.say(ctx, sid, fmt.Sprintf("\n=== Task %d/%d: %s ===\n\n", i+1, len(plan.Subtasks), st.Description))
+			if !st.request {
+				a.say(ctx, sid, fmt.Sprintf("\n=== Task %d/%d: %s ===\n\n", i+1, len(plan.Subtasks), st.Description))
+			}
 
 			execFrom := sess.messageCount()
 			outcome := a.runExecutePhase(ctx, sid, st, i, len(plan.Subtasks))
 			lastResult = outcome.Result
+			if outcome.Cancelled != nil {
+				return lastResult, outcome.Cancelled
+			}
 			if changedProject(outcome.Result.ToolUses) {
 				changed, roundChanged = true, true
 				named = named || namesEditedFile(request, outcome.Result.ToolUses)
@@ -791,7 +799,25 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 				}
 			}
 			if outcome.Upsert != nil {
+				first := st.request
 				plan = outcome.Upsert
+				// Work of several steps with nothing that says whether it works: ask once.
+				if first && len(plan.Subtasks) >= 2 && strings.TrimSpace(plan.Check) == "" && sess.checkCommand() == "" {
+					a.sendPhase(ctx, sid, 0, false)
+					if again, err := a.runPlanPhase(ctx, sid, checkMissingText); err == nil && len(again.Subtasks) > 0 {
+						plan = again
+					} else if ctx.Err() != nil {
+						return lastResult, ctx.Err()
+					}
+				}
+				if first {
+					a.renderPlan(ctx, sid, "Plan:", plan.Subtasks)
+				} else if upserts++; upserts > maxUpserts {
+					a.say(ctx, sid, fmt.Sprintf("⚠ Plan revised %d times: stopping to avoid a re-plan loop.\n", upserts))
+					return lastResult, nil
+				} else {
+					a.renderPlan(ctx, sid, "\n📝 Plan updated, remaining:", plan.Subtasks)
+				}
 				takeCheck(plan)
 				upserted = true
 				break
@@ -808,12 +834,6 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 		}
 
 		if upserted {
-			upserts++
-			if upserts > maxUpserts {
-				a.say(ctx, sid, fmt.Sprintf("⚠ Plan revised %d times: stopping to avoid a re-plan loop.\n", upserts))
-				return lastResult, nil
-			}
-			a.renderPlan(ctx, sid, "\n📝 Plan updated, remaining:", plan.Subtasks)
 			continue
 		}
 
@@ -1096,13 +1116,13 @@ func (a *agent) systemPrompt(sid string) (string, error) {
 	}
 
 	// In the cached prefix, not re-sent per phase: each copy would stack in history.
-	if plan := a.loadPromptFile(sid, "PLAN.md"); plan != "" {
-		b.WriteString("\n\n")
-		b.WriteString(plan)
-	}
-	if exec := a.loadPromptFile(sid, "EXECUTE.md"); exec != "" {
-		b.WriteString("\n\n")
-		b.WriteString(exec)
+	// EXECUTE.md first: every request starts there. With PLAN.md first the model asked
+	// itself in 25 of 27 turns whether it was planning.
+	for _, f := range []string{"EXECUTE.md", "PLAN.md"} {
+		if text := a.loadPromptFile(sid, f); text != "" {
+			b.WriteString("\n\n")
+			b.WriteString(text)
+		}
 	}
 
 	return b.String(), nil

@@ -164,6 +164,10 @@ func TestSystemPromptCarriesPhaseGuidance(t *testing.T) {
 			t.Errorf("system prompt missing %q: phase guidance not carried in the prefix", want)
 		}
 	}
+	// Every request starts in the execution phase, so its guidance comes first.
+	if strings.Index(sp, "EXEC_SENTINEL") > strings.Index(sp, "PLAN_SENTINEL") {
+		t.Error("PLAN.md comes before EXECUTE.md in the system prompt")
+	}
 }
 
 // Pins project-root only, AGENTS.md first, trimmed, whitespace-only skipped.
@@ -1177,6 +1181,56 @@ func TestClosingTextIsJudgedByThePlanCheck(t *testing.T) {
 			}
 			if got := strings.Contains(string(b), "it FAILS"); got != (c.content == "bad\n") {
 				t.Errorf("sent back: %v", got)
+			}
+		})
+	}
+}
+
+// The first step gets the request itself: an answer or a small change needs no plan, and work of
+// several parts is planned by its submit_plan.
+func TestOrchestrateDecidesTheSizeFirst(t *testing.T) {
+	step := func(s *Session) (out []string) {
+		for _, m := range s.Messages {
+			if m.Role == "user" && (strings.HasPrefix(m.Content, "EXECUTION phase") || strings.HasPrefix(m.Content, "User chose")) {
+				out = append(out, firstLine(m.Content))
+			}
+		}
+		return out
+	}
+	first := "EXECUTION phase: the request above. Decide first how big it is."
+	for _, tc := range []struct {
+		name    string
+		replies []string
+		steps   []string
+		text    string
+	}{
+		{"a question is answered in one call", []string{sseToolCall("r", respondToolName, `{"message":"It is 42."}`)}, []string{first}, "It is 42."},
+		{"also when the answer comes as plain text", []string{sseText("It is 42.")}, []string{first}, "It is 42."},
+		{"a text that only announces is asked to go on", []string{sseText("Let me look:"), sseToolCall("r", respondToolName, `{"message":"It is 42."}`)}, []string{first}, "It is 42."},
+		{"also when the answer comes as a plan without work", []string{sseToolCall("p", submitPlanToolName, `{"answer":"It is 42."}`)}, []string{first}, "It is 42."},
+		{"a question back to the user", []string{sseToolCall("p", submitPlanToolName, `{"question":"Which one?"}`)}, []string{first}, "Which one?"},
+		{"with choices it is a card, and the step goes on with the answer", []string{sseToolCall("p", submitPlanToolName, `{"question":"Which one?","choices":["a","b"]}`),
+			sseToolCall("r", respondToolName, `{"message":"a it is"}`)}, []string{first, "User chose: a"}, "a it is"},
+		{"unattended, the choices end the turn as text", []string{sseToolCall("p", submitPlanToolName, `{"question":"Which one?","choices":["a","b"]}`)}, []string{first}, "Which one?\n- a\n- b"},
+		{"several parts are planned, then done one by one", []string{
+			sseToolCall("p", submitPlanToolName, `{"check":"true","subtasks":[{"description":"part one"},{"description":"part two"}]}`),
+			sseToolCall("r1", respondToolName, `{"message":"one"}`), sseToolCall("r2", respondToolName, `{"message":"two"}`)},
+			[]string{first, "EXECUTION phase: Task 1/2", "EXECUTION phase: Task 2/2"}, "two"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, s, mock := planPhaseAgent(t, tc.replies...)
+			answerFirstOption(t, a)
+			a.unattended = strings.HasPrefix(tc.name, "unattended")
+			s.AddUser("what is it")
+			res, err := a.orchestrate(context.Background(), s.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Text != tc.text || mock.callCount() != len(tc.replies) {
+				t.Errorf("text %q after %d calls, want %q after %d", res.Text, mock.callCount(), tc.text, len(tc.replies))
+			}
+			if got := step(s); !slices.Equal(got, tc.steps) {
+				t.Errorf("steps %q, want %q", got, tc.steps)
 			}
 		})
 	}

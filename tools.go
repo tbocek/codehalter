@@ -89,6 +89,10 @@ type phasePolicy struct {
 	// proseEnds: a reply without a tool call is a valid exit (the documenter).
 	// Otherwise it gets one contract nudge (see contractNudge).
 	proseEnds bool
+	// proseAnswers: a reply without a tool call is the answer, as good as `respond`, unless it
+	// ends in a colon and so announces more. Of 59 such replies to a request, 58 were the finished
+	// answer, and the nudge got it a second time.
+	proseAnswers bool
 	// moreSteps: later steps of the plan follow, so a check that has never passed may be waiting for them.
 	moreSteps bool
 }

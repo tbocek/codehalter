@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,6 +27,8 @@ import (
 type subtask struct {
 	Description string   `json:"description"`
 	Verify      []string `json:"verify,omitempty"`
+	// request: the user's request itself, before anything is planned (see orchestrate).
+	request bool
 }
 
 // Also accepts `verify` as one string, which planners send for a single check: the
@@ -225,12 +228,17 @@ func planFrom(res toolLoopResult) (*planResult, error) {
 // plan goes on as it is.
 const maxClarifications = 3
 
+// unclearQuestion stands in when choices come without a question.
+const unclearQuestion = "I'm not sure what you mean. Which of these?"
+
+var errNoLLM = errors.New("no [[llm]] in .codehalter/settings.toml")
+
 // Does not ask "Execute this plan?": the orchestrator does, after the whole list
 // is shown. errUserCancelled means the user aborted a clarification.
 func (a *agent) runPlanPhase(ctx context.Context, sid string, replanContext string) (*planResult, error) {
 	conn := a.llmConn()
 	if conn == nil {
-		return nil, fmt.Errorf("no [[llm]] in .codehalter/settings.toml")
+		return nil, errNoLLM
 	}
 	sess := a.getSession(sid)
 	if sess == nil {
@@ -348,34 +356,35 @@ func (a *agent) runPlanPhase(ctx context.Context, sid string, replanContext stri
 			a.say(ctx, sid, fmt.Sprintf("\n⚠ Still unclear after %d clarifications; going on with the planner's last plan.\n", maxClarifications))
 			return plan, nil
 		}
-		question := plan.Question
-		if question == "" {
-			question = "I'm not sure what you mean. Which of these?"
+		if err := a.clarify(ctx, sid, cmp.Or(plan.Question, unclearQuestion), plan.Choices); err != nil {
+			return nil, err
 		}
-		a.say(ctx, sid, question)
+	}
+}
 
-		tcId := a.StartToolCall(ctx, sid, "Clarification needed", "think", nil)
-		choice, askErr := a.askChoice(ctx, sid, tcId, question, plan.Choices)
-		a.CompleteToolCall(ctx, sid, tcId, []ToolCallContent{TextContent("User chose: " + choice)})
+// clarify puts a question with choices to the user as a card. The answer becomes a new user
+// message, never an edit: the model's stored reply is in the server's cache.
+func (a *agent) clarify(ctx context.Context, sid, question string, choices []string) error {
+	a.say(ctx, sid, question)
+	tcId := a.StartToolCall(ctx, sid, "Clarification needed", "think", nil)
+	choice, err := a.askChoice(ctx, sid, tcId, question, choices)
+	a.CompleteToolCall(ctx, sid, tcId, []ToolCallContent{TextContent("User chose: " + choice)})
 
-		// A new user message, never an edit: the planner's stored reply is in the server's cache.
-		note := "User chose: " + choice
-		switch {
-		case askErr != nil:
-			note = "Clarification cancelled."
-		case choice == "abort":
-			note = "User aborted on clarification."
-		}
+	note := "User chose: " + choice
+	switch {
+	case err != nil:
+		note = "Clarification cancelled."
+	case choice == "abort":
+		note, err = "User aborted on clarification.", errUserCancelled
+	}
+	if sess := a.getSession(sid); sess != nil {
 		sess.AddUser(note)
 		sess.saveOrLog()
-		if askErr != nil {
-			return nil, askErr
-		}
-		if choice == "abort" {
-			return nil, errUserCancelled
-		}
+	}
+	if err == nil {
 		a.say(ctx, sid, "Understood: "+choice+"\n")
 	}
+	return err
 }
 
 // Reason feeds the replan context and the Jaccard duplicate-failure check.
@@ -388,6 +397,8 @@ type subtaskOutcome struct {
 	OutOfCalls bool
 	// The executor's revision of the remaining plan; Success is false and Reason empty.
 	Upsert *planResult
+	// Cancelled ends the turn: the user aborted a question.
+	Cancelled error
 }
 
 // errToolLoopLimit ends a tool loop that used up its calls.
@@ -405,7 +416,11 @@ func (a *agent) runExecutePhase(ctx context.Context, sid string, st subtask, idx
 
 	// EXECUTE.md lives in the system prompt; repeating it would stack a copy per subtask.
 	var prompt strings.Builder
-	fmt.Fprintf(&prompt, "EXECUTION phase: Task %d/%d\n\n%s\n", idx+1, total, st.Description)
+	if st.request {
+		prompt.WriteString("EXECUTION phase: the request above. Decide first how big it is.\n")
+	} else {
+		fmt.Fprintf(&prompt, "EXECUTION phase: Task %d/%d\n\n%s\n", idx+1, total, st.Description)
+	}
 	if len(st.Verify) > 0 {
 		prompt.WriteString("\n## Verify recipe: run every entry via tools before calling respond\n\n")
 		for i, v := range st.Verify {
@@ -419,7 +434,7 @@ func (a *agent) runExecutePhase(ctx context.Context, sid string, st subtask, idx
 	}
 
 	// submit_plan revises the remaining plan in place (see subtaskOutcome.Upsert).
-	policy := phasePolicy{terminals: map[string]bool{respondToolName: true, submitPlanToolName: true}, moreSteps: idx+1 < total}
+	policy := phasePolicy{terminals: map[string]bool{respondToolName: true, submitPlanToolName: true}, moreSteps: idx+1 < total, proseAnswers: st.request}
 	// tool_choice=auto, not required: this phase ends only on a terminal tool, so prose is a slip the
 	// phase contract corrects, but a forced call is decided before the model has weighed what it was
 	// just told. Halogen starts the call for the model under "required", and the name that comes out is
@@ -429,6 +444,18 @@ func (a *agent) runExecutePhase(ctx context.Context, sid string, st subtask, idx
 	// made 0 read_file calls in 12 runs, and edit loops of 90 to 299 calls, under required.
 	conn := a.llmConn().withBody("tool_choice", "auto")
 	res, err := a.runToolLoop(ctx, sid, conn, policy, "execute", true, executeFailCap)
+	// Of the request itself, a question with choices goes to the user as a card, and the step goes on.
+	// With nobody there it ends the turn below, as text: nothing is done yet that a guess would save.
+	for asked := 0; st.request && !a.unattended && err == nil && res.Terminal == submitPlanToolName && asked < maxClarifications; asked++ {
+		up, perr := planFrom(res)
+		if perr != nil || up.Clear || len(up.Choices) == 0 {
+			break
+		}
+		if cerr := a.clarify(ctx, sid, cmp.Or(strings.TrimSpace(up.Question), unclearQuestion), up.Choices); cerr != nil {
+			return subtaskOutcome{Result: res, Cancelled: cerr}
+		}
+		res, err = a.runToolLoop(ctx, sid, conn, policy, "execute", true, executeFailCap)
+	}
 
 	out := subtaskOutcome{Result: res}
 	if err != nil {
@@ -441,6 +468,17 @@ func (a *agent) runExecutePhase(ctx context.Context, sid string, st subtask, idx
 		if err := json.Unmarshal([]byte(unwrapPlan(trimJSON(res.Text))), &up); err == nil && len(up.Subtasks) > 0 {
 			out.Upsert = &up
 			return out
+		}
+		// Of the request itself, a plan without work is an answer or a question to the user.
+		if up, err := planFrom(res); st.request && err == nil {
+			if text := cmp.Or(strings.TrimSpace(up.Question), up.answer); text != "" {
+				for _, c := range up.Choices {
+					text += "\n- " + c
+				}
+				a.say(ctx, sid, text+"\n")
+				out.Result.Text, out.Success = text, true
+				return out
+			}
 		}
 		out.Reason = "executor called submit_plan with no usable subtasks"
 		return out
@@ -1258,8 +1296,11 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 		}
 
 		// A closing text is as good as `respond` when the plan's check decides whether the step
-		// is done. Otherwise prose ends the loop where the phase allows it, or gets one nudge.
-		prose := len(calls) == 0 && phase == "execute" && strings.TrimSpace(text) != "" && sess != nil && sess.checkCommand() != ""
+		// is done, or the policy says so. Otherwise prose ends the loop where the phase allows
+		// it, or gets one nudge.
+		closing := strings.TrimSpace(text)
+		prose := len(calls) == 0 && phase == "execute" && closing != "" && sess != nil &&
+			(sess.checkCommand() != "" || policy.proseAnswers && !strings.HasSuffix(closing, ":"))
 		if len(calls) == 0 && !prose {
 			empty := strings.TrimSpace(text) == ""
 			if policy.proseEnds || len(policy.terminals) == 0 || nudged {

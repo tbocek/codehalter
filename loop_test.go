@@ -1720,7 +1720,9 @@ func TestOrchestrateIgnoresRedoOutsideTheAudit(t *testing.T) {
 	redo := `{"clear":true,"report_only":false,"redo":["F0.9"]}`
 	a, s, _ := planPhaseAgent(t,
 		sseToolCall("p1", submitPlanToolName, redo),
-		sseToolCall("p2", submitPlanToolName, redo))
+		sseToolCall("p2", submitPlanToolName, redo),
+		sseToolCall("p3", submitPlanToolName, `{"answer":"cannot"}`),
+		sseToolCall("p4", submitPlanToolName, `{"answer":"same"}`))
 	s.AddUser("make it work")
 	if _, err := a.orchestrate(context.Background(), s.ID); err != nil {
 		t.Fatal(err)
