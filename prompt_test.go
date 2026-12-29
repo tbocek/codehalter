@@ -895,6 +895,18 @@ func TestCompletionCheckRunsWhatIsMissing(t *testing.T) {
 	}
 }
 
+func TestSaysDone(t *testing.T) {
+	for answer, want := range map[string]bool{
+		"done": true, "Done.": true, "\"done\"": true, "done: all parts work": true,
+		"done\n\nI tried an empty file as well.": true,
+		"":                                       false, "donee": false, "not done": false, "Let me look first": false,
+	} {
+		if got := saysDone(answer); got != want {
+			t.Errorf("saysDone(%q) = %v, want %v", answer, got, want)
+		}
+	}
+}
+
 // No count ends the asking. What ends it: the planner names the work an earlier check
 // already named, names work with no words of the request behind it, or the last round
 // of remaining work changed no file.

@@ -38,6 +38,10 @@ const completionCheckMark = "COMPLETION CHECK"
 // The first check quotes the request and its rules in full, and so does one after a compaction
 // took them out of the history. Later ones point there: in a turn of 26 rounds the copies were
 // a third of the context.
+//
+// It asks for a try of its own because the executor's tests share the executor's mistake:
+// asked only to read the request again, the planner said "done" over 12 of 17 unfinished
+// results, and over none with this wording. "Name the proof for each part" reran the known tests.
 func (s *Session) completionCheckText(request string) string {
 	quote := "<request>\n" + request + "\n</request>"
 	s.mu.Lock()
@@ -48,10 +52,10 @@ func (s *Session) completionCheckText(request string) string {
 		}
 	}
 	return completionCheckMark + ": every subtask passed and the turn is about to end. The user's request, word for word:\n\n" + quote + "\n\n" +
-		"Read it once more, and what the executor reported above.\n" +
+		"Read it once more. Before you decide, use the result once yourself with `run_command`, the way the user will, on something no test or earlier command has tried: the case most likely to be wrong. What the executor says is no proof.\n" +
 		"- Something the request asks for is not done, or the executor named work as not done, not completed or a next step: call `submit_plan` with the `subtasks` for exactly that, without redoing what is done, and with `request_quote`: the words of the request this work serves, copied exactly. codehalter checks that they are there. Name all that is missing now, in one plan: a round for each part costs far more than the part.\n" +
 		"- The request sets no end (\"keep improving\", \"as small as possible\"): it is fulfilled only when the last round of work brought no gain. Until then plan the next improvement, a different one than before.\n" +
-		"- The request is fulfilled: call `submit_plan` with no subtasks and `answer` set to \"done\".\n" +
+		"- The request is fulfilled, and your own try shows it: call `submit_plan` with no subtasks and `answer` set to \"done\".\n" +
 		"Plan nothing the request does not ask for: work with no words of the request behind it is not run."
 }
 
@@ -66,7 +70,8 @@ const checkMissingText = "[codehalter] Your plan has several subtasks and no `ch
 // saysDone reads the check's verdict: "done", whatever the case, quotes or full stop.
 func saysDone(answer string) bool {
 	a := strings.ToLower(strings.Trim(strings.TrimSpace(answer), "\"'`.! "))
-	return a == "done" || strings.HasPrefix(a, "done ") || strings.HasPrefix(a, "done.") || strings.HasPrefix(a, "done:") || strings.HasPrefix(a, "done,")
+	rest, ok := strings.CutPrefix(a, "done")
+	return ok && (rest == "" || strings.ContainsRune(" .:,\n", rune(rest[0])))
 }
 
 // quoteInRequest compares by words and without case, as findSpecQuote does. Fewer than
