@@ -1044,6 +1044,39 @@ func TestToolLoopParksOnRespondWhileJobRuns(t *testing.T) {
 	}
 }
 
+// The completion check started the suite, got it handed over, and said "done" a second later.
+// Its verdict waits for the job; a plan with work does not.
+func TestAVerdictWaitsForItsJob(t *testing.T) {
+	oldWait, oldPoll := cmdHandoverWait, parkPoll
+	cmdHandoverWait, parkPoll = 100*time.Millisecond, 20*time.Millisecond
+	defer func() { cmdHandoverWait, parkPoll = oldWait, oldPoll }()
+	for _, tc := range []struct {
+		first string
+		calls int
+	}{
+		{`{"answer":"done"}`, 3},
+		{`{"subtasks":[{"description":"fix the red test"}]}`, 2},
+	} {
+		h := newTerminalHarness(t)
+		mock := newMockLLM(t,
+			sseToolCall("c1", "run_command", `{"command":"sleep 1; echo suite-red; exit 1"}`),
+			sseToolCall("c2", submitPlanToolName, tc.first),
+			sseToolCall("c3", submitPlanToolName, `{"subtasks":[{"description":"fix the red test"}]}`),
+		)
+		h.agent.tools.add(Tool{Def: map[string]any{"type": "function", "function": map[string]any{"name": "run_command", "parameters": map[string]any{"type": "object"}}}, Execute: runCmdExecute})
+		res, err := h.agent.runToolLoopSeeded(context.Background(), h.sess.ID, mock.conn(),
+			[]llmMessage{{Role: "user", Content: completionCheckMark}}, phasePolicy{terminals: map[string]bool{submitPlanToolName: true}}, "plan", true, 0)
+		if err != nil || !strings.Contains(res.Text, "fix the red test") || mock.callCount() != tc.calls {
+			t.Errorf("%s: %d calls, text %q, err %v; want %d calls and the plan", tc.first, mock.callCount(), res.Text, err, tc.calls)
+		}
+		if tc.calls == 3 && mock.callCount() == 3 && !strings.Contains(fmt.Sprint(mock.request(2)["messages"]), "suite-red") {
+			t.Error("the job's result did not reach the model")
+		}
+		h.agent.shutdownBackground()
+		mock.Close()
+	}
+}
+
 // A job in an endless loop never reports: the parked step asks the model after a
 // while, which is told how to stop the job, instead of waiting for good.
 func TestParkedStepAsksTheModelWhenNothingReports(t *testing.T) {

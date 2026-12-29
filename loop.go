@@ -1431,9 +1431,16 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 			// A respond while this loop's background job still runs parks the turn until
 			// the job's note resumes it. Input that came in during the call (a job's exit,
 			// the user's text) goes in first: the respond was written without it.
-			if terminalName == respondToolName {
+			// A plan without work is as final: the completion check said "done" while the suite
+			// it had started still ran.
+			final := terminalName == respondToolName
+			if terminalName == submitPlanToolName {
+				p, err := planFrom(toolLoopResult{Text: terminalMessage, Terminal: terminalName})
+				final = err == nil && len(p.Subtasks) == 0
+			}
+			if final {
 				if a.parkableJobs(sid, loopStart) != "" || loopSess != nil && loopSess.hasPending() {
-					if streams.text != nil && terminalMessage != "" && !prose {
+					if streams.text != nil && terminalMessage != "" && !prose && terminalName == respondToolName {
 						streams.text(terminalMessage)
 						streams.flush()
 					}
