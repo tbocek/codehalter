@@ -863,6 +863,12 @@ func probeViaModels(ctx context.Context, conn *LLMConnection) probeResult {
 			Status struct {
 				Args []string `json:"args"`
 			} `json:"status"`
+			// llama-swap answers to these names too, but lists the model once, under its id.
+			Meta struct {
+				Swap struct {
+					Aliases []string `json:"aliases"`
+				} `json:"llamaswap"`
+			} `json:"meta"`
 		} `json:"data"`
 	}
 	if !probeGetJSON(ctx, conn, "/v1/models", "probeViaModels", &models) {
@@ -871,7 +877,7 @@ func probeViaModels(ctx context.Context, conn *LLMConnection) probeResult {
 	r := probeResult{Reachable: true, ModelKnown: true}
 	for _, m := range models.Data {
 		r.AvailableModels = append(r.AvailableModels, m.ID)
-		if m.ID != conn.Model {
+		if m.ID != conn.Model && !slices.Contains(m.Meta.Swap.Aliases, conn.Model) {
 			continue
 		}
 		r.ModelLoaded = true

@@ -351,6 +351,34 @@ func TestRenderLLMStatusWarnsModelNotInList(t *testing.T) {
 	}
 }
 
+// llama-swap lists a model once and its other names under meta.llamaswap.aliases: a config
+// with such a name works, and was told that its model isn't in the list.
+func TestProbeKnowsAModelByItsAlias(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/v1/models") {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[
+			{"id":"whisper","meta":{"llamaswap":{"aliases":["asr"],"type":"model"}}},
+			{"id":"main","meta":{"llamaswap":{"aliases":["big-model","my-model"]}},"status":{"args":["-c","32768"]}},
+			{"id":"bare","meta":null}]}`))
+	}))
+	defer ts.Close()
+	for model, want := range map[string]probeResult{
+		"my-model": {ModelLoaded: true, ContextSize: 32768},
+		"main":     {ModelLoaded: true, ContextSize: 32768},
+		"asr":      {ModelLoaded: true},
+		"other":    {},
+	} {
+		got := probeViaModels(context.Background(), &LLMConnection{Server: ts.URL, Model: model})
+		if !got.ModelKnown || got.ModelLoaded != want.ModelLoaded || got.ContextSize != want.ContextSize {
+			t.Errorf("%s: known %v, loaded %v, context %d; want loaded %v, context %d", model, got.ModelKnown, got.ModelLoaded, got.ContextSize, want.ModelLoaded, want.ContextSize)
+		}
+	}
+}
+
 func TestProbeAllLLMsExplicitFalseHonoured(t *testing.T) {
 	// llama-swap-style status.args with --mmproj: the probe alone would detect vision.
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
