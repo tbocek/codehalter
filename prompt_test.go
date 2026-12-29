@@ -1216,6 +1216,10 @@ func TestOrchestrateDecidesTheSizeFirst(t *testing.T) {
 			sseToolCall("p", submitPlanToolName, `{"check":"true","subtasks":[{"description":"part one"},{"description":"part two"}]}`),
 			sseToolCall("r1", respondToolName, `{"message":"one"}`), sseToolCall("r2", respondToolName, `{"message":"two"}`)},
 			[]string{first, "EXECUTION phase: Task 1/2", "EXECUTION phase: Task 2/2"}, "two"},
+		{"a part that ends as a plan without work is done, not failed", []string{
+			sseToolCall("p", submitPlanToolName, `{"check":"true","subtasks":[{"description":"part one"},{"description":"part two"}]}`),
+			sseToolCall("r1", submitPlanToolName, `{"answer":"done","request_quote":"what is it"}`), sseToolCall("r2", respondToolName, `{"message":"two"}`)},
+			[]string{first, "EXECUTION phase: Task 1/2", "EXECUTION phase: Task 2/2"}, "two"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, s, mock := planPhaseAgent(t, tc.replies...)

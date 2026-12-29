@@ -1404,6 +1404,12 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 			if policy.terminals[tc.Function.Name] && terminalName == "" {
 				terminalName, terminalMessage = tc.Function.Name, tu.Output
 				terminalFailed = parseArgs(tc.Function.Arguments).flag("failed")
+				// After many completion checks a step ends in their words, `submit_plan` with only
+				// `answer` "done". That is `respond`; as a plan without work it failed a finished step.
+				if p, err := planFrom(toolLoopResult{Text: terminalMessage, Terminal: terminalName}); phase == "execute" &&
+					terminalName == submitPlanToolName && err == nil && p.Clear && len(p.Subtasks) == 0 && p.answer != "" {
+					terminalName, terminalMessage = respondToolName, p.answer
+				}
 			}
 			messages = append(messages, llmMessage{
 				Role:       "tool",
