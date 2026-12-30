@@ -879,10 +879,11 @@ var (
 // specLint runs the linter and keeps what it reports in the lines this round
 // wrote: the code before the round is not the round's to fix. missing is why the
 // linter did not run (not installed), which is no reason to fail a round.
-func specLint(ctx context.Context, outAbs, cmd string, ch specChanges) (findings []string, missing string) {
+func specLint(ctx context.Context, root, outAbs, cmd string, ch specChanges) (findings []string, missing string) {
 	tctx, cancel := context.WithTimeout(ctx, specTestTimeout)
 	defer cancel()
-	c := exec.CommandContext(tctx, specShell(), "-lc", oomVictim+"\n"+cmd)
+	argv := confined(root, specShell(), "-lc", oomVictim+"\n"+cmd)
+	c := exec.CommandContext(tctx, argv[0], argv[1:]...)
 	c.Dir = outAbs
 	raw, err := c.CombinedOutput()
 	out := string(raw)

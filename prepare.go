@@ -636,7 +636,11 @@ func (a *agent) notifyCapabilities(ctx context.Context, sess *Session, sid strin
 		b.WriteString("🟡 Firefox: not found, web_search/web_read disabled. Install firefox or set FIREFOX_PATH.\n\n")
 	}
 	// Only reachable inside a container (ensureDevcontainer), where run_command is always registered.
-	b.WriteString("✅ run_command: available (builds, tests, probes and test installs)\n\n")
+	if canConfine() {
+		b.WriteString("✅ run_command: available; commands change files only in the project and /tmp, installs go through the package manager\n\n")
+	} else {
+		b.WriteString("⚠ run_command: available, but this kernel has no Landlock: only the model's instructions keep its commands to the project and /tmp\n\n")
+	}
 
 	if len(sess.knownStacks) > 0 {
 		fmt.Fprintf(&b, "Stacks: %s", strings.Join(sess.knownStacks, ", "))

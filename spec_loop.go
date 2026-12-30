@@ -1778,7 +1778,7 @@ func (r *specRun) gates(ctx context.Context, w specWork, ch specChanges, res *sp
 	res.Oversize, res.Oversized = specOversize(r.outAbs, r.cfg, ch)
 	if cmd := r.lintCmd(); cmd != "" && res.TestsPass {
 		r.say(ctx, fmt.Sprintf("🔎 linting: `%s` in `%s/`\n", cmd, r.cfg.OutDir))
-		findings, missing := specLint(ctx, r.outAbs, cmd, ch)
+		findings, missing := specLint(ctx, r.sess.Cwd, r.outAbs, cmd, ch)
 		if missing != "" && r.lintMissing == "" {
 			r.say(ctx, fmt.Sprintf("⚠ /spec: `%s` does not run here (%s); the next round installs it. `lint_cmd` in .codehalter/spec.toml sets another linter, `lint_cmd = \"off\"` none.\n", cmd, missing))
 		}
@@ -1952,7 +1952,12 @@ func (a *agent) runCheckCommand(ctx context.Context, sid, dir, title, cmd string
 	// Xvfb running for hours, and the next start stops what such a pid file names. The file's
 	// name as $0 identifies the shell; the trailing exit keeps it from exec'ing that name away.
 	pidPath := filepath.Join(os.TempDir(), fmt.Sprintf("codehalter-%d-job-0.pid", os.Getpid()))
-	c := exec.CommandContext(tctx, specShell(), "-lc", oomVictim+"\n"+cmd+"\nexit $?", filepath.Base(pidPath))
+	root := dir
+	if sess := a.getSession(sid); sess != nil {
+		root = sess.Cwd
+	}
+	argv := confined(root, specShell(), "-lc", oomVictim+"\n"+cmd+"\nexit $?", filepath.Base(pidPath))
+	c := exec.CommandContext(tctx, argv[0], argv[1:]...)
 	c.Dir = dir
 	if len(env) > 0 {
 		c.Env = append(os.Environ(), env...)

@@ -67,6 +67,7 @@ func StartBrowser(ctx context.Context, initialURL string) (*Browser, error) {
 		fmt.Sprintf("--remote-debugging-port=%d", port),
 		"about:blank",
 	)
+	cmd.Env = firefoxEnv(profileDir)
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 

@@ -30,7 +30,7 @@ func TestScreenshotRejectsBadPaths(t *testing.T) {
 		want string
 	}{
 		{"no path", `{}`, "missing `path`"},
-		{"escapes the project", `{"path":"../../etc/passwd"}`, "outside project directory"},
+		{"escapes the project", `{"path":"../../../../../../etc/passwd"}`, "outside project directory"},
 		{"not a file", `{"path":"."}`, "not a readable file"},
 		{"missing file", `{"path":"nope.html"}`, "not a readable file"},
 	}

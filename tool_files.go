@@ -233,7 +233,7 @@ var fileTools = []Tool{
 		if msg, failed := a.commitWrite(ctx, sid, tcId, path, oldContent, newContent, drift); msg != "" {
 			return msg, failed
 		}
-		return "file written successfully" + rewriteNote(oldContent, newContent) + drift, false
+		return a.writtenNote(sid, path) + rewriteNote(oldContent, newContent) + drift, false
 	}},
 
 	{Def: define("edit_file",
@@ -332,9 +332,9 @@ var fileTools = []Tool{
 			return msg, failed
 		}
 		if len(edits) == 1 {
-			return "file written successfully" + notes[0] + drift, false
+			return a.writtenNote(sid, path) + notes[0] + drift, false
 		}
-		return fmt.Sprintf("file written successfully: all %d edits applied in order%s", len(edits), strings.Join(notes, "")) + drift, false
+		return a.writtenNote(sid, path) + fmt.Sprintf(": all %d edits applied in order%s", len(edits), strings.Join(notes, "")) + drift, false
 	}},
 }
 
@@ -637,7 +637,7 @@ func fsRead(a *agent, ctx context.Context, sid string, path string) (string, err
 	var resp struct {
 		Content string `json:"content"`
 	}
-	if !a.clientCan("read") {
+	if !a.clientCan("read") || a.scratch(sid, path) {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return "", err
@@ -658,9 +658,23 @@ func fsRead(a *agent, ctx context.Context, sid string, path string) (string, err
 	return resp.Content, nil
 }
 
+// scratch: the file lies in /tmp and not in the project, where an editor refuses to open it.
+func (a *agent) scratch(sid, path string) bool {
+	sess := a.getSession(sid)
+	return sess != nil && !realInside(path, sess.Cwd) && inTmp(path)
+}
+
+// writtenNote: wroteFile reads its first word, and a file in /tmp is no change to the project.
+func (a *agent) writtenNote(sid, path string) string {
+	if a.scratch(sid, path) {
+		return "scratch file written successfully"
+	}
+	return "file written successfully"
+}
+
 func fsWrite(a *agent, ctx context.Context, sid string, path, content string) error {
 	var err error
-	if !a.clientCan("write") {
+	if !a.clientCan("write") || a.scratch(sid, path) {
 		if err = os.MkdirAll(filepath.Dir(path), 0o755); err == nil {
 			err = os.WriteFile(path, []byte(content), 0644)
 		}

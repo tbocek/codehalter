@@ -171,9 +171,9 @@ func TestResolvePath(t *testing.T) {
 		{name: "dot", in: ".", want: cwd},
 		{name: "empty", in: "", want: cwd},
 		{name: "absolute inside cwd", in: filepath.Join(cwd, "x.go"), want: filepath.Join(cwd, "x.go")},
-		{name: "escape via dotdot", in: "../../../etc/passwd", wantErr: true},
+		{name: "escape via dotdot", in: strings.Repeat("../", 20) + "etc/passwd", wantErr: true},
 		{name: "absolute outside cwd", in: "/etc/passwd", wantErr: true},
-		{name: "trailing dotdot escape", in: "sub/../../escaped", wantErr: true},
+		{name: "trailing dotdot escape", in: "sub/" + strings.Repeat("../", 20) + "escaped", wantErr: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

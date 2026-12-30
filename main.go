@@ -132,6 +132,8 @@ func main() {
 			os.Exit(0)
 		case "--cli":
 			os.Exit(runCLI(os.Args[2:]))
+		case confineArg:
+			os.Exit(runConfined(os.Args[2:]))
 		}
 	}
 

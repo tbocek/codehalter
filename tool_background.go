@@ -133,6 +133,9 @@ func (a *agent) launchJob(ctx context.Context, sid, rawArgs string, kind jobKind
 	if dup := a.jobDoingTheSame(sid, cmdStr, redirectTargets(cmdStr, sess.Cwd)); dup != "" {
 		return nil, "refused: " + dup + " " + dontWait
 	}
+	if refusal := sudoRefusal(cmdStr); refusal != "" {
+		return nil, refusal
+	}
 	tcId := a.StartToolCall(ctx, sid, jobVerb[kind]+": "+cmdStr, "execute", nil)
 
 	a.bgMu.Lock()
@@ -155,13 +158,19 @@ func (a *agent) launchJob(ctx context.Context, sid, rawArgs string, kind jobKind
 	// are swept on every exit, by group and by session (timeout moves its command out
 	// of the group; an xvfb-run suite left its Xvfb behind); tee then writes out the rest,
 	// for two seconds at most, since a daemon in a session of its own may still hold it.
-	quoted := "'" + strings.ReplaceAll(cmdStr, "'", `'\''`) + "'"
+	argv := []string{"bash", "-c", cmdStr}
+	if !installsOnly(cmdStr) {
+		argv = confined(sess.Cwd, argv...)
+	}
+	for i := range argv {
+		argv[i] = shellQuote(argv[i])
+	}
 	script := fmt.Sprintf(`echo $$ > %s
 %s
 trap 'trap - TERM INT HUP; sweep TERM; exit 143' TERM INT HUP
 exec 3> >(trap '' TERM INT HUP; exec tee %s)
 tee=$!
-( %s exec bash -c %s ) >&3 2>&1 3>&- &
+( %s exec %s ) >&3 2>&1 3>&- &
 cmd=$!
 exec 3>&-
 wait $cmd
@@ -173,7 +182,7 @@ if sweep TERM; then
 fi
 for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 $tee 2>/dev/null || break; sleep 0.2; done
 exit $rc`,
-		job.pidPath, jobSweepFn, job.logPath, oomVictim, quoted)
+		job.pidPath, jobSweepFn, job.logPath, oomVictim, strings.Join(argv, " "))
 	tid, err := a.terminalCreate(ctx, sid, "bash", []string{"-c", script}, sess.Cwd)
 	if err != nil {
 		a.FailToolCall(ctx, sid, tcId, err.Error())

@@ -20,6 +20,14 @@ import (
 	"time"
 )
 
+// The commands a test starts go through this binary, as they go through codehalter (confine.go).
+func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == confineArg {
+		os.Exit(runConfined(os.Args[2:]))
+	}
+	os.Exit(m.Run())
+}
+
 func ptr[T any](v T) *T { return &v }
 
 // One second apart: a healthy tool-loop cadence, never read as an idle eviction.

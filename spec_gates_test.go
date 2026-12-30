@@ -221,7 +221,7 @@ func TestSpecLint(t *testing.T) {
 	out := t.TempDir()
 	ch := specChanges{added: map[string][]int{"src/a.rs": {3}, "b.go": {9}}, ok: true}
 	cmd := `printf 'warning: unused variable x\n  --> src/a.rs:3:9\nwarning: old\n  --> src/a.rs:40:1\n./b.go:9:2: printf format %%d has arg of wrong type\n'; exit 1`
-	findings, missing := specLint(t.Context(), out, cmd, ch)
+	findings, missing := specLint(t.Context(), out, out, cmd, ch)
 	if missing != "" || len(findings) != 2 {
 		t.Fatalf("missing=%q findings=%q, want the two in written lines", missing, findings)
 	}
@@ -231,7 +231,7 @@ func TestSpecLint(t *testing.T) {
 	// eslint's default format and tsc's.
 	ch.added["web/a.ts"] = []int{4, 7}
 	eslint := `printf '\n%s/web/a.ts\n  4:3  error  Unexpected any  no-explicit-any\n  9:1  warning  old  no-console\n\nweb/a.ts(7,2): error TS2322: bad type\n'`
-	findings, _ = specLint(t.Context(), out, fmt.Sprintf(eslint, out), ch)
+	findings, _ = specLint(t.Context(), out, out, fmt.Sprintf(eslint, out), ch)
 	if len(findings) != 2 || !strings.Contains(findings[0], "web/a.ts:4: 4:3  error  Unexpected any") || !strings.Contains(findings[1], "TS2322") {
 		t.Errorf("eslint and tsc findings = %q", findings)
 	}
@@ -240,11 +240,11 @@ func TestSpecLint(t *testing.T) {
 	ch.added["lib/cart.ts"] = []int{2, 4}
 	ch.added["app/(shop)/cart/page.tsx"] = []int{2}
 	groups := `printf '%s/lib/cart.ts\n  9:1  error  x  r\n\n%s/app/(shop)/cart/page.tsx\n  2:7  error  Unexpected any  no-explicit-any\n\n%s/README.md\n  4:1  error  y  r\n'`
-	findings, _ = specLint(t.Context(), out, fmt.Sprintf(groups, out, out, out), ch)
+	findings, _ = specLint(t.Context(), out, out, fmt.Sprintf(groups, out, out, out), ch)
 	if len(findings) != 1 || !strings.Contains(findings[0], "app/(shop)/cart/page.tsx:2") {
 		t.Errorf("route-group findings = %q, want only page.tsx:2", findings)
 	}
-	if _, missing := specLint(t.Context(), out, "no-such-linter-xyz --check", ch); !strings.Contains(missing, "no-such-linter-xyz") {
+	if _, missing := specLint(t.Context(), out, out, "no-such-linter-xyz --check", ch); !strings.Contains(missing, "no-such-linter-xyz") {
 		t.Errorf("a missing linter: missing=%q, want the shell's own line naming it", missing)
 	}
 }
@@ -299,7 +299,7 @@ func TestSpecRoundChangesSeesMovedLines(t *testing.T) {
 	}
 
 	lint := "warning: use of deprecated struct `gtk4::FileChooserNative`\n  --> src/cut_svg.rs:2:19\nwarning: unused variable: `fresh`\n  --> src/cut_svg.rs:3:9\n"
-	findings, _ := specLint(t.Context(), filepath.Join(cwd, "out"), "printf '"+strings.ReplaceAll(lint, "`", "")+"'", ch)
+	findings, _ := specLint(t.Context(), cwd, filepath.Join(cwd, "out"), "printf '"+strings.ReplaceAll(lint, "`", "")+"'", ch)
 	if len(findings) != 1 || !strings.Contains(findings[0], "cut_svg.rs:3") {
 		t.Errorf("findings = %v, want only the new line's", findings)
 	}

@@ -125,7 +125,8 @@ func probeParses(path, content string) syntaxVerdict {
 func runFilter(argv []string, src, dir string) formatResult {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	full := confined(dir, argv...)
+	cmd := exec.CommandContext(ctx, full[0], full[1:]...)
 	cmd.Dir = dir
 	cmd.Stdin = strings.NewReader(src)
 	var out, errOut bytes.Buffer

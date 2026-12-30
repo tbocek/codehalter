@@ -43,7 +43,10 @@ func (a *agent) resolvePath(sid string, path string) (string, error) {
 		}
 	}
 	if !inside(final) {
-		return "", fmt.Errorf("path %q is outside project directory", path)
+		if inTmp(final) {
+			return final, nil
+		}
+		return "", fmt.Errorf("path %q is outside project directory and /tmp", path)
 	}
 	// inside() is a string-prefix test, which an in-tree symlink to an
 	// out-of-tree target would defeat.

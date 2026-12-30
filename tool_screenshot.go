@@ -54,7 +54,7 @@ var screenshotTool = Tool{
 	Def: define("screenshot",
 		"Render a local HTML, SVG or image file with headless Firefox and look at it. Check each rendering you changed (CSS, template, page) this way instead of asking the user. With `selector` it also measures: position and size in px of every match, and the gap to the match before it.",
 		[]string{"path"}, map[string]any{
-			"path":     prop("string", "The BUILT file the user sees, inside the project, no URL."),
+			"path":     prop("string", "The BUILT file the user sees, in the project or /tmp, no URL."),
 			"selector": prop("string", "CSS selector, a list too: `.video, .caption`. The first match is put at the top, every match is measured."),
 			"region":   listProp(prop("integer", ""), "Only for a picture file: [x, y, width, height] in its own pixels, returned enlarged."),
 			"width":    prop("integer", fmt.Sprintf("Viewport in px, default %d, max %d.", screenshotDefaultWidth, screenshotMaxWidth)),
@@ -141,7 +141,7 @@ func screenshotTarget(a *agent, sid string, args toolArgs) (rel, abs, bin, bad s
 		return "", "", "", "screenshot: " + err.Error()
 	}
 	if info, err := os.Stat(abs); err != nil || info.IsDir() {
-		return "", "", "", fmt.Sprintf("screenshot: %s is not a readable file. Only files inside the project can be rendered; there is no URL mode.", rel)
+		return "", "", "", fmt.Sprintf("screenshot: %s is not a readable file. Only files inside the project or /tmp can be rendered; there is no URL mode.", rel)
 	}
 	switch strings.ToLower(filepath.Ext(abs)) {
 	case ".png", ".jpg", ".jpeg":
@@ -217,8 +217,7 @@ func renderPage(ctx context.Context, bin, page, selector string, width, height i
 		"--window-size", fmt.Sprintf("%d,%d", width, height),
 		"--screenshot", shot,
 		"file://"+target)
-	// HOME in the temp dir, so a first run cannot scatter ~/.mozilla state.
-	cmd.Env = append(os.Environ(), "HOME="+tmp, "MOZ_HEADLESS=1")
+	cmd.Env = append(firefoxEnv(tmp), "MOZ_HEADLESS=1")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return nil, "", fmt.Errorf("firefox failed: %v (%s)", err, truncate(strings.TrimSpace(string(out)), 300))
 	}
@@ -252,6 +251,12 @@ type pageReport struct {
 		B    float64 `json:"b"`
 		Off  bool    `json:"off"` // display:none, or inside one
 	} `json:"boxes"`
+}
+
+// firefoxEnv gives a Firefox of codehalter's own a home in its temp dir: beside its profile it
+// writes crash and profile files to the user's.
+func firefoxEnv(tmp string) []string {
+	return append(os.Environ(), "HOME="+tmp, "XDG_CONFIG_HOME="+tmp, "XDG_CACHE_HOME="+tmp)
 }
 
 // selectorNote says where the matches are, as numbers: without them every run on a layout

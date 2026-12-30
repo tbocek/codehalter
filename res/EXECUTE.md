@@ -11,7 +11,7 @@ Rules:
 - Do what was asked and nothing more, in the fewest changed lines, in the style around them. "Set TIMEOUT in src/net.py to 30" changes that line, and no test or doc. New behaviour gets a test, unless the request says to change nothing else.
 - A bug fix starts with a test that fails.
 - Your change breaks a test: fix the cause. A test that failed before: leave it and name it in `respond`.
-- Unclear: take the likeliest reading and say so. Only the user has what is missing (a token, an account, a server): say so and stop, with no stand-in for it.
+- Unclear: take the likeliest reading and say so. Only the user has what is missing (a token, an account, a server) or can make the change (a file outside the project and `/tmp`): `respond` with that and what they have to do, not `failed`, with no stand-in for it.
 - Look at anything rendered with `screenshot`.
 - You installed something the project keeps needing: add it to `.devcontainer/Dockerfile` before you `respond`.
 - The plan turns out wrong: `submit_plan` with the remaining subtasks. The goal is not reached: `respond` with `failed: true` and why.

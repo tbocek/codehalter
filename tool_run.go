@@ -198,7 +198,11 @@ func runCmdExecute(ctx context.Context, a *agent, sid string, rawArgs string) (s
 		// A non-zero exit is data, not failure, so failed stays false.
 		exitCode := res.exit.code()
 		a.retitleToolCall(ctx, sid, job.tcId, fmt.Sprintf("Run: %s (exit %d)", job.cmdStr, exitCode), "completed")
-		return fmt.Sprintf("exit %d\n\n%s", exitCode, boundedCapture(out)) + hint(), false
+		denied := ""
+		if canConfine() && !installsOnly(job.cmdStr) {
+			denied = deniedNote(out)
+		}
+		return fmt.Sprintf("exit %d\n\n%s", exitCode, boundedCapture(out)) + denied + hint(), false
 	case <-ctx.Done():
 		out, oerr := a.terminalOutput(context.Background(), sid, job.terminalId)
 		if oerr != nil {

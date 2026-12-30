@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -62,5 +64,34 @@ func TestWebReadFromCache(t *testing.T) {
 	}
 	if got := read(`{"url":"https://example.org/p","offset":` + strconv.Itoa(len(body)-4) + `}`); got != "TAIL" {
 		t.Errorf("offset to the end = %q, want TAIL", got)
+	}
+}
+
+// Neither Firefox of codehalter's leaves a file in the user's home.
+func TestFirefoxLeavesTheHomeAlone(t *testing.T) {
+	if _, err := findFirefox(); err != nil {
+		t.Skipf("no firefox: %v", err)
+	}
+	if testing.Short() {
+		t.Skip("launches a browser")
+	}
+	a, s := newTestAgent(t)
+	a.imagesSupported.Store(true)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	if err := os.WriteFile(filepath.Join(s.Cwd, "p.html"), []byte("<p>hi</p>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if text, _, _, failed := dispatchScreenshot(t.Context(), a, s.ID, `{"path":"p.html","width":200,"height":200}`); failed {
+		t.Fatal(text)
+	}
+	b, err := StartBrowser(t.Context(), "about:blank")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Close()
+	if left, err := os.ReadDir(home); err != nil || len(left) > 0 {
+		t.Errorf("left in the home: %v (%v)", left, err)
 	}
 }
