@@ -49,7 +49,8 @@ echo "Downloading ${ASSET} from ${URL} ..."
 TMPFILE="$(mktemp)"
 trap 'rm -f "$TMPFILE"' EXIT
 
-if ! curl -sL -o "$TMPFILE" "$URL"; then
+# -f: without it a 404 page would be installed as the program.
+if ! curl -fsSL -o "$TMPFILE" "$URL"; then
     echo "Failed to download ${ASSET}" >&2
     exit 1
 fi

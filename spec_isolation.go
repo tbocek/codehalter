@@ -31,11 +31,21 @@ type writeWatch struct {
 	root, fresh string
 	files       map[string]fileStamp
 	tmpNames    map[string]bool
+	// noted holds the temp entries an earlier run left: they exist already, so only a change shows
+	// that this run wrote them again.
+	noted map[string]fileStamp
 }
 
-// watchWrites takes the state before the run; fresh is the run's own $TMPDIR.
-func watchWrites(root, fresh string) *writeWatch {
-	return &writeWatch{root: root, fresh: fresh, files: projectStamps(root), tmpNames: tmpNames(filepath.Dir(fresh))}
+// watchWrites takes the state before the run; fresh is the run's own $TMPDIR, noted what an
+// earlier run was found to write (specFirst.Isolation).
+func watchWrites(root, fresh, noted string) *writeWatch {
+	w := &writeWatch{root: root, fresh: fresh, files: projectStamps(root), tmpNames: tmpNames(filepath.Dir(fresh)), noted: map[string]fileStamp{}}
+	for _, path := range strings.Split(noted, "\n") {
+		if filepath.Dir(path) == filepath.Dir(fresh) && w.tmpNames[filepath.Base(path)] {
+			w.noted[path] = treeStamp(path)
+		}
+	}
+	return w
 }
 
 // strays lists what the run wrote outside fresh: project paths relative to the project,
@@ -55,6 +65,11 @@ func (w *writeWatch) strays() []string {
 			out = append(out, filepath.Join(tmp, name))
 		}
 	}
+	for path, before := range w.noted {
+		if now := treeStamp(path); now != before && now != (fileStamp{}) {
+			out = append(out, path)
+		}
+	}
 	slices.Sort(out)
 	if len(out) > specStrayShown {
 		out = append(out[:specStrayShown], fmt.Sprintf("and %d more", len(out)-specStrayShown))
@@ -71,6 +86,24 @@ func projectStamps(root string) map[string]fileStamp {
 		return true
 	})
 	return stamps
+}
+
+// treeStamp is the total size and the latest change of a file or of all a directory holds; zero when it is gone.
+func treeStamp(path string) fileStamp {
+	var stamp fileStamp
+	_ = filepath.WalkDir(path, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil // gone or unreadable: the rest still counts
+		}
+		if info, err := d.Info(); err == nil {
+			stamp.size += info.Size()
+			if info.ModTime().After(stamp.mod) {
+				stamp.mod = info.ModTime()
+			}
+		}
+		return nil
+	})
+	return stamp
 }
 
 func tmpNames(dir string) map[string]bool {

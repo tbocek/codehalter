@@ -1164,6 +1164,38 @@ func TestSpecFlakyTestIsNotTheRoundsFault(t *testing.T) {
 	}
 }
 
+// The round asked to fix a flaky test did not when the suite fails and passes again with the same text.
+func TestSpecFlakyTestSeenAgainStaysNoted(t *testing.T) {
+	a, sess := newTestAgent(t)
+	idx, err := scanSpec(writeSpecFixture(t), defaultSpecIDPatterns, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTree(t, sess.Cwd, map[string]string{".gitignore": ".codehalter/\n", "rust/src/lib.rs": "// v1\n"})
+	gitInit(t, sess.Cwd)
+	flag := filepath.Join(t.TempDir(), "failed")
+	cfg := &specConfig{SpecDir: "spec", OutDir: "rust", LintCmd: "off", Items: map[string]specLedger{},
+		TestCmd: "if [ -e " + flag + " ]; then rm " + flag + "; exit 0; fi; touch " + flag + "; echo not settled; exit 101"}
+	r := &specRun{a: a, sid: sess.ID, sess: sess, cfg: cfg, idx: idx, outAbs: filepath.Join(sess.Cwd, "rust"), reasons: map[string]string{}}
+	round := func(body string) {
+		t.Helper()
+		writeTree(t, sess.Cwd, map[string]string{"rust/tests/switch.rs": "#[test]\nfn f0_1_switches() { " + body + " }\n"})
+		cfg.reopen([]string{"F0.1"})
+		if done, _, err := r.finishRound(t.Context(), specWork{Item: "F0.1", Redo: true, specFirst: specFirst{Flaky: cfg.Flaky}}, nil, sess.toolMark(), time.Now(), nil); err != nil || !done {
+			t.Fatalf("done=%v err=%v reason=%q", done, err, r.reasons["F0.1"])
+		}
+	}
+	for _, body := range []string{"let _ = 1;", "let _ = 2;"} {
+		if round(body); !strings.Contains(cfg.Flaky, "not settled") {
+			t.Errorf("after %q: flaky = %q, want the failure noted", body, cfg.Flaky)
+		}
+	}
+	cfg.TestCmd = "true"
+	if round("let _ = 3;"); cfg.Flaky != "" {
+		t.Errorf("flaky = %q after the round that fixed it", cfg.Flaky)
+	}
+}
+
 // A round whose commit changes many files no edit touched (a formatter run over the whole project)
 // is said with the count and the command to look; it is not judged, so the item still counts.
 func TestSpecRoundRewritingUneditedFilesIsSaid(t *testing.T) {

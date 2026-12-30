@@ -175,6 +175,8 @@ type specRoundResult struct {
 	PicturesBroken []string
 	// Unsteady: snapshot commands that drew the same code differently twice (specConfig.Snapshot).
 	Unsteady []string
+	// Flaky and Strays: this round's test run set specConfig.Flaky or .Isolation, maybe to the same text again.
+	Flaky, Strays bool
 	// TestReview: what a fresh look at the round's test changes found (only the in-round check asks).
 	TestReview []string
 	TurnErr    string
@@ -1439,10 +1441,11 @@ func (r *specRun) finishRound(ctx context.Context, w specWork, turnErr error, ma
 			r.refactorOver()
 			r.say(ctx, "✅ refactor done: "+res.Debt+"\n")
 		default:
-			if w.Flaky != "" && cfg.Flaky == w.Flaky {
-				cfg.Flaky = "" // the round that was asked to fix it is through
+			// The round that was asked to fix it is through, and it did not happen again.
+			if w.Flaky != "" && cfg.Flaky == w.Flaky && !res.Flaky {
+				cfg.Flaky = ""
 			}
-			if w.Isolation != "" && cfg.Isolation == w.Isolation {
+			if w.Isolation != "" && cfg.Isolation == w.Isolation && !res.Strays {
 				cfg.Isolation = ""
 			}
 			if w.Snapshot != "" && cfg.Snapshot == w.Snapshot {
@@ -1509,7 +1512,8 @@ func (r *specRun) inspect(ctx context.Context, w specWork, uses []ToolUse, start
 	switch cmd := r.testCmd(); {
 	case cmd == "":
 		res.TestTail = "no test command found: `" + cfg.OutDir + "/` has no justfile with a test recipe, no Cargo.toml, package.json or go.mod"
-	case r.roundRanGreen(uses, cmd, started):
+	// Nobody watched what the round's own run wrote, which is what a round asked to isolate the tests is judged on.
+	case w.Isolation == "" && r.roundRanGreen(uses, cmd, started):
 		res.TestsPass = true
 		r.say(ctx, fmt.Sprintf("🧪 `%s` passed in the round, after its last change; not run again\n", cmd))
 	default:
@@ -1525,7 +1529,7 @@ func (r *specRun) inspect(ctx context.Context, w specWork, uses []ToolUse, start
 					slog.Debug("spec: removing the test run's TMPDIR", "dir", fresh, "err", err)
 				}
 			}()
-			watch, env = watchWrites(r.sess.Cwd, fresh), []string{"TMPDIR=" + fresh}
+			watch, env = watchWrites(r.sess.Cwd, fresh, w.Isolation), []string{"TMPDIR=" + fresh}
 		}
 		res.TestsPass, res.TestTail = r.a.runSpecTests(ctx, r.sid, r.outAbs, cfg.OutDir, cmd, env...)
 		if err := ctx.Err(); err != nil {
@@ -1540,7 +1544,7 @@ func (r *specRun) inspect(ctx context.Context, w specWork, uses []ToolUse, start
 				return err
 			}
 			if again {
-				cfg.Flaky = res.TestTail
+				cfg.Flaky, res.Flaky = res.TestTail, true
 				r.say(ctx, "⚠ **Flaky test:** the suite failed, then passed with nothing changed. This round is not held to it; the next item round makes that test deterministic first. The failure:\n```\n"+
 					strings.ReplaceAll(tailUTF8(res.TestTail, 1200), "```", "` ` `")+"\n```\n")
 				res.TestsPass, res.TestTail = true, ""
@@ -1551,13 +1555,13 @@ func (r *specRun) inspect(ctx context.Context, w specWork, uses []ToolUse, start
 		// Like a flaky test, no fault of this round's: the next item round isolates them first.
 		if watch != nil {
 			if strays := watch.strays(); len(strays) > 0 {
-				cfg.Isolation = strings.Join(strays, "\n")
+				cfg.Isolation, res.Strays = strings.Join(strays, "\n"), true
 				r.say(ctx, "⚠ **Tests not isolated:** the test run wrote outside its own temporary directory: "+strings.Join(strays, ", ")+". This round is not held to it; the next item round makes those tests isolated first.\n")
 			}
 		}
 	}
-	// A snapshot recipe makes looking possible; only then is an unseen UI change blind.
-	if w.Mode != specModeRemove && justRecipe(r.outAbs, "snapshot") {
+	// A snapshot recipe and a model that takes images make looking possible; only then is an unseen UI change blind.
+	if w.Mode != specModeRemove && r.a.imagesSupported.Load() && justRecipe(r.outAbs, "snapshot") {
 		if w.Mode == specModeItem || w.Mode == specModeSetup {
 			res.UIUnseen = uiEditedUnseen(uses, r.sess.Cwd)
 		}

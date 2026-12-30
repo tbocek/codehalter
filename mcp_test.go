@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -56,6 +57,8 @@ func TestHTTPTransportRoundTrip(t *testing.T) {
 			resp := mcpResponse{JSONRPC: "2.0", ID: &env.ID, Result: json.RawMessage(`{"ok":2}`)}
 			respBytes, _ := json.Marshal(resp)
 			_, _ = io.WriteString(w, "event: message\ndata: "+notif+"\n\n")
+			// A request of the server's own carries an id too, and is not our answer.
+			_, _ = fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"ping\"}\n\n", env.ID)
 			_, _ = io.WriteString(w, "data: "+string(respBytes)+"\n\n")
 
 		case http.MethodDelete:

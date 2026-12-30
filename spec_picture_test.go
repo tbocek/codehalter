@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"image"
 	"image/png"
 	"os/exec"
@@ -206,5 +207,34 @@ func TestSpecUnsteadySnapshotIsNotTheItemsFault(t *testing.T) {
 	writeTree(t, sess.Cwd, map[string]string{"steady": ""})
 	if !round(specWork{Item: item, specFirst: specFirst{Snapshot: cfg.Snapshot}}, "// v4, the fix\n") || m.callCount() != 1 || cfg.Snapshot != "" {
 		t.Errorf("after the fix: %d looks, note %q, reason %q; want one look, no note, done", m.callCount(), cfg.Snapshot, r.reasons[item])
+	}
+}
+
+// A model that takes no images can put no render beside the spec's picture, so its items are not
+// held to one.
+func TestSpecPictureIsNotAskedOfABlindModel(t *testing.T) {
+	a, sess := newTestAgent(t)
+	writeTree(t, sess.Cwd, map[string]string{
+		".gitignore":             ".codehalter/\n",
+		"spec/03-shell.md":       "# 03 Shell\n\n## 1. Screen\n\nThe window. ![window](img/03-window.png)\n",
+		"spec/img/03-window.png": "a picture",
+		"rust/justfile":          "test:\n\ttrue\n\nsnapshot name:\n\ttrue\n",
+		"rust/src/lib.rs":        "// v1\n",
+	})
+	idx, err := scanSpec(filepath.Join(sess.Cwd, "spec"), defaultSpecIDPatterns, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := idx.order[0]
+	gitInit(t, sess.Cwd)
+	for _, sees := range []bool{true, false} {
+		a.imagesSupported.Store(sees)
+		cfg := &specConfig{SpecDir: "spec", OutDir: "rust", TestCmd: "true", LintCmd: "off", Items: map[string]specLedger{}}
+		r := &specRun{a: a, sid: sess.ID, sess: sess, cfg: cfg, idx: idx, outAbs: filepath.Join(sess.Cwd, "rust"), reasons: map[string]string{}}
+		writeTree(t, sess.Cwd, map[string]string{"rust/tests/screen.rs": fmt.Sprintf("// %v\n#[test]\nfn %s_window() {}\n", sees, specTestToken(item))})
+		done, _, err := r.finishRound(t.Context(), specWork{Item: item}, nil, sess.toolMark(), time.Now(), nil)
+		if err != nil || done == sees {
+			t.Errorf("model sees images %v: done=%v err=%v reason=%q, want the picture asked only of one that does", sees, done, err, r.reasons[item])
+		}
 	}
 }

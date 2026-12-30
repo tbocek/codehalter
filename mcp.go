@@ -439,7 +439,8 @@ func (t *httpTransport) do(ctx context.Context, body []byte, headers map[string]
 	return resp, nil
 }
 
-// The server may send notifications first; the response is the first envelope with an id.
+// The server may send notifications and requests of its own first; the response is the first
+// envelope with an id and no method.
 func (t *httpTransport) readSSEResponse(body io.Reader) (mcpResponse, error) {
 	br := bufio.NewReader(body)
 	var data strings.Builder
@@ -452,7 +453,7 @@ func (t *httpTransport) readSSEResponse(body io.Reader) (mcpResponse, error) {
 		if trimmed == "" {
 			if data.Len() > 0 {
 				var env mcpResponse
-				if jerr := json.Unmarshal([]byte(data.String()), &env); jerr == nil && env.ID != nil {
+				if jerr := json.Unmarshal([]byte(data.String()), &env); jerr == nil && env.ID != nil && env.Method == "" {
 					return env, nil
 				}
 				data.Reset()
