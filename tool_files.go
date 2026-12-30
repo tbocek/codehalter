@@ -163,51 +163,47 @@ func lineSimilarity(a, b string) float64 {
 	return float64(p+s) / float64(max(len(a), len(b)))
 }
 
-// hasProjectFiles applies skipWalkDir only below root, so a hidden root counts.
 func hasProjectFiles(root string, n int) bool {
 	files := 0
-	// Per-entry errors are skipped, but a root error is propagated: a missing
-	// root would otherwise read as an empty dir.
-	if err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			if path == root {
-				return err
-			}
-			return nil
-		}
-		if d.IsDir() {
-			if path != root && skipWalkDir(d.Name()) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
+	walkFiles(root, func(string, string, os.DirEntry) bool {
 		files++
-		if files >= n {
-			return filepath.SkipAll
-		}
-		return nil
-	}); err != nil {
-		slog.Debug("hasProjectFiles: walk failed", "root", root, "err", err)
-	}
+		return files < n
+	})
 	return files >= n
 }
 
+// walkFiles visits every file below root but those skipWalkDir leaves out (a hidden root itself
+// counts), with its slash path relative to root, until visit returns false. What cannot be read
+// is passed over; the first such error is returned, a file gone mid-walk being none.
+func walkFiles(root string, visit func(path, rel string, d os.DirEntry) bool) (unread error) {
+	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		switch {
+		case err != nil:
+			if unread == nil && !os.IsNotExist(err) {
+				unread = err
+			}
+			return nil
+		case d.IsDir() && path != root && skipWalkDir(d.Name()):
+			return filepath.SkipDir
+		case d.IsDir():
+			return nil
+		}
+		rel, _ := filepath.Rel(root, path)
+		if !visit(path, filepath.ToSlash(rel), d) {
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return unread
+}
+
 var fileTools = []Tool{
-	{Def: map[string]any{
-		"type": "function",
-		"function": map[string]any{
-			"name":        "write_file",
-			"description": "Create a NEW file, or fully regenerate a small generated one. Not for changing a file you read: rewriting a large file from memory loses content; use edit_file.",
-			"parameters": map[string]any{
-				"type":     "object",
-				"required": []string{"path", "content"},
-				"properties": map[string]any{
-					"path":    map[string]any{"type": "string", "description": "Absolute or project-relative. `workspaces/foo` (no leading slash) is also tried as `/workspaces/foo`."},
-					"content": map[string]any{"type": "string", "description": "The whole file content; it replaces the file."},
-				},
-			},
-		},
-	}, Execute: func(ctx context.Context, a *agent, sid string, rawArgs string) (string, bool) {
+	{Def: define("write_file",
+		"Create a NEW file, or fully regenerate a small generated one. Not for changing a file you read: rewriting a large file from memory loses content; use edit_file.",
+		[]string{"path", "content"}, map[string]any{
+			"path":    prop("string", "Absolute or project-relative. `workspaces/foo` (no leading slash) is also tried as `/workspaces/foo`."),
+			"content": prop("string", "The whole file content; it replaces the file."),
+		}), Execute: func(ctx context.Context, a *agent, sid string, rawArgs string) (string, bool) {
 		args := parseArgs(rawArgs)
 		if args.wrongType("content") {
 			return "error: `content` must be a JSON string. You sent a non-string value, which would be coerced to an empty string and ERASE the file. Resend with the full file content as a quoted string.", false
@@ -224,7 +220,7 @@ var fileTools = []Tool{
 
 		// The ACP read path cannot tell a missing file from a read fault, so any
 		// error means a new file.
-		oldContent, rerr := fsRead(a, ctx, sid, path, nil, nil)
+		oldContent, rerr := fsRead(a, ctx, sid, path)
 		if rerr != nil {
 			slog.Debug("write_file: pre-edit read returned an error; treating as new file", "path", path, "err", rerr)
 		}
@@ -240,39 +236,29 @@ var fileTools = []Tool{
 		return "file written successfully" + rewriteNote(oldContent, newContent) + drift, false
 	}},
 
-	{Def: map[string]any{
-		"type": "function",
-		"function": map[string]any{
-			"name":        "edit_file",
-			"description": "Change an EXISTING file. Use it over write_file and over a script through run_command: it is checked and shown as a diff. One form per call:\n(1) An exact change: {\"path\": \"src/cut.rs\", \"old_text\": \"let zoom = 1.0;\", \"new_text\": \"let zoom = params::ZOOM;\"}. old_text must be unique; copy it from a fresh read.\n(2) A whole block: {\"path\": \"src/ui/window.rs\", \"start\": \"fn wire_zoom(\", \"end\": \"}\", \"new_text\": \"...\"}. Replaces the start line through the end line; an `end` of only a closing bracket means the block's own closing line.\n(3) Several changes to one file: {\"path\": \"src/ui/window.rs\", \"edits\": [{\"old_text\": \"...\", \"new_text\": \"...\"}, {\"start\": \"fn wire_zoom(\", \"end\": \"}\", \"new_text\": \"...\"}]}, in order, all or none.\nAn error comes back as a message: fix and retry.",
-
-			"parameters": map[string]any{
-				"type":     "object",
-				"required": []string{"path"},
-				"properties": map[string]any{
-					"edits": map[string]any{
-						"type":        "array",
-						"description": "SEVERAL changes to this file in ONE call, instead of the fields below: each {old_text, new_text} or {start, end, new_text}, in order, all or none; an error names the one that failed.",
-						"items": map[string]any{
-							"type":     "object",
-							"required": []string{"new_text"},
-							"properties": map[string]any{
-								"old_text": map[string]any{"type": "string"},
-								"start":    map[string]any{"type": "string"},
-								"end":      map[string]any{"type": "string"},
-								"new_text": map[string]any{"type": "string"},
-							},
-						},
+	{Def: define("edit_file",
+		"Change an EXISTING file. Use it over write_file and over a script through run_command: it is checked and shown as a diff. One form per call:\n(1) An exact change: {\"path\": \"src/cut.rs\", \"old_text\": \"let zoom = 1.0;\", \"new_text\": \"let zoom = params::ZOOM;\"}. old_text must be unique; copy it from a fresh read.\n(2) A whole block: {\"path\": \"src/ui/window.rs\", \"start\": \"fn wire_zoom(\", \"end\": \"}\", \"new_text\": \"...\"}. Replaces the start line through the end line; an `end` of only a closing bracket means the block's own closing line.\n(3) Several changes to one file: {\"path\": \"src/ui/window.rs\", \"edits\": [{\"old_text\": \"...\", \"new_text\": \"...\"}, {\"start\": \"fn wire_zoom(\", \"end\": \"}\", \"new_text\": \"...\"}]}, in order, all or none.\nAn error comes back as a message: fix and retry.",
+		[]string{"path"}, map[string]any{
+			"edits": map[string]any{
+				"type":        "array",
+				"description": "SEVERAL changes to this file in ONE call, instead of the fields below: each {old_text, new_text} or {start, end, new_text}, in order, all or none; an error names the one that failed.",
+				"items": map[string]any{
+					"type":     "object",
+					"required": []string{"new_text"},
+					"properties": map[string]any{
+						"old_text": map[string]any{"type": "string"},
+						"start":    map[string]any{"type": "string"},
+						"end":      map[string]any{"type": "string"},
+						"new_text": map[string]any{"type": "string"},
 					},
-					"path":     map[string]any{"type": "string", "description": "Absolute or project-relative. `workspaces/foo` (no leading slash) is also tried as `/workspaces/foo`."},
-					"old_text": map[string]any{"type": "string", "description": "Form (1): the exact text, byte for byte (whitespace, indentation, newlines) and unique in the file: include enough context to tell it apart."},
-					"start":    map[string]any{"type": "string", "description": "Form (2): a fragment of the block's FIRST line, unique in the file (`fn cut_form_column(`)."},
-					"end":      map[string]any{"type": "string", "description": "Form (2): a fragment of the block's LAST line; the first line at or after `start` containing it ends the block. Only a closing bracket (`}`) means the block's own closing line, found by its braces. Omit to replace the start line alone."},
-					"new_text": map[string]any{"type": "string", "description": "Replacement: for (1) of old_text, for (2) of the whole lines start through end. An empty string deletes."},
 				},
 			},
-		},
-	}, Execute: func(ctx context.Context, a *agent, sid string, rawArgs string) (string, bool) {
+			"path":     prop("string", "Absolute or project-relative. `workspaces/foo` (no leading slash) is also tried as `/workspaces/foo`."),
+			"old_text": prop("string", "Form (1): the exact text, byte for byte (whitespace, indentation, newlines) and unique in the file: include enough context to tell it apart."),
+			"start":    prop("string", "Form (2): a fragment of the block's FIRST line, unique in the file (`fn cut_form_column(`)."),
+			"end":      prop("string", "Form (2): a fragment of the block's LAST line; the first line at or after `start` containing it ends the block. Only a closing bracket (`}`) means the block's own closing line, found by its braces. Omit to replace the start line alone."),
+			"new_text": prop("string", "Replacement: for (1) of old_text, for (2) of the whole lines start through end. An empty string deletes."),
+		}), Execute: func(ctx context.Context, a *agent, sid string, rawArgs string) (string, bool) {
 		args := parseArgs(rawArgs)
 		if args.wrongType("old_text") || args.wrongType("new_text") {
 			return "error: `old_text` and `new_text` must be JSON strings; a non-string value is coerced to \"\" and would mis-edit the file. Resend them quoted (use \"\" only to intentionally delete old_text).", false
@@ -321,7 +307,7 @@ var fileTools = []Tool{
 
 		tcId := a.StartToolCall(ctx, sid, "Editing: "+path, "edit", []ToolCallLocation{{Path: path}})
 
-		content, err := fsRead(a, ctx, sid, path, nil, nil)
+		content, err := fsRead(a, ctx, sid, path)
 		if err != nil {
 			a.FailToolCall(ctx, sid, tcId, err.Error())
 			return "error reading file: " + err.Error(), false
@@ -377,83 +363,44 @@ func (a *agent) commitWrite(ctx context.Context, sid, tcId, path, old, next, dri
 	return "", false
 }
 
-// braceBlockEnd: a ';' before any '{' ends the block (a prototype), and the '{'
-// must open within the first few lines.
-// braceBlockEnd: where the brace block that opens at or after line d closes, and the line
-// its `{` is on. Strings ("…", `…`, '…' but not a Rust lifetime 'a) and comments (//, /* */,
-// `# `) do not count. Not ok when no `{` opens within three lines; a `;` ending line d first ends it there.
-func braceBlockEnd(lines []string, d int) (end, open int, ok bool) {
-	depth, opened, inBlock := 0, false, false
-	for i := d; i < len(lines); i++ {
-		ln := lines[i]
-		inStr := byte(0)
-		for j := 0; j < len(ln); j++ {
-			c := ln[j]
+// braceBlockEnd: where the brace block that opens at or after line d of code closes, and the
+// line its `{` is on. Not ok when no `{` opens within three lines; a `;` ending line d first ends
+// it there (a prototype).
+func braceBlockEnd(code []string, d int) (end, open int, ok bool) {
+	depth, opened := 0, false
+	for i := d; i < len(code) && (opened || i-d <= 3); i++ {
+		for j, c := range code[i] {
+			rest := code[i][j:]
 			switch {
-			case inBlock:
-				if c == '*' && j+1 < len(ln) && ln[j+1] == '/' {
-					inBlock = false
-					j++
-				}
-				continue
-			case inStr != 0:
-				if c == '\\' {
-					j++
-				} else if c == inStr {
-					inStr = 0
-				}
-				continue
-			}
-			switch c {
-			case '"', '`':
-				inStr = c
-			case '\'':
-				// A lifetime ('a, 'static) opens nothing; a char literal or a single-quoted string does.
-				if !lifetimeRe.MatchString(ln[j:]) {
-					inStr = c
-				}
-			case '/':
-				if j+1 < len(ln) && ln[j+1] == '/' {
-					j = len(ln)
-				} else if j+1 < len(ln) && ln[j+1] == '*' {
-					inBlock = true
-					j++
-				}
-			case '#':
-				// A shell, Python, Ruby or PHP comment: `# …` after whitespace. Not a CSS
-				// colour (#fff), a Rust attribute (#[test]), `$#` or `#define`.
-				if (j == 0 || ln[j-1] == ' ' || ln[j-1] == '\t') && (j+1 == len(ln) || ln[j+1] == ' ' || ln[j+1] == '\t') {
-					j = len(ln)
-				}
-			case '{':
+			case c == '{':
 				if !opened {
-					open = i
+					open, opened = i, true
 				}
 				depth++
-				opened = true
-			case '}':
+			case c == '}':
 				depth--
 				// `} else {`, `} catch (e) {`, `}).then(() => {`: the chain goes on.
-				if opened && depth == 0 && !strings.Contains(stripLineComment(ln[j+1:]), "{") {
+				if opened && depth == 0 && !strings.Contains(rest, "{") {
 					return i, open, true
 				}
-			case ';':
-				// Only a `;` that ends the line ends a declaration: not shell's `; then`, nor
-				// the ones inside a C `for (…; …; …) {`.
-				if !opened && strings.TrimSpace(stripLineComment(ln[j+1:])) == "" {
-					return i, i, true
-				}
+			// Only a `;` that ends the line ends a declaration: not shell's `; then`, nor
+			// the ones inside a C `for (…; …; …) {`.
+			case c == ';' && !opened && strings.TrimSpace(rest[1:]) == "":
+				return i, i, true
 			}
-		}
-		if !opened && i-d >= 3 {
-			return 0, 0, false
 		}
 	}
 	return 0, 0, false
 }
 
-// lifetimeRe: a Rust lifetime or loop label, a quote no other quote closes.
-var lifetimeRe = regexp.MustCompile(`^'[A-Za-z_]\w*(?:[^\w']|$)`)
+// codeLines is content with its comments and string literals blanked, in the same lines, for
+// blockEnd. A language codeText does not know is read as one with C's comments.
+func codeLines(name, content string) []string {
+	if line, open, _ := commentMarks(strings.ToLower(filepath.Ext(name))); line == nil && open == "" {
+		name = "x.c"
+	}
+	return strings.Split(codeText(name, content, blankStrings), "\n")
+}
 
 // closerLineRe is a line that only closes a block, at the indentation the block opened at.
 // A keyword closes only alone or before punctuation or a block word: `end`, `end)`,
@@ -465,9 +412,6 @@ var closerLineRe = regexp.MustCompile(`(?i)^(?:[)\]}]+[;,)]*|(?:end|fi|done|esac
 // are no here-documents.
 var heredocRe = regexp.MustCompile(`<<[-~]?['"]?([A-Z_][A-Z0-9_]*)['"]?`)
 
-// tripleQuoteRe: Python's string delimiters that span lines.
-var tripleQuoteRe = regexp.MustCompile(`"""|'''`)
-
 // continueLineRe goes on a block at its own indentation: Python's `else:`, Ruby's
 // `elsif`, shell's `elif`, `except`, `rescue`.
 var continueLineRe = regexp.MustCompile(`^(?:elif|else|elsif|elseif|except|finally|rescue|ensure|catch)\b`)
@@ -478,42 +422,41 @@ var continueLineRe = regexp.MustCompile(`^(?:elif|else|elsif|elseif|except|final
 // indentation does: the lines indented deeper than d, plus a closing line at d's own
 // indentation that only closes (`}`, `end`, `fi`, `done`). A declaration a `;` ends is its
 // own line. Not ok when no block opens on d.
-func blockEnd(lines []string, d int) (int, string, bool) {
+func blockEnd(code, lines []string, d int) (int, string, bool) {
 	// A decorator (`@cache`, `@Override`) heads the definition below it.
 	if strings.HasPrefix(strings.TrimSpace(lines[d]), "@") {
 		for i := d + 1; i < len(lines); i++ {
 			if t := strings.TrimSpace(lines[i]); t != "" && !strings.HasPrefix(t, "@") {
-				return blockEnd(lines, i)
+				return blockEnd(code, lines, i)
 			}
 		}
 		return 0, "", false
 	}
 	base := len(leadingWS(lines[d]))
-	e, open, ok := braceBlockEnd(lines, d)
+	e, open, ok := braceBlockEnd(code, d)
 	switch {
-	case ok && open == d && !strings.Contains(stripLineComment(lines[d]), "{"):
+	case ok && open == d && !strings.Contains(code[d], "{"):
 		return e, "its semicolon", true // a declaration without a body: `fn draw(&self);`
 	case ok && (open == d || len(leadingWS(lines[open])) <= base):
 		return e, "braces", true
 	}
 	end, deeper := d, false
-	closeAt := "" // a here-document's word, or a triple quote: text up to it is opaque
+	closeAt := "" // a here-document's word: text up to it is opaque
 	for i := d + 1; i < len(lines); i++ {
 		t := strings.TrimSpace(lines[i])
-		// A here-document's body or a triple-quoted string may sit at column 0 inside the block.
+		// A here-document's body may sit at column 0 inside the block.
 		if closeAt != "" {
-			if t == closeAt || tripleQuoteRe.MatchString(closeAt) && strings.Contains(t, closeAt) {
+			if t == closeAt {
 				closeAt = ""
 			}
 			continue
 		}
 		if m := heredocRe.FindStringSubmatch(t); m != nil {
 			closeAt = m[1]
-		} else if q := tripleQuoteRe.FindAllString(t, -1); len(q)%2 == 1 {
-			closeAt = q[0]
 		}
-		// Blank lines and comments say nothing of the block: a Python comment may sit at column 0.
-		if strings.TrimSpace(stripLineComment(t)) == "" {
+		// Blank lines, comments and the inside of a string over several lines say nothing of the
+		// block: a Python comment may sit at column 0.
+		if strings.TrimSpace(code[i]) == "" {
 			continue
 		}
 		ind := len(leadingWS(lines[i]))
@@ -532,36 +475,11 @@ func blockEnd(lines []string, d int) (int, string, bool) {
 	return end, "indentation", deeper
 }
 
-// stripLineComment is good enough for block scanning; it is not a parser.
-func stripLineComment(ln string) string {
-	inStr := byte(0)
-	for j := 0; j < len(ln); j++ {
-		c := ln[j]
-		if inStr != 0 {
-			if c == '\\' {
-				j++
-			} else if c == inStr {
-				inStr = 0
-			}
-			continue
-		}
-		switch {
-		case c == '"':
-			inStr = c
-		case c == '/' && j+1 < len(ln) && ln[j+1] == '/':
-			return ln[:j]
-		case c == '#' && (j == 0 || ln[j-1] == ' ' || ln[j-1] == '\t') && !(j+1 < len(ln) && ln[j+1] == '['):
-			return ln[:j]
-		}
-	}
-	return ln
-}
-
 // applyEdit returns (content, success note, error message); a non-empty message
 // means nothing was replaced.
 func applyEdit(path, content, oldText, start, end, newText string) (string, string, string) {
 	if oldText == "" {
-		next, span, msg := replaceBlock(content, start, end, newText)
+		next, span, msg := replaceBlock(path, content, start, end, newText)
 		if msg != "" {
 			return "", "", "error: " + msg
 		}
@@ -636,7 +554,7 @@ func stripLineNumbers(s string) (string, bool) {
 
 // replaceBlock returns (content, replaced span, error message). end matches the
 // first line at or after start; an empty end replaces start's line alone.
-func replaceBlock(content, start, end, newText string) (string, string, string) {
+func replaceBlock(path, content, start, end, newText string) (string, string, string) {
 	lines := strings.Split(content, "\n")
 	var hits []int
 	for i, ln := range lines {
@@ -687,7 +605,7 @@ func replaceBlock(content, start, end, newText string) (string, string, string) 
 		// start line. Drop the guess once the model follows the description.
 		if e < 0 {
 			// A statement on the start line is no block to extend to.
-			if b, by, ok := blockEnd(lines, s); ok && by != "its semicolon" {
+			if b, by, ok := blockEnd(codeLines(path, content), lines, s); ok && by != "its semicolon" {
 				e, how = b, ", its end found by "+by
 			} else if closer {
 				search() // from a line inside a block, `}` is the next line closing one
@@ -720,34 +638,29 @@ func joinInts(ns []int) string {
 
 // fsRead goes over ACP so the editor's unsaved buffers count; a client that did
 // not advertise fs.readTextFile gets disk I/O, as ACP forbids unclaimed methods.
-func fsRead(a *agent, ctx context.Context, sid string, path string, line, limit *int) (string, error) {
-	sess := a.getSession(sid)
-	content, err := func() (string, error) {
-		if !a.clientCan("read") {
-			return directRead(path, line, limit)
-		}
-		raw, err := a.conn.sendRequest(ctx, "fs/read_text_file", struct {
-			SessionId string `json:"sessionId"`
-			Path      string `json:"path"`
-			Line      *int   `json:"line,omitempty"`
-			Limit     *int   `json:"limit,omitempty"`
-		}{sid, path, line, limit})
+func fsRead(a *agent, ctx context.Context, sid string, path string) (string, error) {
+	var resp struct {
+		Content string `json:"content"`
+	}
+	if !a.clientCan("read") {
+		data, err := os.ReadFile(path)
 		if err != nil {
 			return "", err
 		}
-		var resp struct {
-			Content string `json:"content"`
+		resp.Content = string(data)
+	} else {
+		raw, err := a.conn.sendRequest(ctx, "fs/read_text_file", map[string]any{"sessionId": sid, "path": path})
+		if err != nil {
+			return "", err
 		}
 		if err := json.Unmarshal(raw, &resp); err != nil {
 			return "", err
 		}
-		return resp.Content, nil
-	}()
-	// Only a whole read says whether the file still matches what we wrote.
-	if err == nil && line == nil && limit == nil && sess != nil {
-		sess.checkExternalChange(path, content)
 	}
-	return content, err
+	if sess := a.getSession(sid); sess != nil {
+		sess.checkExternalChange(path, resp.Content)
+	}
+	return resp.Content, nil
 }
 
 func fsWrite(a *agent, ctx context.Context, sid string, path, content string) error {
@@ -769,30 +682,6 @@ func fsWrite(a *agent, ctx context.Context, sid string, path, content string) er
 		sess.recordWrite(path, content)
 	}
 	return err
-}
-
-// directRead mirrors fs/read_text_file's 1-indexed line/limit window.
-func directRead(path string, line, limit *int) (string, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-	if line == nil && limit == nil {
-		return string(data), nil
-	}
-	lines := strings.SplitAfter(string(data), "\n")
-	start := 0
-	if line != nil && *line > 0 {
-		start = *line - 1
-	}
-	if start >= len(lines) {
-		return "", nil
-	}
-	end := len(lines)
-	if limit != nil && *limit > 0 && start+*limit < end {
-		end = start + *limit
-	}
-	return strings.Join(lines[start:end], ""), nil
 }
 
 // batchNoteLead starts every batching note; the repetition ladder compares

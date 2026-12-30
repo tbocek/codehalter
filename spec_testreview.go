@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -42,9 +43,7 @@ func (r *specRun) reviewTests(ctx context.Context, item, base string, ch specCha
 	if len(changed) == 0 {
 		return nil
 	}
-	r.a.cfgMu.RLock()
-	conn := r.a.settings.Conn()
-	r.a.cfgMu.RUnlock()
+	conn := r.a.llmConn()
 	if conn == nil {
 		return nil
 	}
@@ -59,25 +58,12 @@ func (r *specRun) reviewTests(ctx context.Context, item, base string, ch specCha
 		return nil
 	}
 	var others []string
-	walkErr := filepath.WalkDir(r.outAbs, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
+	walkFiles(r.outAbs, func(_, rel string, _ fs.DirEntry) bool {
+		if rel = path.Join(r.cfg.OutDir, rel); isTestPath(rel) && !slices.Contains(changed, rel) {
+			others = append(others, rel)
 		}
-		if d.IsDir() {
-			if path != r.outAbs && skipWalkDir(d.Name()) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		rel, err := filepath.Rel(r.sess.Cwd, path)
-		if err == nil && isTestPath(rel) && !slices.Contains(changed, filepath.ToSlash(rel)) {
-			others = append(others, filepath.ToSlash(rel))
-		}
-		return nil
+		return true
 	})
-	if walkErr != nil {
-		slog.Debug("spec: test review names", "err", walkErr)
-	}
 	slices.Sort(others)
 	names := "(none)"
 	if len(others) > 0 {
@@ -94,14 +80,8 @@ func (r *specRun) reviewTests(ctx context.Context, item, base string, ch specCha
 		Findings []specTestFinding `json:"findings"`
 	}
 	if err == nil {
-		start, end := strings.Index(reply, "{"), strings.LastIndex(reply, "}")
-		switch {
-		case start < 0 || end < start:
-			err = fmt.Errorf("the reply holds no JSON object: %q", clipBytes(strings.TrimSpace(reply), 400))
-		default:
-			if jerr := json.Unmarshal([]byte(reply[start:end+1]), &v); jerr != nil {
-				err = fmt.Errorf("the reply's JSON does not parse (%v): %q", jerr, clipBytes(reply[start:end+1], 400))
-			}
+		if err = json.Unmarshal([]byte(trimJSON(reply)), &v); err != nil {
+			err = fmt.Errorf("the reply holds no readable JSON object (%v): %q", err, clipBytes(strings.TrimSpace(reply), 400))
 		}
 	}
 	if err != nil {

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -87,8 +88,10 @@ type Session struct {
 	check        checkState
 	SystemPrompt string    `toml:"system_prompt,omitempty"`
 	Messages     []Message `toml:"messages"`
-	// Shadow holds one note per completed turn since the last compaction; never in the live context.
+	// Shadow holds the notes written since the last compaction, on the messages before Noted;
+	// never in the live context.
 	Shadow   []string `toml:"shadow,omitempty"`
+	Noted    int      `toml:"noted,omitzero"`
 	mcpOffer []acpMCPServer
 	// phaseMu, not mu: llmStream updates the status while writers hold mu.
 	phaseMu      sync.Mutex
@@ -106,14 +109,11 @@ type Session struct {
 	mu sync.Mutex
 	// turnStartIdx is guarded by mu.
 	turnStartIdx int
-	// summariseUndone is enqueued minus finished; waitSummarise blocks on it because
-	// compaction folds the whole Shadow. summariseCond is created on first use.
-	summariseMu      sync.Mutex
-	summariseQueue   []func()
-	summariseRunning bool
-	summariseUndone  int
-	summariseCond    *sync.Cond
-	ctl              turnControl
+	// summariseLast closes when the newest background note is done; waitSummarise blocks on
+	// it because compaction folds the whole Shadow.
+	summariseMu   sync.Mutex
+	summariseLast chan struct{}
+	ctl           turnControl
 	// turnMu is a leaf lock: nothing is called while holding it.
 	turnMu  sync.Mutex
 	turn    turnState
@@ -160,7 +160,7 @@ type sessionRuntime struct {
 	wroteHash map[string]string
 	drifted   map[string]bool
 	pending   []pendingInput
-	specStop  bool
+	specStop  atomic.Bool
 	// specAbort cancels the running /spec loop at once (`/spec abort`).
 	specAbort context.CancelFunc
 	// specFenceDir is read-only for the file tools while a /spec loop runs.
@@ -168,9 +168,9 @@ type sessionRuntime struct {
 	// specHandoff is the /spec redo audit's list of items, read when its turn ends.
 	specHandoff string
 	// specAudit: a bare /spec redo is auditing, so the planner's list is not asked about.
-	specAudit bool
+	specAudit atomic.Bool
 	// specVerify: /spec verify is reporting, so a plan's subtasks do not run.
-	specVerify bool
+	specVerify atomic.Bool
 	// stuckCalls: the calls a step repeated until the loop ended it, keyed like the
 	// repetition tracker, with their output. The turn's later steps get the output
 	// back instead of a run, until they write something (see runToolLoop).
@@ -391,6 +391,9 @@ func loadSession(cwd string, id string) (*Session, error) {
 	}
 	s.ID = id
 	s.Cwd = cwd
+	if s.Noted == 0 && len(s.Shadow) > 0 {
+		s.Noted = len(s.Messages) // until v198 every turn had its note and Noted was not stored
+	}
 	return &s, nil
 }
 
@@ -446,6 +449,7 @@ func (s *Session) messageCount() int {
 // message or the end (a compaction in between moves both). Everything before the
 // span keeps its bytes, so a caching server only reads the note.
 func (s *Session) foldSpan(from, to int, note string) bool {
+	s.waitSummarise()
 	s.mu.Lock()
 	// to == len: the step passed, so its transcript is the tail and nothing follows it.
 	ok := from >= 1 && from < to && to <= len(s.Messages) &&
@@ -455,18 +459,14 @@ func (s *Session) foldSpan(from, to int, note string) bool {
 		s.mu.Unlock()
 		return false
 	}
-	archive := &Session{ID: fmt.Sprintf("archive_%s_%d", s.ID, time.Now().UnixNano()), Cwd: s.Cwd, CreatedAt: s.CreatedAt,
-		Summary: s.Summary, SystemPrompt: s.SystemPrompt, Messages: s.Messages}
-	if err := archive.saveLocked(); err != nil {
+	if _, err := s.archive(); err != nil {
 		s.mu.Unlock()
 		slog.Warn("foldSpan: archive failed, not folding", "id", s.ID, "err", err)
 		return false
 	}
 	kept := append(append(slices.Clone(s.Messages[:from]), Message{Role: "user", Content: note, StartedAt: time.Now()}), s.Messages[to:]...)
 	s.Messages = kept
-	if s.turnStartIdx > from {
-		s.turnStartIdx = from
-	}
+	s.turnStartIdx, s.Noted = min(s.turnStartIdx, from), min(s.Noted, from)
 	s.mu.Unlock()
 	s.resetCacheLineage()
 	s.saveOrLog()
@@ -631,73 +631,35 @@ func (s *Session) takePending() []pendingInput {
 	return items
 }
 
-// One worker runs jobs FIFO and exits when the queue empties. Caller holds no session locks.
+// enqueueSummarise runs jobs in the background, one after the other.
 func (s *Session) enqueueSummarise(job func()) {
 	s.summariseMu.Lock()
-	s.summariseQueue = append(s.summariseQueue, job)
-	s.summariseUndone++
-	if s.summariseRunning {
-		s.summariseMu.Unlock()
-		return
-	}
-	s.summariseRunning = true
-	s.summariseMu.Unlock()
-
+	defer s.summariseMu.Unlock()
+	prev, done := s.summariseLast, make(chan struct{})
+	s.summariseLast = done
 	go func() {
-		for {
-			s.summariseMu.Lock()
-			if len(s.summariseQueue) == 0 {
-				s.summariseRunning = false
-				s.summariseMu.Unlock()
-				return
-			}
-			next := s.summariseQueue[0]
-			s.summariseQueue = s.summariseQueue[1:]
-			s.summariseMu.Unlock()
-
-			next()
-
-			s.summariseMu.Lock()
-			s.summariseUndone--
-			if s.summariseCond != nil {
-				s.summariseCond.Broadcast()
-			}
-			s.summariseMu.Unlock()
+		defer close(done)
+		if prev != nil {
+			<-prev
 		}
+		job()
 	}()
 }
 
 func (s *Session) waitSummarise() {
 	s.summariseMu.Lock()
-	defer s.summariseMu.Unlock()
-	if s.summariseCond == nil {
-		s.summariseCond = sync.NewCond(&s.summariseMu)
-	}
-	for s.summariseUndone > 0 {
-		s.summariseCond.Wait()
+	last := s.summariseLast
+	s.summariseMu.Unlock()
+	if last != nil {
+		<-last
 	}
 }
 
-func (s *Session) appendShadow(chunk string) {
-	chunk = strings.TrimSpace(chunk)
-	if chunk == "" {
-		return
-	}
+// addNote records the notes on the messages before `to`.
+func (s *Session) addNote(note string, to int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.Shadow = append(s.Shadow, chunk)
-}
-
-// No anchor held back: compaction rotates out exactly the turns these notes cover.
-func (s *Session) drainShadow() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.Shadow) == 0 {
-		return ""
-	}
-	out := strings.Join(s.Shadow, "\n\n")
-	s.Shadow = nil
-	return out
+	s.Shadow, s.Noted = append(s.Shadow, note), to
 }
 
 // lastUserText is the newest user message: at the start of a turn, the request.
@@ -826,24 +788,21 @@ func (s *Session) saveOrLog() {
 	}
 }
 
-// rotate takes no lock: its sole caller, foldHistory, runs where no concurrent
-// writer exists. The caller saves the live session.
+// archive writes the whole history to a file of its own. The caller holds mu, or runs where
+// no concurrent writer exists.
+func (s *Session) archive() (string, error) {
+	old := &Session{ID: fmt.Sprintf("archive_%s_%d", s.ID, time.Now().UnixNano()), Cwd: s.Cwd, CreatedAt: s.CreatedAt,
+		Summary: s.Summary, SystemPrompt: s.SystemPrompt, Messages: s.Messages}
+	return old.ID, old.saveLocked()
+}
+
+// rotate takes no lock: its sole caller, foldHistory, runs where no concurrent writer exists.
 func (s *Session) rotate(keep []Message, summary string) (string, error) {
-	archiveID := fmt.Sprintf("archive_%s_%d", s.ID, time.Now().UnixNano())
-	archive := &Session{
-		ID:           archiveID,
-		Cwd:          s.Cwd,
-		CreatedAt:    s.CreatedAt,
-		Summary:      s.Summary,
-		SystemPrompt: s.SystemPrompt,
-		Messages:     s.Messages,
+	id, err := s.archive()
+	if err == nil {
+		s.Summary, s.Messages = summary, keep
 	}
-	if err := archive.saveLocked(); err != nil {
-		return "", err
-	}
-	s.Summary = summary
-	s.Messages = keep
-	return archiveID, nil
+	return id, err
 }
 
 // imageInView: a tool call still in the history carries this picture (ids are

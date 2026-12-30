@@ -446,7 +446,7 @@ func TestElicitReturnsTheChosenConst(t *testing.T) {
 	if m["action"] != "accept" {
 		t.Fatalf("action = %v, want accept", m["action"])
 	}
-	if got := m["content"].(map[string]string)[elicitChoiceKey]; got != "debian" {
+	if got := m["content"].(map[string]any)[elicitChoiceKey]; got != "debian" {
 		t.Errorf("choice = %q, want debian", got)
 	}
 }
@@ -469,7 +469,7 @@ func TestElicitAcceptsTypedText(t *testing.T) {
 	if m["action"] != "accept" {
 		t.Fatalf("action = %v", m["action"])
 	}
-	if got := m["content"].(map[string]string)[elicitTextKey]; got != "use the staging bucket" {
+	if got := m["content"].(map[string]any)[elicitTextKey]; got != "use the staging bucket" {
 		t.Errorf("text = %q", got)
 	}
 }
@@ -659,7 +659,7 @@ func TestTypingDuringATurnSteersIt(t *testing.T) {
 func TestALineAnswersTheOpenQuestion(t *testing.T) {
 	c, p, in, done := replFor(t)
 	p.send(map[string]any{"jsonrpc": "2.0", "id": 7, "method": "elicitation/create", "params": map[string]any{
-		"message": "Start the spec loop anyway?", "requestedSchema": map[string]any{"properties": map[string]any{elicitChoiceKey: map[string]any{
+		"message": "Start the spec loop anyway?", "requestedSchema": map[string]any{"properties": map[string]any{elicitChoiceKey: map[string]any{"type": "string",
 			"oneOf": []map[string]any{{"const": "go", "title": "Start anyway"}, {"const": "no", "title": "Stop"}}}}}}})
 	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {
 		c.waitMu.Lock()
@@ -1004,7 +1004,7 @@ func TestScriptedReplFinishesTheTurnAfterInputEnds(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 	p.send(map[string]any{"jsonrpc": "2.0", "id": 7, "method": "elicitation/create", "params": map[string]any{
-		"message": "Run /spec on spec/ now?", "requestedSchema": map[string]any{"properties": map[string]any{elicitChoiceKey: map[string]any{
+		"message": "Run /spec on spec/ now?", "requestedSchema": map[string]any{"properties": map[string]any{elicitChoiceKey: map[string]any{"type": "string",
 			"oneOf": []map[string]any{{"const": "yes", "title": "Run /spec"}, {"const": "no", "title": "Let me read it first"}}}}}}})
 	resp := within(t, p)
 	if out, _ := json.Marshal(resp["result"]); resp["id"] != float64(7) || !strings.Contains(string(out), `"yes"`) {

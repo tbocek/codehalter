@@ -64,28 +64,12 @@ func (w *writeWatch) strays() []string {
 
 func projectStamps(root string) map[string]fileStamp {
 	stamps := map[string]fileStamp{}
-	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil // a file gone mid-walk is no write of the run's
+	walkFiles(root, func(_, rel string, d fs.DirEntry) bool {
+		if info, err := d.Info(); err == nil {
+			stamps[rel] = fileStamp{info.Size(), info.ModTime()}
 		}
-		if d.IsDir() {
-			if path != root && skipWalkDir(d.Name()) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil {
-			return nil
-		}
-		if rel, err := filepath.Rel(root, path); err == nil {
-			stamps[filepath.ToSlash(rel)] = fileStamp{info.Size(), info.ModTime()}
-		}
-		return nil
+		return true
 	})
-	if walkErr != nil {
-		slog.Debug("spec: write watch walk", "root", root, "err", walkErr)
-	}
 	return stamps
 }
 

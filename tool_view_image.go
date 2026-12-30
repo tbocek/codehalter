@@ -10,23 +10,11 @@ import (
 // reference kept in Summary still works after compaction.
 
 var viewImageTool = Tool{
-	Def: map[string]any{
-		"type": "function",
-		"function": map[string]any{
-			"name":        "view_image",
-			"description": "Fetch an image attached earlier back into view, by the `id` (img_<hex>) from an `[Image img_…]` reference. Such references stand in the Summary after a compaction, or in history where the image bytes could not be read. Call it only to look again: every fetch puts the whole image back into the prompt.",
-			"parameters": map[string]any{
-				"type":     "object",
-				"required": []string{"id"},
-				"properties": map[string]any{
-					"id": map[string]any{
-						"type":        "string",
-						"description": "The image id from a view_image reference, e.g. `img_a1b2c3d4e5f60718`.",
-					},
-				},
-			},
-		},
-	},
+	Def: define("view_image",
+		"Fetch an image attached earlier back into view, by the `id` (img_<hex>) from an `[Image img_…]` reference. Such references stand in the Summary after a compaction, or in history where the image bytes could not be read. Call it only to look again: every fetch puts the whole image back into the prompt.",
+		[]string{"id"}, map[string]any{
+			"id": prop("string", "The image id from a view_image reference, e.g. `img_a1b2c3d4e5f60718`."),
+		}),
 	// Only a fallback: real success goes through dispatchViewImage.
 	Execute: viewImageExecuteFallback,
 }

@@ -1022,35 +1022,7 @@ func (c *cliClient) elicit(params json.RawMessage) (any, error) {
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, err
 	}
-	if _, legacy := p.RequestedSchema.Properties[elicitChoiceKey]; !legacy {
-		if _, legacy = p.RequestedSchema.Properties[elicitTextKey]; !legacy && len(p.RequestedSchema.Properties) > 0 {
-			return c.elicitFields(p.Message, p.RequestedSchema.Properties)
-		}
-	}
-	choice, hasChoice := p.RequestedSchema.Properties[elicitChoiceKey]
-	_, hasText := p.RequestedSchema.Properties[elicitTextKey]
-	if !hasChoice && !hasText {
-		return map[string]any{"action": "decline"}, nil
-	}
-
-	labels := make([]string, len(choice.OneOf))
-	for i, o := range choice.OneOf {
-		labels[i] = o.Title
-		if labels[i] == "" {
-			labels[i] = o.Const
-		}
-	}
-	idx, typed := c.askChoiceOrText(p.Message, labels, hasText)
-	content := map[string]string{}
-	switch {
-	case idx >= 0:
-		content[elicitChoiceKey] = choice.OneOf[idx].Const
-	case typed != "":
-		content[elicitTextKey] = typed
-	default:
-		return map[string]any{"action": "cancel"}, nil
-	}
-	return map[string]any{"action": "accept", "content": content}, nil
+	return c.elicitFields(p.Message, p.RequestedSchema.Properties)
 }
 
 // No context: a blocked stdin read cannot be abandoned without handing the half-typed line to
@@ -1066,8 +1038,13 @@ func (c *cliClient) elicitFields(message string, props map[string]elicitProperty
 		}
 		keys = append(keys, k)
 	}
+	if len(keys) == 0 {
+		return map[string]any{"action": "decline"}, nil
+	}
 	sort.Strings(keys)
-	if m := strings.TrimSpace(message); m != "" {
+	// A single question (askFormAuto, doElicitation) is the message itself.
+	single := keys[0] == elicitChoiceKey || keys[0] == elicitTextKey
+	if m := strings.TrimSpace(message); m != "" && !single {
 		c.ui.Note(ansiBold, "\n"+m)
 	}
 	content := map[string]any{}
@@ -1079,6 +1056,9 @@ func (c *cliClient) elicitFields(message string, props map[string]elicitProperty
 		}
 		f := props[k]
 		title := orElse(f.Title, k)
+		if single {
+			title = message
+		}
 		var opts []elicitOption
 		switch {
 		case f.Type == "array" && len(f.Items.AnyOf) > 0:
@@ -1150,38 +1130,28 @@ func (c *cliClient) askChoicesOrText(question string, labels []string, allowText
 		hint = "  [" + nums + ", or type an answer, Enter to dismiss] "
 	}
 
-	// With the repl running, its reader owns stdin and hands this question the next line.
 	next := func() (string, error) { return c.in.ReadString('\n') }
 	c.waitMu.Lock()
-	repl, inCommand, ended := c.inputs != nil, c.inCommand, c.inputEnded
-	ch := make(chan cliLine, 1)
-	if repl && !inCommand {
-		c.waiting = ch
-	}
-	c.waitMu.Unlock()
-	switch {
-	case repl && inCommand:
-		// The repl is parked in this command, so nobody else takes its lines.
-		next = func() (string, error) {
-			select {
-			case ln := <-c.inputs:
-				if ln.err != nil {
-					c.endInput()
-				}
-				return ln.text, ln.err
-			case <-ended:
-				return "", io.EOF
-			}
-		}
-	case repl:
+	lines, ended := c.inputs, c.inputEnded
+	if lines != nil && !c.inCommand {
+		// The repl's reader owns stdin and the repl hands this question the next line. Parked in a
+		// client command it hands on nothing, so there the question takes the lines itself.
+		lines = make(chan cliLine, 1)
+		c.waiting = lines
 		defer func() {
 			c.waitMu.Lock()
 			c.waiting = nil
 			c.waitMu.Unlock()
 		}()
+	}
+	c.waitMu.Unlock()
+	if lines != nil {
 		next = func() (string, error) {
 			select {
-			case ln := <-ch:
+			case ln := <-lines:
+				if ln.err != nil {
+					c.endInput()
+				}
 				return ln.text, ln.err
 			case <-ended:
 				return "", io.EOF
@@ -1447,10 +1417,7 @@ func (c *cliConn) request(method string, params any) (json.RawMessage, error) {
 	var rerr *rpcError
 	switch {
 	case errors.As(err, &rerr):
-		if rerr.Data != "" {
-			return nil, fmt.Errorf("%s: %s", rerr.Message, rerr.Data)
-		}
-		return nil, errors.New(rerr.Message)
+		return nil, errors.New(rerr.text())
 	case errors.Is(err, errRPCClosed):
 		return nil, errors.New("agent connection closed")
 	}

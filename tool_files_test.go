@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -161,7 +162,7 @@ func TestFsGatedOnClientCapabilities(t *testing.T) {
 	if err := fsWrite(a, ctx, s.ID, path, "hello\n"); err != nil {
 		t.Fatalf("fsWrite with no client fs capability: %v", err)
 	}
-	got, err := fsRead(a, ctx, s.ID, path, nil, nil)
+	got, err := fsRead(a, ctx, s.ID, path)
 	if err != nil {
 		t.Fatalf("fsRead with no client fs capability: %v", err)
 	}
@@ -173,7 +174,7 @@ func TestFsGatedOnClientCapabilities(t *testing.T) {
 	a.clientCaps.Fs.ReadTextFile = true
 	func() {
 		defer func() { _ = recover() }()
-		if _, err := fsRead(a, ctx, s.ID, path, nil, nil); err == nil {
+		if _, err := fsRead(a, ctx, s.ID, path); err == nil {
 			t.Error("fsRead with fs.readTextFile advertised took the disk path, want the ACP wire")
 		}
 	}()
@@ -513,23 +514,34 @@ func TestBlockEndEdgeCases(t *testing.T) {
 		{"c macro line with brace", "#define X {\nint f() {\n    return 1;\n}\nint g() {}\n", "int f() {", "}", "#define X {\n<NEW>\nint g() {}\n"},
 		{"php # comment with brace", "<?php\nfunction f() {\n    # } note\n    return 1;\n}\nfunction g() {}\n", "function f() {", "}", "<?php\n<NEW>\nfunction g() {}\n"},
 	} {
-		a, s := newTestAgent(t)
-		path := filepath.Join(s.Cwd, "f.src")
-		if err := os.WriteFile(path, []byte(c.src), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		var tc toolCall
-		tc.Function.Name = "edit_file"
-		tc.Function.Arguments = fmt.Sprintf(`{"path":%q,"start":%s,"end":%s,"new_text":"<NEW>"}`, path, strconv.Quote(c.start), strconv.Quote(c.end))
-		tu, _ := a.runToolCall(context.Background(), s.ID, tc)
-		b, _ := os.ReadFile(path)
-		got := string(b)
-		if tu.Failed {
+		lang, _, _ := strings.Cut(c.name, " ")
+		ext := map[string]string{"ruby": "rb", "shell": "sh", "python": "py", "js": "js", "css": "css", "php": "php", "lifetimes": "rs"}[lang]
+		got, _, msg := applyEdit("f."+cmp.Or(ext, "src"), c.src, "", c.start, c.end, "<NEW>")
+		if msg != "" {
 			got = "error"
 		}
 		if got != c.want {
-			t.Errorf("%s:\ngot  %q\nwant %q (%s)", c.name, got, c.want, tu.Output)
+			t.Errorf("%s:\ngot  %q\nwant %q (%s)", c.name, got, c.want, msg)
 		}
+	}
+}
+
+// A string over several lines may hold a bracket: with the block's end taken there, the edit
+// said "written" and left the rest of the old function in the file.
+func TestEditBlockWithBracketInMultiLineString(t *testing.T) {
+	a, s := newTestAgent(t)
+	path := filepath.Join(s.Cwd, "page.js")
+	const rest = "\n\nfunction other() {\n  return 1;\n}\n"
+	if err := os.WriteFile(path, []byte("function page() {\n  const html = `\n    }\n  `;\n  save(html);\n  return html;\n}"+rest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var tc toolCall
+	tc.Function.Name = "edit_file"
+	tc.Function.Arguments = `{"path":"page.js","start":"function page() {","end":"}","new_text":"function page() {\n  return 2;\n}"}`
+	tu, _ := a.runToolCall(context.Background(), s.ID, tc)
+	got, err := os.ReadFile(path)
+	if want := "function page() {\n  return 2;\n}" + rest; err != nil || string(got) != want {
+		t.Errorf("%s (%v)\ngot  %q\nwant %q", tu.Output, err, got, want)
 	}
 }
 

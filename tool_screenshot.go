@@ -23,8 +23,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 )
 
 // Replay rebuilds a screenshot from the stored bytes (ToolUse.ImageID), never by
@@ -49,44 +47,23 @@ var (
 )
 
 var screenshotTool = Tool{
-	Def: map[string]any{
-		"type": "function",
-		"function": map[string]any{
-			"name": "screenshot",
-			"description": "Render a local HTML/SVG/image file with headless Firefox and look at the result. " +
-				"Use it to CHECK a rendering you changed (CSS, template, generated page) instead of asking the user whether it looks right. " +
-				"Point `path` at the BUILT file the user sees, not the source template it was generated from. " +
-				"`selector` puts one element at the top of the shot: that is how you inspect a block of a long page without pushing a huge image into the prompt. " +
-				"A screenshot tells you WHETHER something is off, not by how much: for a distance, measure it as a number instead.",
-			"parameters": map[string]any{
-				"type":     "object",
-				"required": []string{"path"},
-				"properties": map[string]any{
-					"path": map[string]any{
-						"type":        "string",
-						"description": "Project-relative path of the file to render, e.g. `out/index.html`. Must be inside the project; there is no URL mode.",
-					},
-					"region": map[string]any{
-						"type":        "array",
-						"items":       map[string]any{"type": "integer"},
-						"description": "Only for a picture file (.png, .jpg): [x, y, width, height] in the picture's own pixels, returned enlarged, for a close look at one part of a screen: {\"path\": \"shots/06-lane.png\", \"region\": [0, 560, 1500, 260]}. The reply for a whole picture states its size in pixels. Use this instead of cropping with a script.",
-					},
-					"selector": map[string]any{
-						"type":        "string",
-						"description": "Optional CSS selector. Its first match is scrolled to the top of the shot, and the reply says whether it matched and where it sits.",
-					},
-					"width": map[string]any{
-						"type":        "integer",
-						"description": fmt.Sprintf("Viewport width in px. Default %d, max %d.", screenshotDefaultWidth, screenshotMaxWidth),
-					},
-					"height": map[string]any{
-						"type":        "integer",
-						"description": fmt.Sprintf("Viewport height in px. Default %d, max %d. A taller shot captures more of the page and costs more; prefer `selector`.", screenshotDefaultHeight, screenshotMaxHeight),
-					},
-				},
+	Def: define("screenshot",
+		"Render a local HTML/SVG/image file with headless Firefox and look at the result. "+
+			"Use it to CHECK a rendering you changed (CSS, template, generated page) instead of asking the user whether it looks right. "+
+			"Point `path` at the BUILT file the user sees, not the source template it was generated from. "+
+			"`selector` puts one element at the top of the shot: that is how you inspect a block of a long page without pushing a huge image into the prompt. "+
+			"A screenshot tells you WHETHER something is off, not by how much: for a distance, measure it as a number instead.",
+		[]string{"path"}, map[string]any{
+			"path": prop("string", "Project-relative path of the file to render, e.g. `out/index.html`. Must be inside the project; there is no URL mode."),
+			"region": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "integer"},
+				"description": "Only for a picture file (.png, .jpg): [x, y, width, height] in the picture's own pixels, returned enlarged, for a close look at one part of a screen: {\"path\": \"shots/06-lane.png\", \"region\": [0, 560, 1500, 260]}. The reply for a whole picture states its size in pixels. Use this instead of cropping with a script.",
 			},
-		},
-	},
+			"selector": prop("string", "Optional CSS selector. Its first match is scrolled to the top of the shot, and the reply says whether it matched and where it sits."),
+			"width":    prop("integer", fmt.Sprintf("Viewport width in px. Default %d, max %d.", screenshotDefaultWidth, screenshotMaxWidth)),
+			"height":   prop("integer", fmt.Sprintf("Viewport height in px. Default %d, max %d. A taller shot captures more of the page and costs more; prefer `selector`.", screenshotDefaultHeight, screenshotMaxHeight)),
+		}),
 	// Only a fallback: real success goes through dispatchScreenshot.
 	Execute: screenshotExecuteFallback,
 }
@@ -384,22 +361,7 @@ func (a *agent) attachRenderedScreen(ctx context.Context, sid, rawArgs, result s
 		if stem == "" {
 			return false
 		}
-		inName := func(r rune) bool {
-			return r == '-' || r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
-		}
-		for rest, off := cmd, 0; ; {
-			i := strings.Index(rest, stem)
-			if i < 0 {
-				return false
-			}
-			at := off + i
-			before, _ := utf8.DecodeLastRuneInString(cmd[:at])
-			after, _ := utf8.DecodeRuneInString(cmd[at+len(stem):])
-			if !inName(before) && !inName(after) {
-				return true
-			}
-			rest, off = rest[i+1:], at+1
-		}
+		return regexp.MustCompile(`(^|[^\pL\p{Nd}_-])` + regexp.QuoteMeta(stem) + `([^\pL\p{Nd}_-]|$)`).MatchString(cmd)
 	}
 	rank := func(p string) int {
 		switch {
@@ -529,8 +491,9 @@ func sideBySide(specPath string, render []byte) ([]byte, error) {
 		return nil, fmt.Errorf("the render: %w", err)
 	}
 	h := right.Bounds().Dy()
-	scaled := scaleToHeight(left, h)
-	lw, rw := scaled.Bounds().Dx(), right.Bounds().Dx()
+	lb := left.Bounds()
+	lw, rw := max(1, lb.Dx()*h/max(1, lb.Dy())), right.Bounds().Dx()
+	scaled := scalePicture(left, lb, lw, h)
 	out := image.NewRGBA(image.Rect(0, 0, lw+sideBySideGap+rw, h))
 	draw.Draw(out, out.Bounds(), &image.Uniform{color.Gray{Y: 128}}, image.Point{}, draw.Src)
 	draw.Draw(out, image.Rect(0, 0, lw, h), scaled, image.Point{}, draw.Src)
@@ -542,11 +505,9 @@ func sideBySide(specPath string, render []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// scaleToHeight averages the source pixels each target pixel covers, so a downscale keeps
-// thin lines; an upscale repeats pixels.
-func scaleToHeight(src image.Image, h int) *image.RGBA {
-	b := src.Bounds()
-	w := max(1, b.Dx()*h/max(1, b.Dy()))
+// scalePicture draws b of src at w x h. It averages the source pixels each target pixel
+// covers, so a downscale keeps thin lines; an upscale repeats pixels.
+func scalePicture(src image.Image, b image.Rectangle, w, h int) *image.RGBA {
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
 	for y := 0; y < h; y++ {
 		y0 := b.Min.Y + y*b.Dy()/h
@@ -586,23 +547,8 @@ func downscalePNG(data []byte, max int) []byte {
 	if f == 1 {
 		return data
 	}
-	nw, nh := w/f, h/f
-	dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
-	n := uint32(f * f)
-	for y := 0; y < nh; y++ {
-		for x := 0; x < nw; x++ {
-			var r, g, bl, a uint32
-			for dy := 0; dy < f; dy++ {
-				for dx := 0; dx < f; dx++ {
-					cr, cg, cb, ca := src.At(b.Min.X+x*f+dx, b.Min.Y+y*f+dy).RGBA()
-					r, g, bl, a = r+cr, g+cg, bl+cb, a+ca
-				}
-			}
-			dst.Set(x, y, color.RGBA64{uint16(r / n), uint16(g / n), uint16(bl / n), uint16(a / n)})
-		}
-	}
 	var out bytes.Buffer
-	if err := png.Encode(&out, dst); err != nil {
+	if err := png.Encode(&out, scalePicture(src, image.Rect(b.Min.X, b.Min.Y, b.Min.X+w/f*f, b.Min.Y+h/f*f), w/f, h/f)); err != nil {
 		return data
 	}
 	return out.Bytes()
@@ -618,27 +564,18 @@ func pngsWrittenSince(root string, t time.Time) []string {
 		mod  time.Time
 	}
 	var all []found
-	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.IsDir() {
-			if path != root && skipWalkDir(d.Name()) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
+	walkFiles(root, func(path, _ string, d os.DirEntry) bool {
 		if !strings.EqualFold(filepath.Ext(path), ".png") {
-			return nil
+			return true
 		}
 		info, err := d.Info()
 		if err != nil {
-			return nil
+			return true
 		}
 		if mod := info.ModTime(); !mod.Before(t) || mod.Nanosecond() == 0 && !mod.Before(t.Truncate(time.Second)) {
 			all = append(all, found{path, mod})
 		}
-		return nil
+		return true
 	})
 	slices.SortStableFunc(all, func(x, y found) int { return y.mod.Compare(x.mod) })
 	paths := make([]string, len(all))
@@ -686,13 +623,7 @@ func (a *agent) viewPicture(ctx context.Context, sid string, sess *Session, rel,
 		for (f+1)*max(cut.Dx(), cut.Dy()) <= pictureRegionMaxSide {
 			f++
 		}
-		dst := image.NewRGBA(image.Rect(0, 0, cut.Dx()*f, cut.Dy()*f))
-		for yy := 0; yy < dst.Bounds().Dy(); yy++ {
-			for xx := 0; xx < dst.Bounds().Dx(); xx++ {
-				dst.Set(xx, yy, img.At(b.Min.X+cut.Min.X+xx/f, b.Min.Y+cut.Min.Y+yy/f))
-			}
-		}
-		src = dst
+		src = scalePicture(img, cut.Add(b.Min), cut.Dx()*f, cut.Dy()*f)
 		what = fmt.Sprintf("%s, region x %d-%d, y %d-%d, enlarged %dx", what, cut.Min.X, cut.Max.X, cut.Min.Y, cut.Max.Y, f)
 	}
 	var buf bytes.Buffer

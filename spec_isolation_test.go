@@ -38,7 +38,7 @@ func TestSpecTestRunMustStayInItsTempDir(t *testing.T) {
 	cfg.TestCmd = `echo scratch > "$TMPDIR/scratch.txt"`
 	writeTree(t, sess.Cwd, map[string]string{"rust/tests/switch.rs": "#[test]\nfn f0_1_switches() { let _ = 1; }\n"})
 	cfg.reopen([]string{"F0.1"})
-	if done, _, err := r.finishRound(t.Context(), specWork{Item: "F0.1", Redo: true, Isolation: cfg.Isolation}, nil, sess.toolMark(), time.Now(), nil); err != nil || !done {
+	if done, _, err := r.finishRound(t.Context(), specWork{Item: "F0.1", Redo: true, specFirst: specFirst{Isolation: cfg.Isolation}}, nil, sess.toolMark(), time.Now(), nil); err != nil || !done {
 		t.Fatalf("done=%v err=%v reason=%q", done, err, r.reasons["F0.1"])
 	}
 	if cfg.Isolation != "" {

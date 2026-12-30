@@ -21,33 +21,26 @@ import (
 	"time"
 )
 
-// No Client.Timeout: generations stream unbounded until ctx cancel. The wait for the first
-// byte is postChat's.
-var llmHTTPClient = &http.Client{
-	Transport: &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout:   30 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          100,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-	},
-}
+// httpClient serves the LLM calls, the probes and the update check. It has no limit of its own:
+// a generation streams unbounded until ctx cancel, a llama.cpp router answers /props?model= only
+// once the model has loaded (minutes), and the wait for a first byte is postChat's.
+var httpClient = func() *http.Client {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Proxy = nil
+	return &http.Client{Transport: t}
+}()
 
-// No ResponseHeaderTimeout: a llama.cpp router answers /props?model= only once
-// the model has loaded (minutes); the probe's ctx bounds that wait.
-var metaHTTPClient = &http.Client{
-	Transport: &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout:   30 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		TLSHandshakeTimeout: 10 * time.Second,
-		IdleConnTimeout:     90 * time.Second,
-	},
+// request is a request to the entry's server, with the headers every one of them carries.
+func (c *LLMConnection) request(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.endpoint(path), body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", userAgent())
+	if c.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	}
+	return req, nil
 }
 
 type llmMessage struct {
@@ -650,15 +643,11 @@ func (a *agent) llmStream(ctx context.Context, sid string, conn *LLMConnection, 
 
 	reqCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	httpReq, err := http.NewRequestWithContext(reqCtx, "POST", conn.endpoint("/v1/chat/completions"), bytes.NewReader(body))
+	httpReq, err := conn.request(reqCtx, "POST", "/v1/chat/completions", bytes.NewReader(body))
 	if err != nil {
 		return "", nil, "", err
 	}
-	httpReq.Header.Set("User-Agent", userAgent())
 	httpReq.Header.Set("Content-Type", "application/json")
-	if conn.APIKey != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+conn.APIKey)
-	}
 
 	resp, err := a.postChat(sid, conn, httpReq, cancel)
 	if err != nil {
@@ -705,7 +694,7 @@ func (a *agent) postChat(sid string, conn *LLMConnection, req *http.Request, can
 	}
 	done := make(chan answer, 1)
 	go func() {
-		resp, err := llmHTTPClient.Do(req)
+		resp, err := httpClient.Do(req)
 		done <- answer{resp, err}
 	}()
 	quiet, told := 0, false
@@ -741,15 +730,11 @@ func serverLoad(ctx context.Context, conn *LLMConnection) (working, waiting int)
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	for _, path := range []string{"/upstream/" + url.PathEscape(conn.Model) + "/metrics", "/metrics"} {
-		req, err := http.NewRequestWithContext(ctx, "GET", conn.endpoint(path), nil)
+		req, err := conn.request(ctx, "GET", path, nil)
 		if err != nil {
 			return 0, 0
 		}
-		req.Header.Set("User-Agent", userAgent())
-		if conn.APIKey != "" {
-			req.Header.Set("Authorization", "Bearer "+conn.APIKey)
-		}
-		resp, err := metaHTTPClient.Do(req)
+		resp, err := httpClient.Do(req)
 		if err != nil {
 			return 0, 0
 		}
@@ -774,6 +759,7 @@ func serverLoad(ctx context.Context, conn *LLMConnection) (working, waiting int)
 
 // The zero value means the server could not be reached.
 type probeResult struct {
+	server, model   string
 	Reachable       bool // got 200 from any probe endpoint
 	ModelKnown      bool // /v1/models enumerated models, so ModelLoaded is meaningful
 	ModelLoaded     bool // the configured model was in the enumeration
@@ -816,6 +802,7 @@ func probeLLM(ctx context.Context, conn *LLMConnection) probeResult {
 		r.SlotCtx = cmp.Or(r.SlotCtx, p.SlotCtx)
 		r.TotalSlots = cmp.Or(r.TotalSlots, p.TotalSlots)
 	}
+	r.server, r.model = conn.Server, conn.Model
 
 	if r.Reachable {
 		slog.Info("probeLLM", "model", conn.Model, "loaded", r.ModelLoaded, "image", r.ImageSupport, "ctx", r.ContextSize)
@@ -828,16 +815,12 @@ func probeLLM(ctx context.Context, conn *LLMConnection) probeResult {
 // false means unusable through this endpoint, and the reason is already logged.
 func probeGetJSON(ctx context.Context, conn *LLMConnection, path, who string, v any) bool {
 	url := conn.endpoint(path)
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	req, err := conn.request(ctx, "GET", path, nil)
 	if err != nil {
 		slog.Info(who+": unusable request URL", "url", url, "err", err)
 		return false
 	}
-	req.Header.Set("User-Agent", userAgent())
-	if conn.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+conn.APIKey)
-	}
-	resp, err := metaHTTPClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		slog.Info(who+": request failed", "url", url, "err", err)
 		return false
@@ -959,7 +942,7 @@ func (a *agent) connForBackgroundLLM() *LLMConnection {
 func (a *agent) setSettings(s Settings) {
 	if len(s.LLM) > 0 {
 		c := &s.LLM[0]
-		if p := a.connProbe[c.Server+"\x00"+c.Model]; c.Parallel == nil && p.TotalSlots > 0 {
+		if p := a.connProbe; c.Parallel == nil && p.TotalSlots > 0 && p.server == c.Server && p.model == c.Model {
 			n := p.TotalSlots
 			c.Parallel = &n
 		}

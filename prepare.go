@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -63,9 +61,6 @@ const (
 type fixProblem struct {
 	desc   string
 	prompt string
-	// notice is said and done with: there is nothing to accept, usually because nobody is
-	// there to answer. Offering it would ask "fix it?" over an empty prompt.
-	notice bool
 	// install runs in Go instead of dispatching a model turn: nothing needs judgement
 	// when the project's languages already say what to install and how.
 	install func(ctx context.Context, sid string)
@@ -222,7 +217,6 @@ func (a *agent) ensureLLM(ctx context.Context, sess *Session, sid string) {
 	ready := func() bool {
 		return a.hasReachableLLM() && a.mainSlotTokens.Load() >= minSlotTokens
 	}
-	forceRetry := false
 	// reload reports whether a settings file exists; one that fails to parse keeps the previous settings.
 	reload := func() bool {
 		loaded, err := loadSettings(sess.Cwd)
@@ -240,10 +234,10 @@ func (a *agent) ensureLLM(ctx context.Context, sess *Session, sid string) {
 	if sess.llmProblem != "" {
 		unread = len(llmRetryPauses)
 	}
-	for attempt := 0; ; attempt++ {
+	for {
 		// Unchanged file and gates holding: nothing to reload or probe.
 		currentHash := hashSettingsFiles(sess.Cwd)
-		if !forceRetry && currentHash != "" && currentHash == sess.llmHash && ready() {
+		if currentHash != "" && currentHash == sess.llmHash && ready() {
 			sess.llmProblem = ""
 			return
 		}
@@ -301,7 +295,6 @@ func (a *agent) ensureLLM(ctx context.Context, sess *Session, sid string) {
 			}
 		}
 		a.CompleteToolCall(ctx, sid, tcId, []ToolCallContent{TextContent("Retrying LLM probe")})
-		forceRetry = true
 	}
 }
 
@@ -342,93 +335,57 @@ func (a *agent) scaffoldSettings(ctx context.Context, cwd string, sid string) {
 	a.say(ctx, sid, "Wrote "+path+" with placeholder values."+gitignoreNote+" Edit `server` and `model` to match your LLM server, then click Retry below. If it is not in your editor's file tree, refresh: agent-created files do not always show up live. Optional: to share it across every project, move the edited file to ~/.config/codehalter/settings.toml on the host, then restart the container: until then it still sees the old global file.\n\n")
 }
 
-// hashSettingsFiles returns "" only when neither settings file exists; an empty global one counts as absent.
+// hashSettingsFiles covers the file in use and its path; "" when there is none.
 func hashSettingsFiles(cwd string) string {
-	h := sha256.New()
-	written := false
-	if path, err := globalSettingsPath(); err == nil {
-		if data, err := os.ReadFile(path); err == nil && len(data) > 0 {
-			h.Write(data)
-			written = true
+	for _, src := range settingsSources(cwd) {
+		if src.Active {
+			data, _ := os.ReadFile(src.Path)
+			return shortHash(src.Path + "\x00" + string(data))
 		}
 	}
-	h.Write([]byte{0})
-	if data, err := os.ReadFile(filepath.Join(cwd, sessionDir, "settings.toml")); err == nil {
-		h.Write(data)
-		written = true
-	}
-	if !written {
-		return ""
-	}
-	return hex.EncodeToString(h.Sum(nil))
+	return ""
 }
 
 func (a *agent) hasReachableLLM() bool {
 	a.cfgMu.RLock()
 	defer a.cfgMu.RUnlock()
-	for _, p := range a.connProbe {
-		if p.Reachable {
-			return true
-		}
-	}
-	return false
+	return a.connProbe.Reachable
 }
 
 func (a *agent) probeLLMEntry(ctx context.Context) {
-	a.cfgMu.RLock()
-	conns := slices.Clone(a.settings.LLM)
-	a.cfgMu.RUnlock()
+	conn := a.llmConn()
 	a.mainSlotTokens.Store(0)
-	if len(conns) == 0 {
-		a.cfgMu.Lock()
-		a.connProbe = map[string]probeResult{}
-		a.cfgMu.Unlock()
-		a.imagesSupported.Store(false)
-		return
-	}
-	results := []probeResult{probeLLM(ctx, &conns[0])}
-	probes := map[string]probeResult{conns[0].Server + "\x00" + conns[0].Model: results[0]}
+	probe := probeLLM(ctx, conn)
 	// Under cfgMu: a prior turn's background call may be reading a.settings.LLM and a.connSem.
 	a.cfgMu.Lock()
-	a.connProbe = probes
+	defer a.cfgMu.Unlock()
+	a.connProbe, a.mainSlotWhy = probe, ""
+	a.imagesSupported.Store(conn.takesImages(probe))
+	if conn == nil {
+		return
+	}
 	a.setSettings(a.settings)
 	// LLM[0] holds the session's KV cache, so its per-slot window sizes compaction. A declared
 	// context_size or /v1/models' -c is a total and is divided by the slot count.
 	slots := a.settings.LLM[0].parallelCap()
-	a.cfgMu.Unlock()
-
-	var why string
+	total := 0
 	switch {
-	case conns[0].ContextSize != nil && *conns[0].ContextSize > 0:
-		a.mainSlotTokens.Store(int64(*conns[0].ContextSize / slots))
-		why = fmt.Sprintf("context_size %d in settings.toml", *conns[0].ContextSize)
+	case conn.ContextSize != nil && *conn.ContextSize > 0:
+		total, a.mainSlotWhy = *conn.ContextSize, fmt.Sprintf("context_size %d in settings.toml", *conn.ContextSize)
+	case probe.SlotCtx > 0:
+		a.mainSlotTokens.Store(int64(probe.SlotCtx))
+		a.mainSlotWhy = fmt.Sprintf("per-slot n_ctx %d reported by the server", probe.SlotCtx)
+	case probe.ContextSize > 0:
+		total, a.mainSlotWhy = probe.ContextSize, fmt.Sprintf("n_ctx %d reported by the server", probe.ContextSize)
+	}
+	if total > 0 {
+		a.mainSlotTokens.Store(int64(total / slots))
 		if slots > 1 {
-			why += fmt.Sprintf(" ÷ %d slots", slots)
-		}
-	case results[0].SlotCtx > 0:
-		a.mainSlotTokens.Store(int64(results[0].SlotCtx))
-		why = fmt.Sprintf("per-slot n_ctx %d reported by the server", results[0].SlotCtx)
-	case results[0].ContextSize > 0:
-		a.mainSlotTokens.Store(int64(results[0].ContextSize / slots))
-		why = fmt.Sprintf("n_ctx %d reported by the server", results[0].ContextSize)
-		if slots > 1 {
-			why += fmt.Sprintf(" ÷ %d slots", slots)
+			a.mainSlotWhy += fmt.Sprintf(" ÷ %d slots", slots)
 		}
 	}
-	a.cfgMu.Lock()
-	a.mainSlotWhy = why
-	a.cfgMu.Unlock()
 	slog.Info("probeLLMEntry", "slots", slots, "mainSlotTokens", a.mainSlotTokens.Load(),
-		"slotCtx", results[0].SlotCtx, "totalCtx", results[0].ContextSize, "totalSlots", results[0].TotalSlots)
-	// Only LLM[0] consumes images, and ACP advertises one agent-wide image capability.
-	switch {
-	case conns[0].ImageSupport != nil:
-		a.imagesSupported.Store(*conns[0].ImageSupport)
-	case results[0].Reachable:
-		a.imagesSupported.Store(results[0].ImageSupport)
-	default:
-		a.imagesSupported.Store(false)
-	}
+		"slotCtx", probe.SlotCtx, "totalCtx", probe.ContextSize, "totalSlots", probe.TotalSlots)
 }
 
 func (a *agent) renderLLMStatus() string {
@@ -437,7 +394,7 @@ func (a *agent) renderLLMStatus() string {
 	path := a.settings.path
 	ignored := a.settings.ignoredLLM
 	retired := slices.Clone(a.settings.retired)
-	probes := a.connProbe
+	pr := a.connProbe
 	slotWhy := a.mainSlotWhy
 	a.cfgMu.RUnlock()
 	if len(conns) == 0 {
@@ -457,7 +414,6 @@ func (a *agent) renderLLMStatus() string {
 	}
 	c := conns[0]
 	label := (&Settings{LLM: conns}).slotLabel()
-	pr := probes[c.Server+"\x00"+c.Model]
 	if !pr.Reachable {
 		fmt.Fprintf(&b, "🟡 %s: unreachable at %s: start your server or fix the server url. Codehalter cannot run any prompt until it comes back.\n\n", label, c.Server)
 		return b.String()
@@ -545,7 +501,7 @@ func (a *agent) checkEnv(sess *Session, sid string) []fixProblem {
 
 	var probs []fixProblem
 	if !checkDone(sess.Cwd, checkSyntaxTools) {
-		if gaps := detectSyntaxGaps(stacks, sess.Cwd); len(gaps) > 0 {
+		if gaps := detectSyntaxGaps(stacks); len(gaps) > 0 {
 			markCheckDone(sess.Cwd, checkSyntaxTools)
 			probs = append(probs, syntaxToolProblem(a, sess.Cwd, gaps))
 		}
@@ -717,51 +673,24 @@ func (a *agent) notifyCapabilities(ctx context.Context, sess *Session, sid strin
 	a.say(ctx, sid, b.String())
 }
 
-// proposeInstall is proposeFix for a card whose accepted branch needs no model: the
-// project's languages already say what to install, and the distro says how. Without an
-// answer it installs nothing and only prints the commands, so a scripted run is told,
-// never blocked and never given a package manager run it did not ask for.
-func (a *agent) proposeInstall(ctx context.Context, sid string, p fixProblem) {
-	// No listed first: an install writes into the image, and a scripted run whose input
-	// ran out takes the first option, so that one has to land on Not now.
-	ok, tcId, err := a.askNoYesWithCard(ctx, sid, p.desc, "think", "Install", "Not now")
-	if err != nil {
-		a.FailToolCall(ctx, sid, tcId, err.Error())
-		return
-	}
-	if !ok {
-		a.CompleteToolCall(ctx, sid, tcId, []ToolCallContent{TextContent("Not now: codehalter writes without a parse check for those files until the tools are there.")})
-		return
-	}
-	a.CompleteToolCall(ctx, sid, tcId, []ToolCallContent{TextContent("Installing with this container's package manager.")})
-	p.install(ctx, sid)
-}
-
 func (a *agent) proposeFix(ctx context.Context, sid string, p fixProblem) {
-	if p.notice {
-		a.say(ctx, sid, "\n"+p.desc+"\n")
+	title, yes, no := p.desc, "Do it", "Skip"
+	doing, skipped := "Dispatching: "+p.prompt, "Skipped: fix it manually when convenient"
+	if p.install != nil {
+		yes, no = "Install", "Not now"
+		doing, skipped = "Installing with this container's package manager.", "Not now: codehalter writes without a parse check for those files until the tools are there."
+	} else if !strings.HasSuffix(title, "?") {
+		title += " (fix it?)"
+	}
+	// No listed first: a scripted run takes the first option, and an unasked AGENT.md
+	// cost one of them 16 of its 196 requests.
+	if !a.confirm(ctx, sid, a.askNoYesWithCard, title, yes, no, doing, skipped) {
 		return
 	}
 	if p.install != nil {
-		a.proposeInstall(ctx, sid, p)
+		p.install(ctx, sid)
 		return
 	}
-	title := p.desc
-	if !strings.HasSuffix(title, "?") {
-		title += " (fix it?)"
-	}
-	// Skip listed first: a scripted run takes the first option, and an unasked AGENT.md
-	// cost one of them 16 of its 196 requests.
-	ok, tcId, err := a.askNoYesWithCard(ctx, sid, title, "think", "Do it", "Skip")
-	if err != nil {
-		a.FailToolCall(ctx, sid, tcId, err.Error())
-		return
-	}
-	if !ok {
-		a.CompleteToolCall(ctx, sid, tcId, []ToolCallContent{TextContent("Skipped: fix it manually when convenient")})
-		return
-	}
-	a.CompleteToolCall(ctx, sid, tcId, []ToolCallContent{TextContent("Dispatching: " + p.prompt)})
 	sess := a.getSession(sid)
 	if sess == nil {
 		return

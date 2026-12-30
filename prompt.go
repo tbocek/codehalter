@@ -625,12 +625,6 @@ func (a *agent) runTurn(ctx context.Context, sid string, typed bool) error {
 	result, err := a.orchestrate(ctx, sid)
 	a.settleCheck(sid, ctx.Err() != nil)
 
-	// On every exit path: fold-all can't note a turn after the fact, so a skipped
-	// note is silent loss. Only enqueues.
-	if sess != nil {
-		a.backgroundSummarise(sess)
-	}
-
 	if err != nil {
 		return err
 	}
@@ -701,9 +695,7 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 	sess.rt.mu.Unlock()
 
 	request := sess.lastUserText() // before planning adds its own user messages
-	sess.rt.mu.Lock()
-	audit, verify := sess.rt.specAudit, sess.rt.specVerify
-	sess.rt.mu.Unlock()
+	audit, verify := sess.rt.specAudit.Load(), sess.rt.specVerify.Load()
 	// The first step gets the request itself and decides how big it is: it answers a question and
 	// makes a small change at once, and plans only work of several parts (its submit_plan is the plan).
 	// A planning pass before every request cost a small one more tokens than the work.
@@ -799,7 +791,6 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 				if n := len(outcome.Result.ToolUses); (n >= foldFailedMinCalls || n > 1 && size >= checkpointTokens) && strings.TrimSpace(result) != "" {
 					note := fmt.Sprintf("[codehalter] This step is done; it took %d tool calls. Its transcript is left out from here on: read a file again when you need its content. Its result:\n\n%s",
 						n, result)
-					sess.waitSummarise()
 					if sess.foldSpan(execFrom+1, sess.messageCount(), note) {
 						slog.Info("folded a finished step", "sid", sid, "calls", n, "from", execFrom+1)
 					}
@@ -958,7 +949,9 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 			return lastResult, err
 		}
 		if len(newPlan.Subtasks) == 0 {
-			a.say(ctx, sid, "Replan produced no further subtasks: stopping.\n")
+			// Its answer, or its question to the user, is what is left to say.
+			lastResult.Text = cmp.Or(newPlan.answer, "Replan produced no further subtasks: stopping.")
+			a.say(ctx, sid, lastResult.Text+"\n")
 			return lastResult, nil
 		}
 		// The planner has read the failed attempt; the next executor gets the new plan
@@ -966,7 +959,6 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 		if n := len(lastResult.ToolUses); failedFrom >= 0 && n >= foldFailedMinCalls {
 			note := fmt.Sprintf("[codehalter] This attempt made %d tool calls and failed: %s. %s Its transcript is left out from here on; what it found is in the replan below.",
 				n, failedReason, failureDigest(lastResult.ToolUses))
-			sess.waitSummarise()
 			if sess.foldSpan(failedFrom+1, replanFrom, note) {
 				slog.Info("folded a failed attempt", "sid", sid, "calls", n, "from", failedFrom+1, "to", replanFrom)
 			}

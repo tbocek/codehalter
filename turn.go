@@ -16,6 +16,8 @@ type turnControl struct {
 	cancel  context.CancelFunc
 	running bool
 	stopped bool // the last turn ended by the user's Stop; queued input waits for the next prompt
+	// stopIdle takes back what noteWhenIdle armed; never nil once a turn has ended.
+	stopIdle func()
 	// waiters are prompts parked before taking the turn (awaitStartup): Stop reaches them too.
 	waiters    map[int]func()
 	nextWaiter int
@@ -78,6 +80,7 @@ func (a *agent) holdTurn(parent context.Context, sess *Session, wait bool) (ctx 
 	sess.ctl.running = true
 	sess.ctl.stopped = false
 	sess.ctl.mu.Unlock()
+	sess.stopIdleNotes()
 	release = func() {
 		// Background ctx: the turn's own may be cancelled already.
 		sess.phaseMu.Lock()
@@ -96,9 +99,19 @@ func (a *agent) holdTurn(parent context.Context, sess *Session, wait bool) (ctx 
 		}
 		sess.ctl.mu.Unlock()
 		cancel()
+		a.noteWhenIdle(sess)
 		sess.ctl.held.Unlock()
 	}
 	return ctx, release, true
+}
+
+func (s *Session) stopIdleNotes() {
+	s.ctl.mu.Lock()
+	stop := s.ctl.stopIdle
+	s.ctl.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
 }
 
 // Text or a note arriving during a drained turn joins that turn, so a small cap

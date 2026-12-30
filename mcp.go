@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,11 +30,11 @@ import (
 // Exactly one of stdio (command/args/env) or HTTP (url/headers); comment an entry out to disable it.
 type MCPServerConfig struct {
 	Name    string            `toml:"name"`
-	Command string            `toml:"command"`
-	Args    []string          `toml:"args"`
-	Env     map[string]string `toml:"env"`
-	URL     string            `toml:"url"`
-	Headers map[string]string `toml:"headers"`
+	Command string            `toml:"command,omitempty"`
+	Args    []string          `toml:"args,omitempty"`
+	Env     map[string]string `toml:"env,omitempty"`
+	URL     string            `toml:"url,omitempty"`
+	Headers map[string]string `toml:"headers,omitempty"`
 }
 
 type mcpRequest struct {
@@ -56,16 +57,8 @@ type mcpResponse struct {
 	ID      *int64          `json:"id,omitempty"`
 	Method  string          `json:"method,omitempty"`
 	Result  json.RawMessage `json:"result,omitempty"`
-	Error   *mcpRPCError    `json:"error,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
 }
-
-type mcpRPCError struct {
-	Code    int             `json:"code"`
-	Message string          `json:"message"`
-	Data    json.RawMessage `json:"data,omitempty"`
-}
-
-func (e *mcpRPCError) Error() string { return fmt.Sprintf("mcp error %d: %s", e.Code, e.Message) }
 
 const (
 	// mcpModernVersion is the stateless revision: no handshake, no sessions, _meta on every request.
@@ -149,7 +142,7 @@ func (c *MCPClient) detectEra(ctx context.Context) error {
 	probeCtx, cancel := context.WithTimeout(ctx, mcpProbeTimeout)
 	raw, err := c.send(probeCtx, "server/discover", nil, nil)
 	cancel()
-	var rpc *mcpRPCError
+	var rpc *rpcError
 	switch {
 	case err == nil:
 		var disc struct {
@@ -249,14 +242,9 @@ type stdioTransport struct {
 	name   string
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
-	stdout io.ReadCloser
+	peer   *rpcPeer
 	stderr *ringWriter   // last bytes of stderr: the failure reason
 	done   chan struct{} // closed when the child process exits
-
-	writeMu sync.Mutex
-
-	pendingMu sync.Mutex
-	pending   map[int64]chan mcpResponse
 }
 
 type ringWriter struct {
@@ -313,115 +301,49 @@ func newStdioTransport(cfg MCPServerConfig, cwd string) (*stdioTransport, error)
 		return nil, fmt.Errorf("starting %s: %w", cfg.Command, err)
 	}
 	t := &stdioTransport{
-		name:    cfg.Name,
-		cmd:     cmd,
-		stdin:   stdin,
-		stdout:  stdout,
-		stderr:  stderr,
-		done:    make(chan struct{}),
-		pending: make(map[int64]chan mcpResponse),
+		name:   cfg.Name,
+		cmd:    cmd,
+		stdin:  stdin,
+		peer:   newRPCPeer(stdin, "mcp "+cfg.Name+": ", false),
+		stderr: stderr,
+		done:   make(chan struct{}),
 	}
-	go t.readLoop()
+	t.peer.mcp = true
+	go func() {
+		// Notifications and server-originated requests are dropped: we register for none.
+		t.peer.serve(stdout, func(*jsonrpcRequest) {})
+		err := cmd.Wait()
+		slog.Warn("mcp server exited", "name", t.name, "err", err, "stderr", truncate(stderr.String(), 800))
+		close(t.done)
+	}()
 	return t, nil
 }
 
-// Notifications and server-originated requests are dropped: we register for none.
-func (t *stdioTransport) readLoop() {
-	// stdout closing means the child exited: reap it and close done so pending sends fail fast.
-	defer func() {
-		err := t.cmd.Wait()
-		if se := t.stderr.String(); se != "" {
-			slog.Warn("mcp server exited", "name", t.name, "err", err, "stderr", truncate(se, 800))
-		} else {
-			slog.Warn("mcp server exited", "name", t.name, "err", err)
-		}
-		close(t.done)
-	}()
-	br := bufio.NewReader(t.stdout)
-	for {
-		line, err := br.ReadString('\n')
-		if err != nil {
-			if !errors.Is(err, io.EOF) {
-				slog.Debug("mcp read error", "name", t.name, "error", err)
-			}
-			return
-		}
-		line = strings.TrimRight(line, "\r\n")
-		if line == "" {
-			continue
-		}
-		var resp mcpResponse
-		if err := json.Unmarshal([]byte(line), &resp); err != nil {
-			slog.Debug("mcp decode error", "name", t.name, "error", err, "line", truncate(line, 200))
-			continue
-		}
-		if resp.ID == nil {
-			continue
-		}
-		t.pendingMu.Lock()
-		ch, ok := t.pending[*resp.ID]
-		t.pendingMu.Unlock()
-		if !ok {
-			slog.Debug("mcp: response for unknown/late id", "name", t.name, "id", *resp.ID)
-			continue
-		}
-		// Non-blocking: a duplicate response must not wedge the read loop for every other call.
-		select {
-		case ch <- resp:
-		default:
-			slog.Debug("mcp: dropped duplicate response", "name", t.name, "id", *resp.ID)
-		}
-	}
-}
-
 func (t *stdioTransport) send(ctx context.Context, req mcpRequest) (mcpResponse, error) {
-	ch := make(chan mcpResponse, 1)
-	t.pendingMu.Lock()
-	t.pending[req.ID] = ch
-	t.pendingMu.Unlock()
-	defer func() {
-		t.pendingMu.Lock()
-		delete(t.pending, req.ID)
-		t.pendingMu.Unlock()
-	}()
-
-	if err := t.writeMessage(req); err != nil {
-		return mcpResponse{}, err
-	}
-	select {
-	case <-ctx.Done():
-		return mcpResponse{}, ctx.Err()
-	case <-t.done:
-		if se := t.stderr.String(); se != "" {
-			return mcpResponse{}, fmt.Errorf("server exited: %s", truncate(se, 400))
+	raw, err := t.peer.sendRequest(ctx, req.Method, req.Params)
+	if errors.Is(err, errRPCClosed) {
+		// stderr is complete only once the process is gone, which one that merely closed its
+		// stdout is not.
+		select {
+		case <-t.done:
+		case <-ctx.Done():
+			return mcpResponse{}, ctx.Err()
 		}
-		return mcpResponse{}, fmt.Errorf("server exited before responding")
-	case resp := <-ch:
-		return resp, nil
+		err = errors.New("server exited before responding")
+		if se := t.stderr.String(); se != "" {
+			err = fmt.Errorf("server exited: %s", truncate(se, 400))
+		}
 	}
+	return mcpResponse{Result: raw}, err
 }
 
 func (t *stdioTransport) notify(_ context.Context, n mcpNotification) error {
-	return t.writeMessage(n)
-}
-
-func (t *stdioTransport) writeMessage(msg any) error {
-	data, err := json.Marshal(msg)
-	if err != nil {
-		return err
-	}
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
-	if _, err := t.stdin.Write(data); err != nil {
-		return err
-	}
-	_, err = t.stdin.Write([]byte{'\n'})
-	return err
+	return t.peer.notify(n.Method, n.Params)
 }
 
 func (t *stdioTransport) close() {
 	t.stdin.Close()
-	// readLoop owns cmd.Wait; kill a server that ignores the EOF so readLoop unblocks.
+	// Kill a server that ignores the EOF, so the reader unblocks and reaps it.
 	select {
 	case <-t.done:
 	case <-time.After(500 * time.Millisecond):
@@ -982,40 +904,23 @@ func (a *agent) askMCPImport(ctx context.Context, sid string, fresh []acpMCPServ
 		}
 		options = append(options, map[string]any{"const": s.Name, "title": s.Name + ": " + summary})
 	}
-	raw, err := a.conn.sendRequest(ctx, "elicitation/create", map[string]any{
-		"sessionId": sid,
-		"mode":      "form",
-		"message": "Your editor is configured with MCP servers codehalter isn't using yet. " +
+	action, content, err := a.elicitForm(ctx, sid, "",
+		"Your editor is configured with MCP servers codehalter isn't using yet. "+
 			"Pick the ones to add to .codehalter/mcp.toml. The rest are written commented out, so you won't be asked again.",
-		"requestedSchema": map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				elicitMCPKey: map[string]any{
-					"type":  "array",
-					"title": "MCP servers to enable",
-					"items": map[string]any{"anyOf": options},
-				},
-			},
-		},
-	})
+		map[string]any{elicitMCPKey: map[string]any{
+			"type":  "array",
+			"title": "MCP servers to enable",
+			"items": map[string]any{"anyOf": options},
+		}}, []string{})
 	if err != nil {
 		slog.Warn("mcp import: elicitation failed", "err", err)
 		return nil
 	}
-	// Content values are a union (string, number, bool, string array), hence map[string]any.
-	var resp struct {
-		Action  string         `json:"action"`
-		Content map[string]any `json:"content"`
-	}
-	if err := json.Unmarshal(raw, &resp); err != nil {
-		slog.Warn("mcp import: undecodable elicitation response", "err", err)
-		return nil
-	}
-	if resp.Action != "accept" {
+	if action != "accept" {
 		return nil
 	}
 	picked := map[string]bool{}
-	values, _ := resp.Content[elicitMCPKey].([]any)
+	values, _ := content[elicitMCPKey].([]any)
 	for _, v := range values {
 		if name, ok := v.(string); ok {
 			picked[name] = true
@@ -1038,26 +943,15 @@ func mcpNameInFile(raw, name string) bool {
 }
 
 func mcpTOMLEntry(s acpMCPServer, commented bool) string {
-	var b strings.Builder
-	b.WriteString("[[server]]\n")
-	fmt.Fprintf(&b, "name = %q\n", s.Name)
+	cfg := MCPServerConfig{Name: s.Name, Command: s.Command, Args: s.Args, Env: nameValues(s.Env)}
 	if s.URL != "" {
-		fmt.Fprintf(&b, "url = %q\n", s.URL)
-		if t := tomlInlineTable(s.Headers); t != "" {
-			fmt.Fprintf(&b, "headers = %s\n", t)
-		}
-	} else {
-		fmt.Fprintf(&b, "command = %q\n", s.Command)
-		if len(s.Args) > 0 {
-			quoted := make([]string, len(s.Args))
-			for i, arg := range s.Args {
-				quoted[i] = strconv.Quote(arg)
-			}
-			fmt.Fprintf(&b, "args = [%s]\n", strings.Join(quoted, ", "))
-		}
-		if t := tomlInlineTable(s.Env); t != "" {
-			fmt.Fprintf(&b, "env = %s\n", t)
-		}
+		cfg = MCPServerConfig{Name: s.Name, URL: s.URL, Headers: nameValues(s.Headers)}
+	}
+	var b strings.Builder
+	enc := toml.NewEncoder(&b)
+	enc.Indent = ""
+	if err := enc.Encode(map[string][]MCPServerConfig{"server": {cfg}}); err != nil {
+		slog.Warn("mcp import: encoding", "server", s.Name, "err", err)
 	}
 	if !commented {
 		return "\n" + b.String()
@@ -1070,29 +964,12 @@ func mcpTOMLEntry(s acpMCPServer, commented bool) string {
 	return out.String()
 }
 
-func tomlInlineTable(kv []acpNameValue) string {
-	if len(kv) == 0 {
-		return ""
-	}
-	parts := make([]string, 0, len(kv))
+func nameValues(kv []acpNameValue) map[string]string {
+	m := make(map[string]string, len(kv))
 	for _, e := range kv {
-		parts = append(parts, tomlKey(e.Name)+" = "+strconv.Quote(e.Value))
+		m[e.Name] = e.Value
 	}
-	return "{ " + strings.Join(parts, ", ") + " }"
-}
-
-func tomlKey(k string) string {
-	if k == "" {
-		return `""`
-	}
-	for _, r := range k {
-		bare := r == '-' || r == '_' ||
-			(r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
-		if !bare {
-			return strconv.Quote(k)
-		}
-	}
-	return k
+	return m
 }
 
 // Close is checked: it is where a deferred write actually fails.
@@ -1169,18 +1046,15 @@ func (a *agent) reconcileMCP(ctx context.Context, cwd string) []mcpChange {
 		}
 	}
 
-	applied := make(map[string]MCPServerConfig, len(a.mcp.applied))
-	for _, c := range a.mcp.applied {
-		applied[c.Name] = c
-	}
+	// Diffed against what runs, so a failed start is tried again after the next edit. Only this
+	// function and shutdownMCP write clients, both under mcp.mu; a.mu is for the other readers.
+	running := maps.Clone(a.mcp.clients)
 
 	var changes []mcpChange
 
 	for name, want := range desired {
-		old, existed := applied[name]
-		if existed && old.Command == want.Command && old.URL == want.URL &&
-			slices.Equal(old.Args, want.Args) &&
-			maps.Equal(old.Env, want.Env) && maps.Equal(old.Headers, want.Headers) {
+		oldClient := running[name]
+		if oldClient != nil && reflect.DeepEqual(oldClient.cfg, want) {
 			continue
 		}
 
@@ -1195,7 +1069,6 @@ func (a *agent) reconcileMCP(ctx context.Context, cwd string) []mcpChange {
 		if a.mcp.clients == nil {
 			a.mcp.clients = make(map[string]*MCPClient)
 		}
-		oldClient := a.mcp.clients[name]
 		a.mcp.clients[name] = newClient
 		a.mu.Unlock()
 
@@ -1211,19 +1084,15 @@ func (a *agent) reconcileMCP(ctx context.Context, cwd string) []mcpChange {
 		}
 	}
 
-	for name := range applied {
+	for name, oldClient := range running {
 		if _, stillWanted := desired[name]; stillWanted {
 			continue
 		}
 		a.mu.Lock()
-		oldClient := a.mcp.clients[name]
 		delete(a.mcp.clients, name)
 		a.mu.Unlock()
-
 		a.tools.removePrefix(name + "__")
-		if oldClient != nil {
-			oldClient.Close()
-		}
+		oldClient.Close()
 		changes = append(changes, mcpChange{action: "stopped", name: name})
 	}
 
@@ -1231,13 +1100,5 @@ func (a *agent) reconcileMCP(ctx context.Context, cwd string) []mcpChange {
 	if ctx.Err() != nil {
 		a.mcp.appliedMtime = time.Time{}
 	}
-	// From what runs, not from the file (see mcpState.applied).
-	a.mcp.applied = a.mcp.applied[:0]
-	a.mu.Lock()
-	for _, c := range a.mcp.clients {
-		a.mcp.applied = append(a.mcp.applied, c.cfg)
-	}
-	a.mu.Unlock()
-
 	return changes
 }

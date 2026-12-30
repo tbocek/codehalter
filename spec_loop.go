@@ -105,12 +105,7 @@ func (a *agent) runSpecTurn(ctx context.Context, sid string, sess *Session, args
 // requestSpecStop ends the running loop at its next round boundary, not now. It
 // reports whether a stop was already asked for: Zed sends a typed `/spec stop` as
 // a cancel first and the text after, and the user hears it once.
-func (s *Session) requestSpecStop() (already bool) {
-	s.rt.mu.Lock()
-	defer s.rt.mu.Unlock()
-	already, s.rt.specStop = s.rt.specStop, true
-	return already
-}
+func (s *Session) requestSpecStop() (already bool) { return s.rt.specStop.Swap(true) }
 
 func (s *Session) setSpecHandoff(cmd string) {
 	s.rt.mu.Lock()
@@ -126,13 +121,7 @@ func (s *Session) takeSpecHandoff() string {
 	return cmd
 }
 
-func (s *Session) takeSpecStop() bool {
-	s.rt.mu.Lock()
-	defer s.rt.mu.Unlock()
-	stop := s.rt.specStop
-	s.rt.specStop = false
-	return stop
-}
+func (s *Session) takeSpecStop() bool { return s.rt.specStop.Swap(false) }
 
 func (s *Session) specFence() string {
 	s.rt.mu.Lock()
@@ -191,7 +180,8 @@ type specRoundResult struct {
 	TurnErr    string
 	TestsPass  bool
 	TestTail   string
-	Covered    bool // a test names the item; for setup, any test source exists
+	Covered    bool   // a test names the item; for setup, any test source exists
+	CoveredBy  string // the test file that names it
 	// Gates on what the round wrote: functions only tests reach, lint findings in
 	// its own lines, files grown past the size budget.
 	Unreachable []string
@@ -217,28 +207,6 @@ var testNoiseRe = regexp.MustCompile(`[0-9a-f]{12,}|\b\d+(?:\.\d+)?`)
 func specDecide(cfg *specConfig, item string, r specRoundResult, prev string) (done, block bool, reason, fails string) {
 	if r.Question != "" {
 		return false, true, "the planner asked a question instead of guessing", ""
-	}
-	switch {
-	case r.Mode == specModeRemove:
-		if r.TurnErr == "" && r.TestsPass && !r.Covered {
-			return true, false, "", ""
-		}
-	case r.Mode == specModeRefactor:
-		if r.TurnErr == "" && r.TestsPass && r.Committed && r.Improved && len(r.Lint)+len(r.Oversize) == 0 {
-			return true, false, "", ""
-		}
-	case r.Mode == specModeChange:
-		// The test for the OLD text still covers a changed item; the commit is the evidence of work.
-		if r.TurnErr == "" && r.Covered && r.TestsPass && r.Committed && len(r.PicturesUnseen)+len(r.PicturesDiffer)+len(r.PicturesBroken)+len(r.TestReview) == 0 &&
-			len(r.Unreachable)+len(r.StandIns)+len(r.Lint)+len(r.Oversize)+len(r.Unproven) == 0 {
-			return true, false, "", ""
-		}
-	default:
-		// A reopened item's old test still names it: like a change, it needs a commit.
-		if r.TurnErr == "" && r.Covered && r.TestsPass && len(r.UIUnseen)+len(r.PicturesUnseen)+len(r.PicturesDiffer)+len(r.PicturesBroken)+len(r.TestReview) == 0 && (r.Committed || !r.Redo) &&
-			len(r.Unreachable)+len(r.StandIns)+len(r.Lint)+len(r.Oversize)+len(r.Unproven) == 0 {
-			return true, false, "", ""
-		}
 	}
 	var why, kinds []string
 	add := func(kind, text string) {
@@ -273,14 +241,15 @@ func specDecide(cfg *specConfig, item string, r specRoundResult, prev string) (d
 	if r.Mode == specModeChange && !r.Committed && r.TurnErr == "" {
 		add("nochange", "the spec text changed but no code did: update the implementation AND its test to match the new text")
 	}
-	if r.Redo && !r.Committed && r.TurnErr == "" {
+	if r.Redo && !r.Committed && r.TurnErr == "" && r.Mode != specModeRemove {
 		add("nochange", "the item was sent back with /spec redo but no code changed: rebuild what falls short of the spec text")
 	}
-	if r.Mode == specModeRemove && r.Covered {
-		add("stillnamed", fmt.Sprintf("a test in the output directory still names %s", item))
-	}
 	switch {
-	case r.Covered, r.Mode == specModeRemove, r.Mode == specModeRefactor:
+	case r.Mode == specModeRemove:
+		if r.Covered {
+			add("stillnamed", fmt.Sprintf("a test in the output directory still names %s", item))
+		}
+	case r.Covered, r.Mode == specModeRefactor:
 	case r.Mode == specModeSetup:
 		add("notests", "no test source exists in the output directory yet")
 	default:
@@ -304,7 +273,7 @@ func specDecide(cfg *specConfig, item string, r specRoundResult, prev string) (d
 	for _, o := range r.Oversize {
 		add("oversize", o)
 	}
-	if r.Mode == specModeRefactor && !r.Improved && r.TurnErr == "" {
+	if r.Mode == specModeRefactor && !(r.Improved && r.Committed) && r.TurnErr == "" {
 		add("noprogress", "the refactoring made no measured progress ("+r.Debt+"): one of the numbers must go down and none up")
 	}
 	if !r.TestsPass {
@@ -316,7 +285,7 @@ func specDecide(cfg *specConfig, item string, r specRoundResult, prev string) (d
 		add("tests:"+testNoiseRe.ReplaceAllString(last, "#"), "the test command did not pass. The end of its output:\n\n```\n"+strings.TrimSpace(r.TestTail)+"\n```")
 	}
 	if len(why) == 0 {
-		add("unfinished", "the round did not finish the item")
+		return true, false, "", ""
 	}
 	if cfg.Attempts == nil {
 		cfg.Attempts = map[string]int{}
@@ -451,18 +420,7 @@ type specWork struct {
 	Debt     specDebt // refactor: measured when the round was picked
 	// LintMissing: why the linter did not run last round, so this one installs it.
 	LintMissing string
-	// Isolation: what codehalter's test run wrote outside its temp dir (specConfig.Isolation);
-	// this round isolates those tests first.
-	Isolation string
-	// Flaky: a test failed and then passed unchanged (specConfig.Flaky); this round
-	// makes it deterministic first.
-	Flaky string
-	// Snapshot: snapshot commands that drew the same code differently twice
-	// (specConfig.Snapshot); this round makes them deterministic first.
-	Snapshot string
-	// CacheDirs: build output git does not ignore, left out of the commits
-	// (specConfig.CacheDirs); this round makes git ignore it first.
-	CacheDirs string
+	specFirst   // asked of this round before its own work
 }
 
 func (r *specRun) say(ctx context.Context, s string) { r.a.say(ctx, r.sid, s) }
@@ -561,13 +519,9 @@ func (a *agent) runSpec(ctx context.Context, sid string, sess *Session, args str
 			return end, nil
 		}
 		r.say(ctx, "\n## /spec redo · finding what falls short\n\n")
-		sess.rt.mu.Lock()
-		sess.rt.specAudit = true
-		sess.rt.mu.Unlock()
+		sess.rt.specAudit.Store(true)
 		turnErr := a.runPromptTurn(ctx, sess, a.specAuditPrompt(sid, cfg, r.idx, r.testCmd()))
-		sess.rt.mu.Lock()
-		sess.rt.specAudit = false
-		sess.rt.mu.Unlock()
+		sess.rt.specAudit.Store(false)
 		if isCancelled(turnErr) {
 			return PromptResponse{StopReason: "cancelled"}, nil
 		}
@@ -722,7 +676,7 @@ func (a *agent) runSpec(ctx context.Context, sid string, sess *Session, args str
 
 		w.LintMissing = r.lintMissing
 		if w.Mode == specModeItem || w.Mode == specModeChange {
-			w.Flaky, w.Isolation, w.Snapshot, w.CacheDirs = cfg.Flaky, cfg.Isolation, cfg.Snapshot, cfg.CacheDirs
+			w.specFirst = cfg.specFirst
 		}
 		prompt, head := a.specRoundPrompt(sid, cfg, r.idx, w, r.testCmd(), r.lintCmd())
 		r.say(ctx, fmt.Sprintf("\n## /spec round %d · %s\n\n", round, head))
@@ -734,15 +688,15 @@ func (a *agent) runSpec(ctx context.Context, sid string, sess *Session, args str
 		// All the checks run once before the round is judged, so what they find costs a
 		// turn, not an attempt: one uncalled function once blocked a two-round item. When
 		// they find nothing, nothing ran since, and the judgement reuses them.
-		var clean *specInspection
+		var clean *specRoundResult
 		if turnErr == nil && (w.Mode == specModeItem || w.Mode == specModeChange) {
 			uses := sess.toolUsesSince(mark)
 			res := specRoundResult{Mode: w.Mode, Redo: w.Redo, Committed: true}
-			if covered, coveredBy, err := r.inspect(ctx, w, uses, started, true, &res); isCancelled(err) {
+			if err := r.inspect(ctx, w, uses, started, true, &res); isCancelled(err) {
 				return stopped()
 			} else if err == nil {
 				if done, _, findings, _ := specDecide(&specConfig{}, w.Item, res, ""); done {
-					clean = &specInspection{res, covered, coveredBy}
+					clean = &res
 				} else {
 					r.say(ctx, "🔎 Before this round counts: "+firstLine(findings)+"\n")
 					turnErr = a.runPromptTurn(ctx, sess, a.renderSpecPrompt(sid, "SPEC-CHECK.md", []string{
@@ -1320,14 +1274,8 @@ func (a *agent) specVerify(ctx context.Context, r *specRun) (PromptResponse, err
 	}
 	// Taken before the turns: a change another session makes meanwhile counts for the next check.
 	checked := time.Now()
-	r.sess.rt.mu.Lock()
-	r.sess.rt.specVerify = true
-	r.sess.rt.mu.Unlock()
-	defer func() {
-		r.sess.rt.mu.Lock()
-		r.sess.rt.specVerify = false
-		r.sess.rt.mu.Unlock()
-	}()
+	r.sess.rt.specVerify.Store(true)
+	defer r.sess.rt.specVerify.Store(false)
 	for i, changes := range parts {
 		label := ""
 		if len(parts) > 1 {
@@ -1382,22 +1330,13 @@ func (r *specRun) finalPass(ctx context.Context) error {
 
 // finishRound's err means cancelled, or a scan failure it already reported.
 // mark is the round's start in the session's tool log (toolMark).
-// specInspection is a pass of the checks that found nothing.
-type specInspection struct {
-	res       specRoundResult
-	covered   map[string]string
-	coveredBy string
-}
-
-func (r *specRun) finishRound(ctx context.Context, w specWork, turnErr error, mark int, started time.Time, clean *specInspection) (done, block bool, err error) {
+func (r *specRun) finishRound(ctx context.Context, w specWork, turnErr error, mark int, started time.Time, clean *specRoundResult) (done, block bool, err error) {
 	cfg, item := r.cfg, w.Item
 	uses := r.sess.toolUsesSince(mark)
 	res := specRoundResult{Mode: w.Mode, Redo: w.Redo}
-	var covered map[string]string
-	var coveredBy string
 	var q *specQuestionError
 	if clean != nil {
-		res, covered, coveredBy = clean.res, clean.covered, clean.coveredBy
+		res = *clean
 		res.Committed = false // what the commit below says
 	} else if errors.As(turnErr, &q) {
 		res.Question = q.Q.Question
@@ -1405,7 +1344,7 @@ func (r *specRun) finishRound(ctx context.Context, w specWork, turnErr error, ma
 		if turnErr != nil {
 			res.TurnErr = turnErr.Error()
 		}
-		if covered, coveredBy, err = r.inspect(ctx, w, uses, started, false, &res); err != nil {
+		if err = r.inspect(ctx, w, uses, started, false, &res); err != nil {
 			return false, false, err
 		}
 	}
@@ -1500,9 +1439,6 @@ func (r *specRun) finishRound(ctx context.Context, w specWork, turnErr error, ma
 			r.refactorOver()
 			r.say(ctx, "✅ refactor done: "+res.Debt+"\n")
 		default:
-			if coveredBy == "" {
-				coveredBy = covered[item]
-			}
 			if w.Flaky != "" && cfg.Flaky == w.Flaky {
 				cfg.Flaky = "" // the round that was asked to fix it is through
 			}
@@ -1519,7 +1455,7 @@ func (r *specRun) finishRound(ctx context.Context, w specWork, turnErr error, ma
 				Hash:      specItemHash(r.idx, item),
 				Title:     r.idx.items[item].Title,
 				File:      r.idx.docs[r.idx.items[item].Doc].rel,
-				CoveredBy: coveredBy,
+				CoveredBy: res.CoveredBy,
 				Commit:    sha,
 				At:        time.Now().UTC(),
 				Version:   versionStamp(),
@@ -1568,7 +1504,7 @@ func (r *specRun) finishRound(ctx context.Context, w specWork, turnErr error, ma
 
 // inspect fills res with what decides the round; review adds the test review, which runs
 // only in the in-round check, so what it finds costs a turn, never an attempt.
-func (r *specRun) inspect(ctx context.Context, w specWork, uses []ToolUse, started time.Time, review bool, res *specRoundResult) (covered map[string]string, coveredBy string, err error) {
+func (r *specRun) inspect(ctx context.Context, w specWork, uses []ToolUse, started time.Time, review bool, res *specRoundResult) error {
 	cfg, item := r.cfg, w.Item
 	switch cmd := r.testCmd(); {
 	case cmd == "":
@@ -1593,7 +1529,7 @@ func (r *specRun) inspect(ctx context.Context, w specWork, uses []ToolUse, start
 		}
 		res.TestsPass, res.TestTail = r.a.runSpecTests(ctx, r.sid, r.outAbs, cfg.OutDir, cmd, env...)
 		if err := ctx.Err(); err != nil {
-			return nil, "", err
+			return err
 		}
 		// The same code once more: a pass now is a flaky test, not this round's
 		// failure. Two such tests failed thirteen rounds that never touched them.
@@ -1601,7 +1537,7 @@ func (r *specRun) inspect(ctx context.Context, w specWork, uses []ToolUse, start
 			r.say(ctx, "🧪 running the suite once more, unchanged, to tell a flaky test from a real failure\n")
 			again, againTail := r.a.runSpecTests(ctx, r.sid, r.outAbs, cfg.OutDir, cmd, env...)
 			if err := ctx.Err(); err != nil {
-				return nil, "", err
+				return err
 			}
 			if again {
 				cfg.Flaky = res.TestTail
@@ -1622,7 +1558,9 @@ func (r *specRun) inspect(ctx context.Context, w specWork, uses []ToolUse, start
 	}
 	// A snapshot recipe makes looking possible; only then is an unseen UI change blind.
 	if w.Mode != specModeRemove && justRecipe(r.outAbs, "snapshot") {
-		res.UIUnseen = uiEditedUnseen(uses, r.sess.Cwd)
+		if w.Mode == specModeItem || w.Mode == specModeSetup {
+			res.UIUnseen = uiEditedUnseen(uses, r.sess.Cwd)
+		}
 		// A screen item passed on a test of its tooltips while the page was laid out other than
 		// its picture: a picture the spec gives is compared, whether the round touched the UI or not.
 		pics := specOwnPictures(r.idx.slice(item, cfg.SpecDir))
@@ -1662,7 +1600,7 @@ func (r *specRun) inspect(ctx context.Context, w specWork, uses []ToolUse, start
 	covered, testFiles, err := specCoverage(r.outAbs, r.idx.order)
 	if err != nil {
 		r.say(ctx, "⚠ /spec: scanning "+cfg.OutDir+": "+err.Error()+"\n")
-		return nil, "", err
+		return err
 	}
 	base := cfg.Bases[item]
 	if base == "" || cfg.Attempts[item] == 0 {
@@ -1680,24 +1618,25 @@ func (r *specRun) inspect(ctx context.Context, w specWork, uses []ToolUse, start
 	case w.Mode == specModeSetup:
 		res.Covered = testFiles > 0
 	case w.Mode == specModeRemove || !ch.ok:
-		_, res.Covered = covered[item]
+		res.CoveredBy = covered[item]
+		res.Covered = res.CoveredBy != ""
 	default:
 		// An older test that happens to carry the token proves nothing about this round.
-		coveredBy = specNamedIn(r.outAbs, item, ch.files())
-		res.Covered = coveredBy != ""
+		res.CoveredBy = specNamedIn(r.outAbs, item, ch.files())
+		res.Covered = res.CoveredBy != ""
 	}
 	if review && ch.ok && res.TurnErr == "" && (w.Mode == specModeItem || w.Mode == specModeChange) {
 		res.TestReview = r.reviewTests(ctx, item, base, ch)
 	}
-	if ch.ok && res.TurnErr == "" {
+	if ch.ok && res.TurnErr == "" && w.Mode != specModeRemove {
 		r.gates(ctx, w, ch, res)
 	}
 	// Last, and only on a round that passed everything else: it costs a filtered test run per change.
 	if res.TestsPass && res.Covered && ch.ok && res.TurnErr == "" && (w.Mode == specModeItem || w.Mode == specModeChange) &&
 		len(res.Unreachable)+len(res.StandIns)+len(res.Lint)+len(res.Oversize)+len(res.PicturesDiffer)+len(res.PicturesBroken) == 0 {
-		res.Unproven = r.unprovenHunks(ctx, item, base, coveredBy, ch)
+		res.Unproven = r.unprovenHunks(ctx, item, res.CoveredBy, ch)
 	}
-	return covered, coveredBy, nil
+	return nil
 }
 
 func (a *agent) specRoundPrompt(sid string, cfg *specConfig, idx *specIndex, w specWork, testCmd, lintCmd string) (prompt, head string) {
@@ -1726,21 +1665,19 @@ func (a *agent) specRoundPrompt(sid string, cfg *specConfig, idx *specIndex, w s
 	case w.Reason != "":
 		previous = "## The previous round on this item did not count\n\n" + w.Reason + "\n\nFix that first."
 	}
-	if w.Isolation != "" {
-		previous = strings.TrimSpace("## First: tests that are not isolated\n\ncodehalter ran the test command with a fresh `$TMPDIR`, and the run wrote these outside it:\n\n```\n" +
-			strings.ReplaceAll(w.Isolation, "```", "` ` `") + "\n```\n\nA test that writes a fixed path collides with the same test running beside it, so the suite cannot run its test files in parallel. Before this item, find the tests that write these and make each write only into its own temporary directory (the platform's temp-dir call, which follows `$TMPDIR`); where the program itself writes to a fixed place, the test passes it a directory of its own. Delete what the runs left behind.\n\n" + previous)
-	}
-	if w.CacheDirs != "" {
-		previous = strings.TrimSpace("## First: build output git does not ignore\n\ncodehalter left these directories out of the commits: each holds a `CACHEDIR.TAG`, the mark a build tool puts in the directory it builds into, and git does not ignore them:\n\n```\n" +
-			strings.ReplaceAll(w.CacheDirs, "```", "` ` `") + "\n```\n\nBuild output is never committed. Before this item, for each of them: if the program or its tests use the project it was built from, add an anchored rule for that build directory to `.gitignore` and check it with `git check-ignore -v`; if nothing uses that project (a scratch build left from trying something), delete the project and its build directory whole.\n\n" + previous)
-	}
-	if w.Snapshot != "" {
-		previous = strings.TrimSpace("## First: a snapshot that is not deterministic\n\ncodehalter ran each of these twice on the same code, and the two pictures differ:\n\n" +
-			w.Snapshot + "\n\nA screen that draws differently from run to run cannot be compared with its picture in the spec: the check judges whichever state the render happened to catch, and a screen that was right is reported broken. Before this item, make each of them write the same bytes on every run. The usual cause is a picture taken after a guess: a timer, a fixed number of frames, or the first frame, which catches a setup step (a scroll to the top, a divider placed once its widget has a size, the window taking its size, data loaded in the background) done in one run and not yet in the next. Take the picture at an event the app raises itself: each such step registers as owed when it is scheduled and as done when it ran, the screen is ready at the first painted frame where nothing shown is still owed, and the picture is taken one frame later only if no widget moved in between; otherwise the snapshot exits non-zero naming the step still owed or the widget that moved, and writes no picture. Turn animations off, and run each snapshot in a working directory of its own at a fixed path with a fresh copy of the fixture, so no run sees what an earlier one left and no temporary path shows in the picture. A clock, a random value or the machine's user name drawn on screen is fixed in snapshot mode. Prove it: run the command twice and compare the two files byte for byte (`cmp`).\n\n" + previous)
-	}
-	if w.Flaky != "" {
-		previous = strings.TrimSpace("## First: a flaky test\n\ncodehalter ran the test suite twice on the same code: it failed, then passed. A test that does that fails other rounds at random, which is no fault of theirs. Before this item, find that test and make it deterministic: it must not call a live server (use the project's loopback fakes) or read a status line that other parts of the program also write (assert the state the action itself changes). The usual cause is a wait that guesses: a fixed sleep, a fixed number of event-loop turns, or \"until nothing is pending\", which runs out before a timer, a thread or a child process is done on a busy machine. Replace it with a wait for the condition itself, against a deadline in wall-clock seconds, through the shared test module's wait helper. Fix any other test that waits the same way. The failure from the run that failed:\n\n```\n" +
-			strings.ReplaceAll(w.Flaky, "```", "` ` `") + "\n```\n\n" + previous)
+	for _, first := range []struct{ found, before, after string }{
+		{w.Isolation, "## First: tests that are not isolated\n\ncodehalter ran the test command with a fresh `$TMPDIR`, and the run wrote these outside it:\n\n```\n",
+			"\n```\n\nA test that writes a fixed path collides with the same test running beside it, so the suite cannot run its test files in parallel. Before this item, find the tests that write these and make each write only into its own temporary directory (the platform's temp-dir call, which follows `$TMPDIR`); where the program itself writes to a fixed place, the test passes it a directory of its own. Delete what the runs left behind.\n\n"},
+		{w.CacheDirs, "## First: build output git does not ignore\n\ncodehalter left these directories out of the commits: each holds a `CACHEDIR.TAG`, the mark a build tool puts in the directory it builds into, and git does not ignore them:\n\n```\n",
+			"\n```\n\nBuild output is never committed. Before this item, for each of them: if the program or its tests use the project it was built from, add an anchored rule for that build directory to `.gitignore` and check it with `git check-ignore -v`; if nothing uses that project (a scratch build left from trying something), delete the project and its build directory whole.\n\n"},
+		{w.Snapshot, "## First: a snapshot that is not deterministic\n\ncodehalter ran each of these twice on the same code, and the two pictures differ:\n\n",
+			"\n\nA screen that draws differently from run to run cannot be compared with its picture in the spec: the check judges whichever state the render happened to catch, and a screen that was right is reported broken. Before this item, make each of them write the same bytes on every run. The usual cause is a picture taken after a guess: a timer, a fixed number of frames, or the first frame, which catches a setup step (a scroll to the top, a divider placed once its widget has a size, the window taking its size, data loaded in the background) done in one run and not yet in the next. Take the picture at an event the app raises itself: each such step registers as owed when it is scheduled and as done when it ran, the screen is ready at the first painted frame where nothing shown is still owed, and the picture is taken one frame later only if no widget moved in between; otherwise the snapshot exits non-zero naming the step still owed or the widget that moved, and writes no picture. Turn animations off, and run each snapshot in a working directory of its own at a fixed path with a fresh copy of the fixture, so no run sees what an earlier one left and no temporary path shows in the picture. A clock, a random value or the machine's user name drawn on screen is fixed in snapshot mode. Prove it: run the command twice and compare the two files byte for byte (`cmp`).\n\n"},
+		{w.Flaky, "## First: a flaky test\n\ncodehalter ran the test suite twice on the same code: it failed, then passed. A test that does that fails other rounds at random, which is no fault of theirs. Before this item, find that test and make it deterministic: it must not call a live server (use the project's loopback fakes) or read a status line that other parts of the program also write (assert the state the action itself changes). The usual cause is a wait that guesses: a fixed sleep, a fixed number of event-loop turns, or \"until nothing is pending\", which runs out before a timer, a thread or a child process is done on a busy machine. Replace it with a wait for the condition itself, against a deadline in wall-clock seconds, through the shared test module's wait helper. Fix any other test that waits the same way. The failure from the run that failed:\n\n```\n",
+			"\n```\n\n"},
+	} {
+		if first.found != "" {
+			previous = strings.TrimSpace(first.before + strings.ReplaceAll(first.found, "```", "` ` `") + first.after + previous)
+		}
 	}
 
 	if mode == specModeRemove {
@@ -1825,7 +1762,7 @@ func (a *agent) specRoundPrompt(sid string, cfg *specConfig, idx *specIndex, w s
 
 func (r *specRun) gates(ctx context.Context, w specWork, ch specChanges, res *specRoundResult) {
 	if w.Mode == specModeItem || w.Mode == specModeChange {
-		res.Unreachable = specUnreachable(r.outAbs, ch, loadSpecProgram(r.outAbs))
+		res.Unreachable = specUnreachable(ch, loadSpecProgram(r.outAbs))
 		res.StandIns = specStandIns(r.outAbs, ch)
 	}
 	res.Oversize, res.Oversized = specOversize(r.outAbs, r.cfg, ch)

@@ -44,6 +44,21 @@ func (a *agent) askNoYesWithCard(ctx context.Context, sid, title, kind, yesLabel
 	return choice == "yes", tcId, err
 }
 
+// confirm asks with one of the two cards above and closes it with the line for the answer.
+// A card that failed counts as no.
+func (a *agent) confirm(ctx context.Context, sid string, ask func(ctx context.Context, sid, title, kind, yes, no string) (bool, string, error), title, yes, no, onYes, onNo string) bool {
+	ok, tcId, err := ask(ctx, sid, title, "think", yes, no)
+	if err != nil {
+		a.FailToolCall(ctx, sid, tcId, err.Error())
+		return false
+	}
+	if ok {
+		onNo = onYes
+	}
+	a.CompleteToolCall(ctx, sid, tcId, []ToolCallContent{TextContent(onNo)})
+	return ok
+}
+
 func (a *agent) askChoice(ctx context.Context, sid string, tcId, question string, choices []string) (string, error) {
 	choice, err := a.doPermissionRequest(ctx, permissionRequest{
 		SessionId: sid,
@@ -74,15 +89,6 @@ func (a *agent) askFormAuto(ctx context.Context, sid string, tcId, question stri
 		}
 		return a.askChoice(ctx, sid, tcId, question, options)
 	}
-
-	// Blocks on the user, so the turn's "Done" line must not count it as active.
-	start := time.Now()
-	defer func() {
-		if sess := a.getSession(sid); sess != nil {
-			sess.addHumanWait(time.Since(start))
-			sess.addInput()
-		}
-	}()
 
 	props := map[string]any{}
 	textTitle := "Your answer"
@@ -119,6 +125,20 @@ func (a *agent) askFormAuto(ctx context.Context, sid string, tcId, question stri
 	return "", errPermissionCancelled
 }
 
+// askingUser marks a question as open until the returned func runs, and books the time as the
+// user's, so the turn's "Done" line does not count it as active.
+func (a *agent) askingUser(sid string) func() {
+	start := time.Now()
+	a.asking.Add(1)
+	return func() {
+		a.asking.Add(-1)
+		if sess := a.getSession(sid); sess != nil {
+			sess.addHumanWait(time.Since(start))
+			sess.addInput()
+		}
+	}
+}
+
 func (a *agent) elicitForm(ctx context.Context, sid, tcId, message string, props map[string]any, required []string) (string, map[string]any, error) {
 	req := map[string]any{
 		"sessionId": sid,
@@ -133,9 +153,8 @@ func (a *agent) elicitForm(ctx context.Context, sid, tcId, message string, props
 	if tcId != "" {
 		req["toolCallId"] = tcId
 	}
-	a.asking.Add(1)
+	defer a.askingUser(sid)()
 	raw, err := a.conn.sendRequest(ctx, "elicitation/create", req)
-	a.asking.Add(-1)
 	if err != nil {
 		return "", nil, err
 	}
@@ -167,13 +186,6 @@ func askTextKey(i int) string { return askKey(i) + "_text" }
 // required: a required pick-one is pre-selected by Zed, which would answer for the user.
 // The answers come back in question order, "(no answer)" where a field was left empty.
 func (a *agent) askQuestionsForm(ctx context.Context, sid, tcId, intro string, qs []askQuestion) ([]string, error) {
-	start := time.Now()
-	defer func() {
-		if sess := a.getSession(sid); sess != nil {
-			sess.addHumanWait(time.Since(start))
-			sess.addInput()
-		}
-	}()
 	props := map[string]any{}
 	for i, q := range qs {
 		title := fmt.Sprintf("%d. %s", i+1, strings.TrimSpace(q.Question))
@@ -228,39 +240,30 @@ func (a *agent) askQuestionsForm(ctx context.Context, sid, tcId, intro string, q
 	return answers, nil
 }
 
-var askUserTool = Tool{Def: map[string]any{
-	"type": "function",
-	"function": map[string]any{
-		"name": "ask_user",
-		"description": "Ask the user. Several things to ask: put them ALL in `questions` in one call, one entry each; the user gets one form with a field per question and answers each on its own. " +
-			"Per question: `options` for a pick-one list, `multiple` to let the user tick several of them, `allow_text` for a text box beside the options; with no options the user gets a text box. " +
-			"A single question may also go in `question`/`options`/`allow_text` directly.",
-		"parameters": map[string]any{
-			"type":     "object",
-			"required": []string{},
-			"properties": map[string]any{
-				"questions": map[string]any{
-					"type":        "array",
-					"description": "One entry per question, all shown in one form. Use it for two or more questions instead of packing them into one text.",
-					"items": map[string]any{
-						"type":     "object",
-						"required": []string{"question"},
-						"properties": map[string]any{
-							"question":   map[string]any{"type": "string", "description": "One question, on its own."},
-							"options":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Answers to pick from. Each string is both the label and the answer you get back."},
-							"multiple":   map[string]any{"type": "boolean", "description": "The user may tick several options."},
-							"allow_text": map[string]any{"type": "boolean", "description": "A text box beside the options, for an answer they do not cover."},
-						},
-					},
+var askUserTool = Tool{Def: define("ask_user",
+	"Ask the user. Several things to ask: put them ALL in `questions` in one call, one entry each; the user gets one form with a field per question and answers each on its own. "+
+		"Per question: `options` for a pick-one list, `multiple` to let the user tick several of them, `allow_text` for a text box beside the options; with no options the user gets a text box. "+
+		"A single question may also go in `question`/`options`/`allow_text` directly.",
+	[]string{}, map[string]any{
+		"questions": map[string]any{
+			"type":        "array",
+			"description": "One entry per question, all shown in one form. Use it for two or more questions instead of packing them into one text.",
+			"items": map[string]any{
+				"type":     "object",
+				"required": []string{"question"},
+				"properties": map[string]any{
+					"question":   prop("string", "One question, on its own."),
+					"options":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Answers to pick from. Each string is both the label and the answer you get back."},
+					"multiple":   prop("boolean", "The user may tick several options."),
+					"allow_text": prop("boolean", "A text box beside the options, for an answer they do not cover."),
 				},
-				"intro":      map[string]any{"type": "string", "description": "With `questions`: one or two sentences shown above them, such as the draft the questions are about."},
-				"question":   map[string]any{"type": "string", "description": "A single question, when there is only one."},
-				"options":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "With `question`: answers to offer as buttons. Each string is both the label and the answer you get back. Two options ([\"Yes\", \"No\"]) is a yes/no question."},
-				"allow_text": map[string]any{"type": "boolean", "description": "With `question`: let the user type their own answer instead of picking an option."},
 			},
 		},
-	},
-}, Execute: func(ctx context.Context, a *agent, sid string, rawArgs string) (string, bool) {
+		"intro":      prop("string", "With `questions`: one or two sentences shown above them, such as the draft the questions are about."),
+		"question":   prop("string", "A single question, when there is only one."),
+		"options":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "With `question`: answers to offer as buttons. Each string is both the label and the answer you get back. Two options ([\"Yes\", \"No\"]) is a yes/no question."},
+		"allow_text": prop("boolean", "With `question`: let the user type their own answer instead of picking an option."),
+	}), Execute: func(ctx context.Context, a *agent, sid string, rawArgs string) (string, bool) {
 	var args struct {
 		Questions []askQuestion `json:"questions"`
 		Intro     string        `json:"intro"`
@@ -419,14 +422,6 @@ var unknownSessionBackoffs = []time.Duration{
 }
 
 func (a *agent) doPermissionRequest(ctx context.Context, r permissionRequest) (string, error) {
-	// Blocks on the user, so the turn's "Done" line must not count it as active.
-	start := time.Now()
-	defer func() {
-		if sess := a.getSession(r.SessionId); sess != nil {
-			sess.addHumanWait(time.Since(start))
-			sess.addInput()
-		}
-	}()
 	// Every caller is asking a question, which is what elicitation is for;
 	// request_permission is the fallback for clients without it.
 	if a.clientCan("elicitation") {
@@ -434,8 +429,7 @@ func (a *agent) doPermissionRequest(ctx context.Context, r permissionRequest) (s
 	}
 	var raw json.RawMessage
 	var err error
-	a.asking.Add(1)
-	defer a.asking.Add(-1)
+	defer a.askingUser(r.SessionId)()
 	for attempt := 0; attempt <= len(unknownSessionBackoffs); attempt++ {
 		raw, err = a.conn.sendRequest(ctx, "session/request_permission", r)
 		if err == nil || !strings.Contains(err.Error(), "unknown session") || attempt == len(unknownSessionBackoffs) {
@@ -463,7 +457,7 @@ func (a *agent) doPermissionRequest(ctx context.Context, r permissionRequest) (s
 
 const (
 	elicitChoiceKey = "choice"
-	elicitTextKey   = "text"
+	elicitTextKey   = elicitChoiceKey + "_text" // paired with the choice, as askTextKey is
 )
 
 // doElicitation uses option ids as oneOf consts, so the answer is exactly the

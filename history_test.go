@@ -38,9 +38,9 @@ func TestFoldHistoryRecordsSummary(t *testing.T) {
 	}
 	originalMsgCount := len(s.Messages)
 
-	s.appendShadow("Goal: ship feature\nProgress: scaffolded module")
-	s.appendShadow("Goal: ship feature\nProgress: wired up handler")
-	s.appendShadow("Goal: ship feature\nProgress: shipped it")
+	s.addNote("Goal: ship feature\nProgress: scaffolded module", len(s.Messages))
+	s.addNote("Goal: ship feature\nProgress: wired up handler", len(s.Messages))
+	s.addNote("Goal: ship feature\nProgress: shipped it", len(s.Messages))
 
 	a := &agent{
 		sessions: map[string]*Session{s.ID: s},
@@ -430,7 +430,7 @@ func TestBuildLLMHistoryImageHandling(t *testing.T) {
 	})
 }
 
-func TestBackgroundSummariseAppendsImageRefsThroughCompaction(t *testing.T) {
+func TestIdleNoteKeepsImageRefsThroughCompaction(t *testing.T) {
 	mock := newMockLLM(t, sseText("Goal: inspect screenshot\nProgress: looked at it"))
 	defer mock.Close()
 
@@ -461,18 +461,7 @@ func TestBackgroundSummariseAppendsImageRefsThroughCompaction(t *testing.T) {
 		},
 	}
 
-	a.backgroundSummarise(s)
-
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		if peek := s.peekShadow(); strings.Contains(peek, "Attached images:") {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("backgroundSummarise never appended image refs to shadow; got %q", s.peekShadow())
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	idleNote(t, a, s)
 
 	peek := s.peekShadow()
 	if !strings.Contains(peek, "Goal: inspect screenshot") {
@@ -482,7 +471,7 @@ func TestBackgroundSummariseAppendsImageRefsThroughCompaction(t *testing.T) {
 		t.Errorf("shadow chunk missing view_image handle %q: %q", imgID, peek)
 	}
 
-	s.appendShadow("Goal: follow-up\nProgress: follow-up turn")
+	s.addNote("Goal: follow-up\nProgress: follow-up turn", len(s.Messages))
 	s.turnStartIdx = len(s.Messages)
 	a.foldHistory(context.Background(), s, len(s.Messages))
 
@@ -508,7 +497,7 @@ func TestFoldHistoryMidTurnKeepsInFlightTurn(t *testing.T) {
 	s.markTurnStart()
 	s.AddAssistant("turn2 asst step " + filler)
 
-	s.appendShadow("Goal: do\nProgress: finished turn 1")
+	s.addNote("Goal: do\nProgress: finished turn 1", s.turnStartIdx)
 
 	a := &agent{
 		sessions: map[string]*Session{s.ID: s},
@@ -538,7 +527,7 @@ func TestFoldHistoryMidTurnKeepsInFlightTurn(t *testing.T) {
 	}
 }
 
-func TestBackgroundSummariseRendersWholeTurn(t *testing.T) {
+func TestIdleNoteExtendsTheConversation(t *testing.T) {
 	mock := newMockLLM(t, sseText("Goal: g\nProgress: did it"))
 	defer mock.Close()
 
@@ -564,18 +553,9 @@ func TestBackgroundSummariseRendersWholeTurn(t *testing.T) {
 		sessions: map[string]*Session{s.ID: s},
 		settings: Settings{LLM: []LLMConnection{{Server: mock.ts.URL, Model: "m"}}},
 	}
-	a.backgroundSummarise(s)
+	idleNote(t, a, s)
 
-	deadline := time.Now().Add(2 * time.Second)
-	for s.peekShadow() == "" {
-		if time.Now().After(deadline) {
-			t.Fatalf("backgroundSummarise never appended a note")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-
-	// One [[llm]] entry means prefix-extension: the replayed conversation, then the
-	// instruction anchored to the turn's opening user message.
+	// Prefix-extension: the replayed conversation, then the instruction.
 	req := mock.request(0)
 	msgs, _ := req["messages"].([]any)
 	if len(msgs) < 2 {
@@ -592,9 +572,6 @@ func TestBackgroundSummariseRendersWholeTurn(t *testing.T) {
 	instr, _ := last["content"].(string)
 	if last["role"] != "user" || !strings.Contains(instr, "SUMMARISE PROMPT") {
 		t.Errorf("the SUMMARISE instruction should be the last message, got role=%v content:\n%s", last["role"], instr)
-	}
-	if !strings.Contains(instr, "please do the thing") {
-		t.Errorf("instruction should anchor the turn's opening user message, got:\n%s", instr)
 	}
 	// The template renders tools at the prompt head, so without them the prefix diverges.
 	if tools, _ := req["tools"].([]any); len(tools) == 0 {
@@ -628,7 +605,22 @@ func TestBuildContextUsesModelCallID(t *testing.T) {
 	}
 }
 
-// Takes mu: tests poll it while the backgroundSummarise goroutine writes Shadow.
+// idleNote lets the session sit idle until its notes are written.
+func idleNote(t *testing.T, a *agent, s *Session) {
+	t.Helper()
+	before := s.peekShadow()
+	defer func(d time.Duration) { idleNoteAfter = d }(idleNoteAfter)
+	idleNoteAfter = time.Millisecond
+	a.noteWhenIdle(s)
+	for deadline := time.Now().Add(3 * time.Second); s.peekShadow() == before; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("an idle session got no note")
+		}
+	}
+	s.waitSummarise()
+}
+
+// Takes mu: tests poll it while the note is written in the background.
 func (s *Session) peekShadow() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -668,14 +660,7 @@ func TestSummarisePrefixIdentity(t *testing.T) {
 	}
 	s.AddAssistant("did it")
 
-	a.backgroundSummarise(s)
-	deadline := time.Now().Add(2 * time.Second)
-	for s.peekShadow() == "" {
-		if time.Now().After(deadline) {
-			t.Fatalf("backgroundSummarise never appended a note")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	idleNote(t, a, s)
 
 	fg, sm := mock.request(0), mock.request(1)
 	fgTools, _ := json.Marshal(fg["tools"])
@@ -716,7 +701,7 @@ func TestReplayToolOutputViewImage(t *testing.T) {
 	}
 	tu := ToolUse{ID: "tu_1", Name: "view_image", Input: fmt.Sprintf(`{"id":%q}`, id), Output: text}
 
-	got := a.replayToolOutput(sess, tu)
+	got := a.replayToolOutput(sess, tu, true)
 	parts, ok := got.([]any)
 	if !ok {
 		t.Fatalf("replay returned %T, want []any: the image was dropped from history", got)
@@ -726,14 +711,13 @@ func TestReplayToolOutputViewImage(t *testing.T) {
 	}
 
 	if bad := a.replayToolOutput(sess, ToolUse{ID: "tu_2", Name: "view_image", Failed: true,
-		Input: `{"id":"img_gone"}`, Output: "view_image: image not found"}); bad != "view_image: image not found" {
+		Input: `{"id":"img_gone"}`, Output: "view_image: image not found"}, true); bad != "view_image: image not found" {
 		t.Errorf("failed view_image replayed as %#v, want the stored text", bad)
 	}
-	noImg := &agent{}
-	if bad := noImg.replayToolOutput(sess, tu); bad != text {
+	if bad := a.replayToolOutput(sess, tu, false); bad != text {
 		t.Errorf("images-off replay = %#v, want the stored text", bad)
 	}
-	if got := a.replayToolOutput(sess, ToolUse{ID: "tu_3", Name: "read_file", Output: "hello"}); got != "hello" {
+	if got := a.replayToolOutput(sess, ToolUse{ID: "tu_3", Name: "read_file", Output: "hello"}, true); got != "hello" {
 		t.Errorf("read_file replay = %#v, want %q", got, "hello")
 	}
 }
@@ -745,7 +729,7 @@ func TestReplayToolOutputViewImageFileGone(t *testing.T) {
 	a.imagesSupported.Store(true)
 	tu := ToolUse{ID: "tu_1", Name: "view_image", Input: `{"id":"img_deadbeefdeadbeef"}`,
 		Output: "[Image img_deadbeefdeadbeef re-delivered.]"}
-	if got := a.replayToolOutput(sess, tu); got != tu.Output {
+	if got := a.replayToolOutput(sess, tu, true); got != tu.Output {
 		t.Errorf("replay with the file gone = %#v, want the stored text", got)
 	}
 }
@@ -824,7 +808,7 @@ func TestSummaryFoldIsDeferredAndConsumedAtNextCompaction(t *testing.T) {
 	s.AddUser("next question")
 	s.markTurnStart()
 	s.AddAssistant("next answer")
-	s.appendShadow("Goal: the turn after the fold\nProgress: done")
+	s.addNote("Goal: the turn after the fold\nProgress: done", len(s.Messages))
 	if !a.foldHistory(context.Background(), s, len(s.Messages)) {
 		t.Fatal("foldHistory did not fold")
 	}

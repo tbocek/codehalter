@@ -68,8 +68,8 @@ type agent struct {
 	// fix cards rather than offering them ahead of the request.
 	awaitingStartup atomic.Int32
 
-	// Keyed by Server+"\x00"+Model; nil before the first prepare reads as the zero result.
-	connProbe map[string]probeResult
+	// The last probe of the [[llm]] entry; the zero result before the first prepare.
+	connProbe probeResult
 
 	// 0 means unknown, which ensureLLM treats like "below minSlotTokens". Atomic: a
 	// background llmStream reads it while the next turn's probe rewrites it.
@@ -109,12 +109,8 @@ type agent struct {
 type mcpState struct {
 	// mu serializes reconcileMCP and shutdownMCP. clients is under agent.mu instead,
 	// so notifyCapabilities need not wait out a slow server start.
-	mu      sync.Mutex
-	clients map[string]*MCPClient
-	// applied holds only the servers that run, so the next diff retries a failed
-	// start. The diff runs only when the mtime changed, so a broken server does not
-	// re-emit its failed card on every prompt.
-	applied      []MCPServerConfig
+	mu           sync.Mutex
+	clients      map[string]*MCPClient
 	appliedMtime time.Time
 }
 
@@ -168,13 +164,11 @@ func (a *agent) Initialize(ctx context.Context, req InitializeRequest) (Initiali
 		a.setSettings(gs)
 		a.cfgMu.Unlock()
 		if conn := a.llmConn(); conn != nil {
-			// The setting wins: a server without /props (Halogen) cannot report
-			// vision, and the client learns image support only here.
-			if conn.ImageSupport != nil {
-				a.imagesSupported.Store(*conn.ImageSupport)
-			} else {
-				a.imagesSupported.Store(probeLLM(ctx, conn).ImageSupport)
+			var probe probeResult
+			if conn.ImageSupport == nil {
+				probe = probeLLM(ctx, conn)
 			}
+			a.imagesSupported.Store(conn.takesImages(probe))
 		}
 	}
 	var res InitializeResponse
@@ -302,8 +296,12 @@ func (a *agent) putSession(s *Session) {
 
 func (a *agent) deleteSession(id string) {
 	a.mu.Lock()
+	s := a.sessions[id]
 	delete(a.sessions, id)
 	a.mu.Unlock()
+	if s != nil {
+		s.stopIdleNotes()
+	}
 }
 
 // mcpOffer is only held here: importing needs an elicitation, which the client

@@ -89,7 +89,8 @@ func TestParseGateThroughTheTools(t *testing.T) {
 			t.Errorf("a refused write changed the file: %q", read(path))
 		}
 		tu = callTool(t, a, s.ID, "write_file", fmt.Sprintf(`{"path":%q,"content":"x=(1+2)\n"}`, path))
-		if tu.Failed || read(path) != "x=(1+2)\n" {
+		// The second form is what ruff, where it is installed, makes of the line.
+		if got := read(path); tu.Failed || got != "x=(1+2)\n" && got != "x = 1 + 2\n" {
 			t.Fatalf("valid messy python must be written: %v %q", tu.Failed, tu.Output)
 		}
 	})

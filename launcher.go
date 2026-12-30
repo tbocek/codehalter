@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -101,120 +103,65 @@ func (e *unsupportedConfig) Error() string {
 		e.path, strings.Join(e.keys, ", "))
 }
 
-// stripJSONC removes comments and trailing commas. Two passes, because a trailing comma only
-// shows once the comment after it is gone; both track strings so a // inside a URL survives.
+// stripJSONC removes comments and trailing commas, tracking strings so a // inside a URL survives.
 func stripJSONC(src []byte) []byte {
 	src = bytes.TrimPrefix(src, []byte("\xef\xbb\xbf")) // UTF-8 BOM
 	out := make([]byte, 0, len(src))
 	inStr, esc := false, false
 	for i := 0; i < len(src); i++ {
 		c := src[i]
-		if inStr {
-			out = append(out, c)
-			switch {
-			case esc:
-				esc = false
-			case c == '\\':
-				esc = true
-			case c == '"':
-				inStr = false
-			}
-			continue
-		}
 		switch {
+		case inStr:
+			inStr = esc || c != '"'
+			esc = !esc && c == '\\'
 		case c == '"':
 			inStr = true
-			out = append(out, c)
-		case c == '/' && i+1 < len(src) && src[i+1] == '/':
+		case bytes.HasPrefix(src[i:], []byte("//")):
 			for i < len(src) && src[i] != '\n' {
 				i++
 			}
-			out = append(out, '\n')
-		case c == '/' && i+1 < len(src) && src[i+1] == '*':
-			for i += 2; i < len(src); i++ {
-				if src[i] == '*' && i+1 < len(src) && src[i+1] == '/' {
-					i++
-					break
-				}
-			}
-		default:
-			out = append(out, c)
-		}
-	}
-
-	final := make([]byte, 0, len(out))
-	inStr, esc = false, false
-	for i := 0; i < len(out); i++ {
-		c := out[i]
-		if inStr {
-			final = append(final, c)
-			switch {
-			case esc:
-				esc = false
-			case c == '\\':
-				esc = true
-			case c == '"':
-				inStr = false
-			}
+			c = '\n'
+		case bytes.HasPrefix(src[i:], []byte("/*")):
+			_, rest, _ := bytes.Cut(src[i+2:], []byte("*/"))
+			i = len(src) - len(rest) - 1
 			continue
-		}
-		if c == '"' {
-			inStr = true
-		}
-		if c == ',' {
-			j := i + 1
-			for j < len(out) && (out[j] == ' ' || out[j] == '\t' || out[j] == '\n' || out[j] == '\r') {
-				j++
-			}
-			if j < len(out) && (out[j] == '}' || out[j] == ']') {
-				continue
+		case c == '}' || c == ']':
+			// Outside a string, so a comma here is structural.
+			if t := bytes.TrimRight(out, " \t\r\n"); bytes.HasSuffix(t, []byte(",")) {
+				out = slices.Delete(out, len(t)-1, len(t))
 			}
 		}
-		final = append(final, c)
+		out = append(out, c)
 	}
-	return final
+	return out
 }
+
+var dcVar = regexp.MustCompile(`\$\{[^}]*\}?`)
 
 // expandVars substitutes ${...} in raw JSON text, JSON-escaping values since they land inside
 // strings. Unknown variables are errors so they fail here, not later as a literal ${...}.
-func expandVars(src []byte, vars map[string]string) ([]byte, error) {
-	var out []byte
-	for i := 0; i < len(src); i++ {
-		if src[i] != '$' || i+1 >= len(src) || src[i+1] != '{' {
-			out = append(out, src[i])
-			continue
-		}
-		end := bytes.IndexByte(src[i:], '}')
-		if end < 0 {
-			return nil, fmt.Errorf("unterminated ${ at byte %d", i)
-		}
-		name := string(src[i+2 : i+end])
+func expandVars(src []byte, vars map[string]string) (out []byte, err error) {
+	out = dcVar.ReplaceAllFunc(src, func(m []byte) []byte {
+		name, closed := strings.CutSuffix(string(m[2:]), "}")
 		val, ok := vars[name]
 		switch {
+		case !closed:
+			err = cmp.Or(err, fmt.Errorf("unterminated ${%s", name))
 		case ok:
 		case strings.HasPrefix(name, "containerEnv:"):
 			// Its value lives in a container that does not exist yet: left for
 			// resolveContainerEnv, hence legal only in remoteEnv.
-			out = append(out, src[i:i+end+1]...)
-			i += end
-			continue
+			return m
 		case strings.HasPrefix(name, "localEnv:"):
 			key, def, _ := strings.Cut(strings.TrimPrefix(name, "localEnv:"), ":")
-			val = os.Getenv(key)
-			if val == "" {
-				val = def
-			}
+			val = orElse(os.Getenv(key), def)
 		default:
-			return nil, fmt.Errorf("${%s} is not a variable the launcher can resolve", name)
+			err = cmp.Or(err, fmt.Errorf("${%s} is not a variable the launcher can resolve", name))
 		}
-		quoted, err := json.Marshal(val)
-		if err != nil {
-			return nil, fmt.Errorf("escaping ${%s}: %w", name, err)
-		}
-		out = append(out, quoted[1:len(quoted)-1]...) // drop the quotes json.Marshal added
-		i += end
-	}
-	return out, nil
+		quoted, _ := json.Marshal(val) // a string always marshals
+		return quoted[1 : len(quoted)-1]
+	})
+	return out, err
 }
 
 func devcontainerPath(workspace string) (string, error) {
@@ -309,47 +256,35 @@ func loadDevcontainerConfig(workspace string) (*devcontainerConfig, error) {
 	vars["containerWorkspaceFolderBasename"] = filepath.Base(container)
 
 	// Expand only keys the launcher reads: customizations carries editor settings with their own
-	// ${...} vocabulary. remoteEnv is held back as the one place ${containerEnv:...} resolves.
+	// ${...} vocabulary.
 	mine := map[string]json.RawMessage{}
 	for k, v := range keys {
-		if dcImplemented[k] {
-			mine[k] = v
+		if !dcImplemented[k] {
+			continue
+		}
+		if mine[k], err = expandVars(v, vars); err != nil {
+			return nil, fmt.Errorf("%s: %s: %w", path, k, err)
+		}
+		if i := bytes.Index(mine[k], []byte("${containerEnv:")); i >= 0 && k != "remoteEnv" {
+			name, _, _ := strings.Cut(string(mine[k][i+2:]), "}")
+			return nil, fmt.Errorf("%s: ${%s} works in remoteEnv only: everything else here has to be "+
+				"final before the container it would be read from exists", path, name)
 		}
 	}
-	remote := mine["remoteEnv"]
-	delete(mine, "remoteEnv")
 	body, err := json.Marshal(mine)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	expanded, err := expandVars(body, vars)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
-	}
-	if i := bytes.Index(expanded, []byte("${containerEnv:")); i >= 0 {
-		name, _, _ := strings.Cut(string(expanded[i+2:]), "}")
-		return nil, fmt.Errorf("%s: ${%s} works in remoteEnv only: everything else here has to be "+
-			"final before the container it would be read from exists", path, name)
-	}
-	if err := json.Unmarshal(expanded, cfg); err != nil {
+	if err := json.Unmarshal(body, cfg); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	if cfg.Build.Dockerfile == "" && cfg.DockerFile != "" {
 		cfg.Build.Dockerfile, cfg.Build.Context = cfg.DockerFile, cfg.Context
 	}
-	if remote != nil {
-		expanded, err := expandVars(remote, vars)
-		if err != nil {
-			return nil, fmt.Errorf("%s: remoteEnv: %w", path, err)
-		}
-		if err := json.Unmarshal(expanded, &cfg.RemoteEnv); err != nil {
-			return nil, fmt.Errorf("%s: remoteEnv: %w", path, err)
-		}
-	}
 	cfg.WorkspaceFolder = container
 
 	// dockerComposeFile is a string or a list of them.
-	if v, ok := keys["dockerComposeFile"]; ok && !blank(v) {
+	if v := mine["dockerComposeFile"]; !blank(v) {
 		var one string
 		if err := json.Unmarshal(v, &one); err == nil {
 			cfg.ComposeFiles = []string{one}
@@ -511,74 +446,56 @@ var runArgsElsewhere = map[string]string{
 	"-w": "workspaceFolder", "--workdir": "workspaceFolder",
 }
 
+// runArgs flags that take one value, and those that repeat, by their compose key.
+var runArgsValue = map[string]string{
+	"--name": "container_name", "--network": "network_mode", "--hostname": "hostname",
+	"--shm-size": "shm_size", "--ipc": "ipc", "--pid": "pid",
+	"--userns": "userns_mode", // podman configs carry --userns=keep-id
+}
+
+var runArgsList = map[string]string{
+	"--add-host": "extra_hosts", "--cap-add": "cap_add", "--security-opt": "security_opt",
+	"--group-add": "group_add", "--device": "devices", "-e": "environment", "--env": "environment",
+}
+
 // Compose has no passthrough for raw docker flags, so anything unmapped is refused by name.
 func applyRunArgs(svc map[string]any, args []string) error {
-	next := func(i *int) (string, error) {
-		if *i+1 >= len(args) {
-			return "", fmt.Errorf("runArgs: %s needs a value", args[*i])
-		}
-		*i++
-		return args[*i], nil
-	}
 	for i := 0; i < len(args); i++ {
-		flag, inline, split := strings.Cut(args[i], "=")
-		val := inline
-		var err error
-		if !split {
-			switch flag {
-			case "--add-host", "--name", "--network", "--cap-add", "--security-opt", "--shm-size",
-				"-e", "--env", "--hostname", "--userns", "--ipc", "--pid", "--group-add", "--device":
-				if val, err = next(&i); err != nil {
-					return err
-				}
-			}
+		flag, val, inline := strings.Cut(args[i], "=")
+		if flag == "--init" || flag == "--privileged" {
+			svc[flag[2:]] = true
+			continue
 		}
-		switch flag {
-		case "--add-host":
-			svc["extra_hosts"] = append(strs(svc["extra_hosts"]), val)
-		case "--name":
-			svc["container_name"] = val
-		case "--network":
-			svc["network_mode"] = val
-		case "--hostname":
-			svc["hostname"] = val
-		case "--cap-add":
-			svc["cap_add"] = append(strs(svc["cap_add"]), val)
-		case "--security-opt":
-			svc["security_opt"] = append(strs(svc["security_opt"]), val)
-		case "--shm-size":
-			svc["shm_size"] = val
-		case "--userns":
-			svc["userns_mode"] = val // podman configs carry --userns=keep-id
-		case "--ipc":
-			svc["ipc"] = val
-		case "--pid":
-			svc["pid"] = val
-		case "--group-add":
-			svc["group_add"] = append(strs(svc["group_add"]), val)
-		case "--device":
-			svc["devices"] = append(strs(svc["devices"]), val)
-		case "-e", "--env":
-			k, v, ok := strings.Cut(val, "=")
-			if !ok {
-				v = os.Getenv(k) // docker's "pass this one through from my environment"
-			}
-			env, _ := svc["environment"].(map[string]string)
-			if env == nil {
-				env = map[string]string{}
-				svc["environment"] = env
-			}
-			env[k] = v
-		case "--init":
-			svc["init"] = true
-		case "--privileged":
-			svc["privileged"] = true
-		default:
+		key := orElse(runArgsValue[flag], runArgsList[flag])
+		if key == "" {
 			if key := runArgsElsewhere[flag]; key != "" {
 				return fmt.Errorf("runArgs: %s has no compose equivalent, but %s in devcontainer.json "+
 					"says the same thing, and every tool that reads the file understands it", flag, key)
 			}
 			return fmt.Errorf("runArgs: %s has no compose equivalent the launcher knows", flag)
+		}
+		if !inline {
+			if i++; i >= len(args) {
+				return fmt.Errorf("runArgs: %s needs a value", flag)
+			}
+			val = args[i]
+		}
+		switch {
+		case key == "environment":
+			k, v, ok := strings.Cut(val, "=")
+			if !ok {
+				v = os.Getenv(k) // docker's "pass this one through from my environment"
+			}
+			env, _ := svc[key].(map[string]string)
+			if env == nil {
+				env = map[string]string{}
+				svc[key] = env
+			}
+			env[k] = v
+		case runArgsList[flag] != "":
+			svc[key] = append(strs(svc[key]), val)
+		default:
+			svc[key] = val
 		}
 	}
 	return nil
@@ -870,14 +787,11 @@ func runCLIIn(cmd *exec.Cmd, cfg *devcontainerConfig) int {
 	return 127
 }
 
+var containerEnvVar = regexp.MustCompile(`\$\{containerEnv:([^}:]*):?([^}]*)\}`)
+
 // read runs `env` in the started container and is only called when a value needs it.
 func resolveContainerEnv(remoteEnv map[string]string, read func() ([]byte, error)) error {
-	const marker = "${containerEnv:"
-	need := false
-	for _, v := range remoteEnv {
-		need = need || strings.Contains(v, marker)
-	}
-	if !need {
+	if !slices.ContainsFunc(slices.Collect(maps.Values(remoteEnv)), containerEnvVar.MatchString) {
 		return nil
 	}
 	out, err := read()
@@ -891,22 +805,10 @@ func resolveContainerEnv(remoteEnv map[string]string, read func() ([]byte, error
 		}
 	}
 	for k, v := range remoteEnv {
-		var b strings.Builder
-		for {
-			i := strings.Index(v, marker)
-			if i < 0 {
-				break
-			}
-			j := strings.IndexByte(v[i:], '}')
-			if j < 0 {
-				break
-			}
-			name, def, _ := strings.Cut(v[i+len(marker):i+j], ":")
-			b.WriteString(v[:i])
-			b.WriteString(orElse(env[name], def))
-			v = v[i+j+1:]
-		}
-		remoteEnv[k] = b.String() + v
+		remoteEnv[k] = containerEnvVar.ReplaceAllStringFunc(v, func(ref string) string {
+			m := containerEnvVar.FindStringSubmatch(ref)
+			return orElse(env[m[1]], m[2])
+		})
 	}
 	return nil
 }

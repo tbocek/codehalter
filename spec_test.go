@@ -606,6 +606,43 @@ func TestSpecSectionFromText(t *testing.T) {
 	}
 }
 
+// The old text of a removed item comes from the heading that defines it, not from one naming it,
+// and a # line inside a code fence is no heading.
+func TestSpecSectionFromTextFindsTheDefinition(t *testing.T) {
+	doc := "# 03 Shell\n\n## 1. Order of F0.1 and F0.2\n\nFirst one, then the other.\n\n" +
+		"## 2. Flows\n\n### F0.1 Switch tab\n\n```sh\n# F0.1 by hand\nswitch\n```\n\nThe tab changes.\n\n### F0.2 Close tab\n\nThe tab goes.\n"
+	got := specSectionFromText(doc, "F0.1")
+	if !strings.HasPrefix(got, "### F0.1 Switch tab") || !strings.Contains(got, "The tab changes.") || strings.Contains(got, "F0.2") {
+		t.Errorf("F0.1 should come from its own heading, whole, got %q", got)
+	}
+}
+
+// A section with both a flow and parameter rows below its intro is the same item in every scan:
+// one that comes and goes would have its finished work taken out as removed from the spec.
+func TestSpecSectionItemIsStable(t *testing.T) {
+	root := t.TempDir()
+	doc := "# 03 Shell\n\n## 1. The window\n\n" + strings.Repeat("The window opens centred and keeps its size. ", 4) +
+		"\n\n### F0.1 Switch tab\n\nThe tab changes.\n\n| Name | Default |\n|---|---|\n" +
+		"| P.window.width | 800 |\n| P.window.height | 600 |\n| P.window.gap | 8 |\n"
+	if err := os.WriteFile(filepath.Join(root, "03-shell.md"), []byte(doc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const id = "§03-shell#1-the-window"
+	for i := range 100 {
+		idx, err := scanSpec(root, []string{`F\d+\.\d+`, `P\.[a-z.]+`}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if idx.items[id] == nil {
+			t.Fatalf("scan %d has no item %s, order %v", i, id, idx.order)
+		}
+		cfg := &specConfig{Items: map[string]specLedger{id: {Hash: specItemHash(idx, id), Commit: "abc"}}}
+		if d := specReconcile(cfg, idx, nil); len(d.Removed) != 0 {
+			t.Fatalf("scan %d wants %v removed from an unchanged spec", i, d.Removed)
+		}
+	}
+}
+
 // Out-dir: the page's suggestion, then manifest dirs (never the spec dir or build output).
 // Target: the page's answer, then what the chosen directory's manifest says.
 func TestSpecSetupOptions(t *testing.T) {
@@ -906,7 +943,7 @@ func TestSpecVerifyLoopsOverTheParts(t *testing.T) {
 		t.Errorf("rounds %d, calls %d: want one per part", asked, mock.callCount())
 	}
 	s.waitSummarise()
-	if s.rt.specVerify {
+	if s.rt.specVerify.Load() {
 		t.Error("left in verify mode")
 	}
 }

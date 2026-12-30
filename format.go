@@ -1,14 +1,11 @@
 package main
 
 import (
-	"bytes"
-	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"time"
 )
 
 // Every formatter runs as a stdin/stdout filter, never on the path: over ACP the
@@ -67,21 +64,6 @@ type formatResult struct {
 	detail string
 }
 
-func runFormatter(argv []string, src, dir string) formatResult {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Dir = dir // resolve .prettierrc / .clang-format / .rustfmt.toml near the file
-	cmd.Stdin = strings.NewReader(src)
-	var out, errOut bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errOut
-	if err := cmd.Run(); err != nil {
-		return formatResult{detail: firstLine(strings.TrimSpace(errOut.String()))}
-	}
-	return formatResult{text: out.String(), parsed: true}
-}
-
 // formatGuarded formats only when the pre-edit source was already canonical:
 // reformatting an unformatted file would bury the real change in a noisy diff.
 // A new content the formatter cannot read is left alone here: parseRefusal refuses it.
@@ -95,11 +77,11 @@ func (a *agent) formatGuarded(sid, path, oldContent, newContent string) string {
 		return newContent
 	}
 	dir := filepath.Dir(path)
-	oldRes := runFormatter(argv, oldContent, dir)
+	oldRes := runFilter(argv, oldContent, dir)
 	if !oldRes.parsed || oldRes.text != oldContent {
 		return newContent
 	}
-	formattedNew := runFormatter(argv, newContent, dir)
+	formattedNew := runFilter(argv, newContent, dir)
 	if formattedNew.parsed {
 		return formattedNew.text
 	}
@@ -115,7 +97,7 @@ func (a *agent) parseRefusal(sid, path, oldContent, newContent string) string {
 	// A file that is not on disk yet cannot have been broken by this write: a brand new
 	// unparsable file is written like any other, and the next edit to it is judged.
 	// Over ACP the editor may hold an unsaved buffer, so its view counts as existence.
-	if _, err := os.Stat(path); err != nil && !a.bufferedFile(path) {
+	if _, err := os.Stat(path); err != nil && !a.clientCan("write") {
 		return ""
 	}
 	if verdict := probeParses(path, newContent); verdict.have {
@@ -136,20 +118,15 @@ func (a *agent) parseRefusal(sid, path, oldContent, newContent string) string {
 		return ""
 	}
 	dir := filepath.Dir(path)
-	if oldRes := runFormatter(argv, oldContent, dir); !oldRes.parsed || oldRes.text != oldContent {
+	if oldRes := runFilter(argv, oldContent, dir); !oldRes.parsed || oldRes.text != oldContent {
 		return ""
 	}
-	newRes := runFormatter(argv, newContent, dir)
+	newRes := runFilter(argv, newContent, dir)
 	if newRes.parsed {
 		return ""
 	}
-	return refuseUnparsable(path, newRes.detail)
+	return refuseUnparsable(path, firstLine(newRes.detail))
 }
-
-// bufferedFile reports whether the editor may hold this path as an unsaved buffer, in
-// which case os.Stat says nothing about whether the file exists. Without ACP fs.write
-// the write goes straight to disk, so a missing file really is a new one.
-func (a *agent) bufferedFile(path string) bool { return a.clientCan("write") }
 
 func refuseUnparsable(path, detail string) string {
 	if detail != "" {

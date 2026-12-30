@@ -35,27 +35,9 @@ func storeImage(cwd, mime string, data []byte) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return id, err
 	}
-	// Unique temp + rename: readers never see a half-written file, parallel same-id
-	// writes don't clobber, and "tmp-*" can't match readImageFile's "<id>.*" glob.
-	f, err := os.CreateTemp(dir, "tmp-*")
-	if err != nil {
-		return id, err
-	}
-	tmp := f.Name()
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		os.Remove(tmp)
-		return id, err
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return id, err
-	}
-	if err := os.Rename(tmp, filepath.Join(dir, id+"."+ext)); err != nil {
-		os.Remove(tmp)
-		return id, err
-	}
-	return id, nil
+	// Written atomically, so readers never see a half-written file; the temp name starts with a
+	// dot and cannot match readImageFile's "<id>.*" glob.
+	return id, writeFileAtomic(filepath.Join(dir, id+"."+ext), data, 0o600)
 }
 
 func readImageFile(cwd, id string) ([]byte, string, error) {

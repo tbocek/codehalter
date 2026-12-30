@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -23,7 +24,7 @@ type Browser struct {
 	profileDir string
 	conn       *websocket.Conn
 	port       int
-	initialTab string
+	tab        string // the one tab, which every call here is about
 
 	mu      sync.Mutex
 	nextID  atomic.Int64
@@ -44,7 +45,8 @@ type bidiResponse struct {
 	Message string          `json:"message,omitempty"`
 }
 
-func StartBrowser(ctx context.Context, port int, initialURL string) (*Browser, error) {
+func StartBrowser(ctx context.Context, initialURL string) (*Browser, error) {
+	port := 9222 + int(browserPortCounter.Add(1))
 	firefoxPath, err := findFirefox()
 	if err != nil {
 		return nil, err
@@ -108,35 +110,35 @@ func StartBrowser(ctx context.Context, port int, initialURL string) (*Browser, e
 	slog.Info("bidi session created", "result", string(result))
 
 	treeResult, err := b.Send(ctx, "browsingContext.getTree", map[string]any{})
-	if err == nil {
-		var tree struct {
-			Contexts []struct {
-				Context string `json:"context"`
-			} `json:"contexts"`
-		}
-		if err := json.Unmarshal(treeResult, &tree); err != nil {
-			slog.Debug("getTree: decoding contexts failed", "err", err)
-		}
-		if len(tree.Contexts) > 0 {
-			b.initialTab = tree.Contexts[0].Context
-			slog.Info("initial tab", "context", b.initialTab)
-		}
+	var tree struct {
+		Contexts []struct {
+			Context string `json:"context"`
+		} `json:"contexts"`
 	}
+	if err == nil {
+		err = json.Unmarshal(treeResult, &tree)
+	}
+	if err == nil && len(tree.Contexts) == 0 {
+		err = errors.New("none is open")
+	}
+	if err != nil {
+		b.Close()
+		return nil, fmt.Errorf("asking firefox for its tab: %w", err)
+	}
+	b.tab = tree.Contexts[0].Context
 
 	// Capped: wait:"complete" can hang on pages that never fire load (long-poll,
 	// streaming). On timeout the partially loaded body still beats failing.
-	if b.initialTab != "" && initialURL != "" {
-		navCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		_, err := b.Send(navCtx, "browsingContext.navigate", map[string]any{
-			"context": b.initialTab,
-			"url":     initialURL,
-			"wait":    "complete",
-		})
-		cancel()
-		if err != nil && navCtx.Err() == nil {
-			b.Close()
-			return nil, fmt.Errorf("navigating to %s: %w", initialURL, err)
-		}
+	navCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_, err = b.Send(navCtx, "browsingContext.navigate", map[string]any{
+		"context": b.tab,
+		"url":     initialURL,
+		"wait":    "complete",
+	})
+	if err != nil && navCtx.Err() == nil {
+		b.Close()
+		return nil, fmt.Errorf("navigating to %s: %w", initialURL, err)
 	}
 
 	return b, nil
@@ -179,10 +181,10 @@ func (b *Browser) Send(ctx context.Context, method string, params any) (json.Raw
 	}
 }
 
-func (b *Browser) EvalJS(ctx context.Context, contextID, script string) (string, error) {
+func (b *Browser) EvalJS(ctx context.Context, script string) (string, error) {
 	result, err := b.Send(ctx, "script.evaluate", map[string]any{
 		"expression":   script,
-		"target":       map[string]any{"context": contextID},
+		"target":       map[string]any{"context": b.tab},
 		"awaitPromise": false,
 	})
 	if err != nil {
@@ -280,28 +282,12 @@ const maxWebSearchResults = 10
 
 var browserPortCounter atomic.Int32
 
-func nextBrowserPort() int {
-	return 9222 + int(browserPortCounter.Add(1))
-}
-
 var webTools = []Tool{
-	{Def: map[string]any{
-		"type": "function",
-		"function": map[string]any{
-			"name":        "web_search",
-			"description": "Search the web with DuckDuckGo: up to 10 results (title, URL, snippet) to triage; page content is NOT fetched. Snippets are not enough for a factual answer: follow up with web_read on 1 to 3 of the most promising URLs. Skip that only when every result is off-topic, and then search again with a better query.",
-			"parameters": map[string]any{
-				"type":     "object",
-				"required": []string{"query"},
-				"properties": map[string]any{
-					"query": map[string]any{
-						"type":        "string",
-						"description": "Keywords, not a sentence: specific terms, exact error messages, versions, API names. Quote exact phrases.",
-					},
-				},
-			},
-		},
-	}, Execute: func(ctx context.Context, a *agent, sid string, rawArgs string) (string, bool) {
+	{Def: define("web_search",
+		"Search the web with DuckDuckGo: up to 10 results (title, URL, snippet) to triage; page content is NOT fetched. Snippets are not enough for a factual answer: follow up with web_read on 1 to 3 of the most promising URLs. Skip that only when every result is off-topic, and then search again with a better query.",
+		[]string{"query"}, map[string]any{
+			"query": prop("string", "Keywords, not a sentence: specific terms, exact error messages, versions, API names. Quote exact phrases."),
+		}), Execute: func(ctx context.Context, a *agent, sid string, rawArgs string) (string, bool) {
 		args := parseArgs(rawArgs)
 		query := args.str("query")
 		if query == "" {
@@ -314,14 +300,12 @@ var webTools = []Tool{
 
 		searchURL := "https://duckduckgo.com/?q=" + url.QueryEscape(query)
 
-		port := nextBrowserPort()
-		browser, err := StartBrowser(ctx, port, searchURL)
+		browser, err := StartBrowser(ctx, searchURL)
 		if err != nil {
 			a.FailToolCall(ctx, sid, tcId, err.Error())
 			return "error starting browser: " + err.Error(), false
 		}
 		defer browser.Close()
-		searchTab := browser.initialTab
 
 		// Polling errors are transient, but the last one is kept so a consistent
 		// failure is not reported as "DDG returned nothing".
@@ -329,7 +313,7 @@ var webTools = []Tool{
 		var extractErr error
 	poll:
 		for range 30 {
-			results, extractErr = extractDDGResults(ctx, browser, searchTab)
+			results, extractErr = extractDDGResults(ctx, browser)
 			if len(results) > 0 {
 				break
 			}
@@ -364,31 +348,13 @@ var webTools = []Tool{
 
 	// Deliberately no "answer my question" mode: the model reads the text
 	// itself, without the extra round trip.
-	{Def: map[string]any{
-		"type": "function",
-		"function": map[string]any{
-			"name":        "web_read",
-			"description": fmt.Sprintf("Open a URL in Firefox and return the page's extracted text, truncated at %d characters. The full body is cached for this session, so `offset`/`limit` read a deeper region without re-fetching. Read it yourself: quote exact versions, names, commands and URLs from it.", maxRawPageChars),
-			"parameters": map[string]any{
-				"type":     "object",
-				"required": []string{"url"},
-				"properties": map[string]any{
-					"url": map[string]any{
-						"type":        "string",
-						"description": "The URL to read",
-					},
-					"offset": map[string]any{
-						"type":        "integer",
-						"description": "Character offset into the page body to start at. Pair with limit to view a specific range of a page already cached from an earlier call (no HTTP re-fetch). Omit (or 0) on the first call.",
-					},
-					"limit": map[string]any{
-						"type":        "integer",
-						"description": fmt.Sprintf("Max characters to return starting at offset (hard cap %d). Use after a truncated read to view a deeper region of the cached body. Omit on the first call.", maxWebRangeChars),
-					},
-				},
-			},
-		},
-	}, Execute: webReadExecute},
+	{Def: define("web_read",
+		fmt.Sprintf("Open a URL in Firefox and return the page's extracted text, truncated at %d characters. The full body is cached for this session, so `offset`/`limit` read a deeper region without re-fetching. Read it yourself: quote exact versions, names, commands and URLs from it.", maxRawPageChars),
+		[]string{"url"}, map[string]any{
+			"url":    prop("string", "The URL to read"),
+			"offset": prop("integer", "Character offset into the page body to start at. Pair with limit to view a specific range of a page already cached from an earlier call (no HTTP re-fetch). Omit (or 0) on the first call."),
+			"limit":  prop("integer", fmt.Sprintf("Max characters to return starting at offset (hard cap %d). Use after a truncated read to view a deeper region of the cached body. Omit on the first call.", maxWebRangeChars)),
+		}), Execute: webReadExecute},
 }
 
 const (
@@ -439,16 +405,14 @@ func webReadExecute(ctx context.Context, a *agent, sid string, rawArgs string) (
 
 	tcId := a.StartToolCall(ctx, sid, "Web Read: "+targetURL, "search", nil)
 
-	port := nextBrowserPort()
-	browser, err := StartBrowser(ctx, port, targetURL)
+	browser, err := StartBrowser(ctx, targetURL)
 	if err != nil {
 		a.FailToolCall(ctx, sid, tcId, err.Error())
 		return "error starting browser: " + err.Error(), false
 	}
 	defer browser.Close()
-	tabID := browser.initialTab
 
-	text, err := browser.EvalJS(ctx, tabID, "document.body.innerText")
+	text, err := browser.EvalJS(ctx, "document.body.innerText")
 	if err != nil {
 		a.logSession(sid, "WEB", "page text error: %s", err.Error())
 		a.FailToolCall(ctx, sid, tcId, "page text error: "+err.Error())
@@ -536,7 +500,7 @@ type ddgResult struct {
 
 // extractDDGResults drops duplicate URLs: DDG renders the same anchor in several
 // sections (organic, "people also viewed", mobile carousel).
-func extractDDGResults(ctx context.Context, b *Browser, contextID string) ([]ddgResult, error) {
+func extractDDGResults(ctx context.Context, b *Browser) ([]ddgResult, error) {
 	js := `JSON.stringify(
 		Array.from(document.querySelectorAll('a[data-testid="result-title-a"]')).map(a => {
 			const root = a.closest('article') || a.closest('[data-testid="result"]') || a.parentElement;
@@ -552,7 +516,7 @@ func extractDDGResults(ctx context.Context, b *Browser, contextID string) ([]ddg
 			};
 		}).filter(r => r.url.startsWith('http'))
 	)`
-	raw, err := b.EvalJS(ctx, contextID, js)
+	raw, err := b.EvalJS(ctx, js)
 	if err != nil {
 		return nil, err
 	}

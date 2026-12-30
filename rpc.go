@@ -29,16 +29,23 @@ type jsonrpcResponse struct {
 }
 
 type rpcError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-	Data    string `json:"data,omitempty"`
+	Code    int             `json:"code"`
+	Message string          `json:"message"`
+	Data    json.RawMessage `json:"data,omitempty"`
 }
 
-func (e *rpcError) Error() string {
-	if e.Data != "" {
-		return fmt.Sprintf("rpc error %d: %s: %s", e.Code, e.Message, e.Data)
+func (e *rpcError) Error() string { return fmt.Sprintf("rpc error %d: %s", e.Code, e.text()) }
+
+// text is the message with its data, which may be any JSON; a string goes without its quotes.
+func (e *rpcError) text() string {
+	if len(e.Data) == 0 {
+		return e.Message
 	}
-	return fmt.Sprintf("rpc error %d: %s", e.Code, e.Message)
+	var s string
+	if json.Unmarshal(e.Data, &s) != nil {
+		s = string(e.Data)
+	}
+	return e.Message + ": " + s
 }
 
 var errRPCClosed = errors.New("connection closed")
@@ -52,6 +59,9 @@ type rpcPeer struct {
 	logPrefix string
 	// trace logs traffic; only the agent sets it, which in cli.log already covers both directions.
 	trace bool
+
+	// mcp: ids are plain numbers, and a request no longer wanted is cancelled MCP's way, not ACP's.
+	mcp bool
 
 	done chan struct{}
 
@@ -119,7 +129,10 @@ func (p *rpcPeer) notify(method string, params any) error {
 // sendRequest's errors: *rpcError for an error response, ctx.Err(), or errRPCClosed after EOF.
 func (p *rpcPeer) sendRequest(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	id := strconv.FormatUint(p.nextID.Add(1), 10)
-	idRaw := json.RawMessage(`"` + id + `"`)
+	idRaw, cancelMethod := json.RawMessage(`"`+id+`"`), "$/cancel_request"
+	if p.mcp {
+		idRaw, cancelMethod = json.RawMessage(id), "notifications/cancelled"
+	}
 
 	ch := make(chan json.RawMessage, 1)
 	p.pendingMu.Lock()
@@ -139,11 +152,11 @@ func (p *rpcPeer) sendRequest(ctx context.Context, method string, params any) (j
 	select {
 	case <-ctx.Done():
 		// Otherwise a permission or elicitation dialog stays open forever.
-		// Best-effort: a peer may ignore $/cancel_request.
-		if err := p.notify("$/cancel_request", struct {
+		// Best-effort: a peer may ignore it.
+		if err := p.notify(cancelMethod, struct {
 			RequestId json.RawMessage `json:"requestId"`
 		}{idRaw}); err != nil {
-			slog.Debug(p.logPrefix+"$/cancel_request: write failed", "id", id, "err", err)
+			slog.Debug(p.logPrefix+cancelMethod+": write failed", "id", id, "err", err)
 		}
 		return nil, ctx.Err()
 	case line = <-ch:

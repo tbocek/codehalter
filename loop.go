@@ -291,9 +291,7 @@ func (a *agent) runPlanPhase(ctx context.Context, sid string, replanContext stri
 			return nil, err
 		}
 		plan, parseErr := planFrom(planRes)
-		sess.rt.mu.Lock()
-		audit, verify := sess.rt.specAudit, sess.rt.specVerify
-		sess.rt.mu.Unlock()
+		audit, verify := sess.rt.specAudit.Load(), sess.rt.specVerify.Load()
 		// Prose was already nudged in the loop; this retry covers what the loop cannot see.
 		if wrong, corrective := planProblem(planRes, plan, parseErr, audit, verify); wrong != "" {
 			// Rows already on screen must be named as not final.
@@ -464,13 +462,13 @@ func (a *agent) runExecutePhase(ctx context.Context, sid string, st subtask, idx
 		return out
 	}
 	if res.Terminal == submitPlanToolName {
-		var up planResult
-		if err := json.Unmarshal([]byte(unwrapPlan(trimJSON(res.Text))), &up); err == nil && len(up.Subtasks) > 0 {
-			out.Upsert = &up
+		up, err := planFrom(res)
+		if err == nil && len(up.Subtasks) > 0 {
+			out.Upsert = up
 			return out
 		}
 		// Of the request itself, a plan without work is an answer or a question to the user.
-		if up, err := planFrom(res); st.request && err == nil {
+		if err == nil && st.request {
 			if text := cmp.Or(strings.TrimSpace(up.Question), up.answer); text != "" {
 				for _, c := range up.Choices {
 					text += "\n- " + c
@@ -899,27 +897,15 @@ func projectSig(cwd string) (sig string, exact bool) {
 	out, err := exec.Command("git", "-C", cwd, "status", "--porcelain=v1", "-z", "--untracked-files=all").Output()
 	if err != nil {
 		n := 0
-		walkErr := filepath.WalkDir(cwd, func(path string, d os.DirEntry, err error) error {
-			if err != nil {
-				return nil // a file gone mid-walk is a change the next look sees
-			}
-			if d.IsDir() {
-				if path != cwd && skipWalkDir(d.Name()) {
-					return filepath.SkipDir
-				}
-				return nil
-			}
+		walkFiles(cwd, func(path, _ string, d os.DirEntry) bool {
 			if n++; n > projectSigMaxFiles {
-				return filepath.SkipAll
+				return false
 			}
 			if info, err := d.Info(); err == nil {
 				fmt.Fprintf(h, "%s\x00%s\x00", path, fileSum(path, info))
 			}
-			return nil
+			return true
 		})
-		if walkErr != nil {
-			slog.Debug("projectSig: walk", "cwd", cwd, "err", walkErr)
-		}
 		return strconv.FormatUint(h.Sum64(), 16), false
 	}
 	h.Write(out)
@@ -1020,10 +1006,7 @@ type loopStreams struct {
 }
 
 func (a *agent) newLoopStreams(ctx context.Context, sid string, stream bool) loopStreams {
-	s := loopStreams{flush: func() {}}
-	if sid == "" {
-		return s
-	}
+	var s loopStreams
 	flushText := func() {}
 	if stream {
 		s.text, flushText = throttledStream(func(chunk string) {
@@ -1069,9 +1052,7 @@ func (a *agent) callModelRecovering(ctx context.Context, sid string, sess *Sessi
 			case !capNudged:
 				capNudged = true
 				a.logSession(sid, "RECOVER", "generation hit the max_tokens cap (%d): retrying with a be-concise nudge", ce.Cap)
-				if sid != "" {
-					a.say(ctx, sid, "⚠ Reply hit the output-token cap; retrying with a be-concise instruction.\n")
-				}
+				a.say(ctx, sid, "⚠ Reply hit the output-token cap; retrying with a be-concise instruction.\n")
 				messages = a.addCorrective(sid, messages, fmt.Sprintf(
 					"Your previous response was cut off at the %d-token output limit and was DISCARDED: nothing of it was applied. Respond again, keeping the output well under that limit: be concise. If you are writing a large file, write it in parts: write_file with the first part, then extend it with edit_file.", ce.Cap))
 				continue
@@ -1081,9 +1062,7 @@ func (a *agent) callModelRecovering(ctx context.Context, sid string, sess *Sessi
 				capDoubled = true
 				callConn = *callConn.withBody("max_tokens", 2*ce.Cap)
 				a.logSession(sid, "RECOVER", "still at the cap after the nudge: one retry with max_tokens=%d", 2*ce.Cap)
-				if sid != "" {
-					a.say(ctx, sid, fmt.Sprintf("⚠ Still at the cap; retrying once with max_tokens=%d.\n", 2*ce.Cap))
-				}
+				a.say(ctx, sid, fmt.Sprintf("⚠ Still at the cap; retrying once with max_tokens=%d.\n", 2*ce.Cap))
 				continue
 			}
 			return "", nil, messages, err
@@ -1098,7 +1077,7 @@ func (a *agent) callModelRecovering(ctx context.Context, sid string, sess *Sessi
 				refusals++
 				downFor += wait
 				a.logSession(sid, "RECOVER", "server refused the connection (%v): retry in %s", err, wait)
-				if sid != "" && refusals == 1 {
+				if refusals == 1 {
 					a.say(ctx, sid, fmt.Sprintf("\n⟲ The LLM server refuses connections (restarting?); retrying for up to %s.\n", humanDuration(serverDownPatience.Milliseconds())))
 				}
 			case transientRetries >= maxTransientStreamRetries:
@@ -1106,10 +1085,8 @@ func (a *agent) callModelRecovering(ctx context.Context, sid string, sess *Sessi
 			default:
 				transientRetries++
 				a.logSession(sid, "RECOVER", "stream dropped mid-response (%v): retry %d/%d", err, transientRetries, maxTransientStreamRetries)
-				if sid != "" {
-					// Streaming cannot rewind, so the retry's repeated prefix needs this flag.
-					a.say(ctx, sid, "\n⟲ Connection dropped mid-response; reconnecting.\n")
-				}
+				// Streaming cannot rewind, so the retry's repeated prefix needs this flag.
+				a.say(ctx, sid, "\n⟲ Connection dropped mid-response; reconnecting.\n")
 			}
 			select {
 			case <-time.After(wait):
@@ -1119,7 +1096,7 @@ func (a *agent) callModelRecovering(ctx context.Context, sid string, sess *Sessi
 			}
 		}
 		if !isContextFull(err) || // 400 reject OR n_ctx-ceiling truncation
-			(phase != "plan" && phase != "execute") || sess == nil {
+			(phase != "plan" && phase != "execute") {
 			return "", nil, messages, err
 		}
 		folded := false
@@ -1200,10 +1177,8 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 
 	// Only jobs this loop's own run_command calls handed over can park it.
 	loopStart := time.Now()
-	planStartTokens, tokenNudged := 0, false
-	if s := a.getSession(sid); s != nil {
-		planStartTokens = s.turnCompletion()
-	}
+	sess := a.getSession(sid)
+	planStartTokens, tokenNudged := sess.turnCompletion(), false
 
 	var res toolLoopResult
 	var allText strings.Builder
@@ -1218,15 +1193,8 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 	// Stuck rounds climb one ladder (nudge, warm the sampler, bail); a productive
 	// round resets it. Calls that ended an earlier step of this turn are not run
 	// again: successors copied them from the history, five steps in a row.
-	var stuckBefore map[string]string
-	var stuckOutputs map[uint64]bool
-	cwd := ""
-	loopSess := a.getSession(sid) // nil for a sessionless internal pass
-	if loopSess != nil {
-		cwd = loopSess.Cwd
-		stuckBefore, stuckOutputs = loopSess.stuckSnapshot()
-	}
-	repeats := newRepetitionTracker(cwd, stuckOutputs)
+	stuckBefore, stuckOutputs := sess.stuckSnapshot()
+	repeats := newRepetitionTracker(sess.Cwd, stuckOutputs)
 	var stuckRounds int
 	var stuckCalls []repeatedCall // distinct repeated calls of the current stuck run, oldest first
 	var nudgedUI bool             // the "repeating" UI warning fires only once
@@ -1261,17 +1229,14 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 				"You have used %d calls on this step. You are still making progress, so you get %d more, and no more after that: finish the step, run its check, and call `respond`. What does not fit goes into `respond` as the next step.", iter, productiveExtension))
 			a.say(ctx, sid, fmt.Sprintf("\n⏱ Step at %d calls and still editing and building: %d more to finish it.\n", iter, productiveExtension))
 		}
-		sess := a.getSession(sid)
 		// Steering and finished jobs go in mid-turn, or the model polls for jobs, as one
 		// plain user message: an append, so the prefix cache holds.
-		if sess != nil {
-			if items := sess.takePending(); len(items) > 0 {
-				text, _ := a.sayPending(ctx, sid, items, true)
-				messages = a.addCorrective(sid, messages, text)
-			}
+		if items := sess.takePending(); len(items) > 0 {
+			text, _ := a.sayPending(ctx, sid, items, true)
+			messages = a.addCorrective(sid, messages, text)
 		}
 		// Naming the blocker turns a hunt for workarounds into a refusal or a different plan.
-		if phase == "plan" && sess != nil && !tokenNudged {
+		if phase == "plan" && !tokenNudged {
 			if spent := sess.turnCompletion() - planStartTokens; spent >= planTokenNudge {
 				tokenNudged = true
 				messages = a.addCorrective(sid, messages, planTokenNudgeText(spent))
@@ -1284,7 +1249,7 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 			a.say(ctx, sid, "\n⏱ Planning past "+fmt.Sprint(planRoundNudge)+" rounds: asked to submit with what it has.\n")
 		}
 
-		if phase == "execute" && sess != nil && conn != nil && a.checkpointStep(ctx, sess, conn, messages, tools) {
+		if phase == "execute" && a.checkpointStep(ctx, sess, conn, messages, tools) {
 			messages = a.buildLLMContext(sess)
 		}
 		text, calls, rewritten, err := a.callModelRecovering(ctx, sid, sess, conn, messages, tools, phase, streams)
@@ -1298,20 +1263,18 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 		allText.WriteString(text)
 
 		// One message per iteration, not a merged turn, so a replay reproduces the wire.
-		if sess != nil {
-			sess.AddAssistant(text)
-			sess.recordLastPromptTokens() // stamp the call's prompt_tokens for keepWindowStart
-			sess.saveOrLog()
-		}
+		sess.AddAssistant(text)
+		sess.recordLastPromptTokens() // stamp the call's prompt_tokens for keepWindowStart
+		sess.saveOrLog()
 
 		// A closing text is as good as `respond` when the plan's check decides whether the step
 		// is done, or the policy says so. Otherwise prose ends the loop where the phase allows
 		// it, or gets one nudge.
 		closing := strings.TrimSpace(text)
-		prose := len(calls) == 0 && phase == "execute" && closing != "" && sess != nil &&
+		prose := len(calls) == 0 && phase == "execute" && closing != "" &&
 			(sess.checkCommand() != "" || policy.proseAnswers && !strings.HasSuffix(closing, ":"))
 		if len(calls) == 0 && !prose {
-			empty := strings.TrimSpace(text) == ""
+			empty := closing == ""
 			if policy.proseEnds || len(policy.terminals) == 0 || nudged {
 				res.EmptyExit = nudged && nudgedEmpty && empty
 				return finish(nil)
@@ -1344,7 +1307,7 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 
 		// The rest of the batch still runs, so its results land in history.
 		var terminalName, terminalMessage string
-		var terminalFailed bool
+		var terminalFailed, noWork bool
 		if prose {
 			terminalName, terminalMessage = respondToolName, text
 		}
@@ -1353,9 +1316,7 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 		hitStuck := false               // one of them was an output that ended an earlier step
 		roundStuck := true              // only if EVERY call this round reproduced known output
 
-		if sess != nil {
-			sess.markReplyStart()
-		}
+		sess.markReplyStart()
 		for _, tc := range calls {
 			// Terminal payloads are already rendered: submit_plan's table, respond's text.
 			if !policy.terminals[tc.Function.Name] {
@@ -1415,9 +1376,12 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 				terminalFailed = parseArgs(tc.Function.Arguments).flag("failed")
 				// After many completion checks a step ends in their words, `submit_plan` with only
 				// `answer` "done". That is `respond`; as a plan without work it failed a finished step.
-				if p, err := planFrom(toolLoopResult{Text: terminalMessage, Terminal: terminalName}); phase == "execute" &&
-					terminalName == submitPlanToolName && err == nil && p.Clear && len(p.Subtasks) == 0 && p.answer != "" {
-					terminalName, terminalMessage = respondToolName, p.answer
+				if terminalName == submitPlanToolName {
+					p, err := planFrom(toolLoopResult{Text: terminalMessage, Terminal: terminalName})
+					noWork = err == nil && len(p.Subtasks) == 0
+					if phase == "execute" && noWork && p.Clear && p.answer != "" {
+						terminalName, terminalMessage = respondToolName, p.answer
+					}
 				}
 			}
 			messages = append(messages, llmMessage{
@@ -1433,28 +1397,21 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 			// the user's text) goes in first: the respond was written without it.
 			// A plan without work is as final: the completion check said "done" while the suite
 			// it had started still ran.
-			final := terminalName == respondToolName
-			if terminalName == submitPlanToolName {
-				p, err := planFrom(toolLoopResult{Text: terminalMessage, Terminal: terminalName})
-				final = err == nil && len(p.Subtasks) == 0
-			}
-			if final {
-				if a.parkableJobs(sid, loopStart) != "" || loopSess != nil && loopSess.hasPending() {
-					if streams.text != nil && terminalMessage != "" && !prose && terminalName == respondToolName {
-						streams.text(terminalMessage)
-						streams.flush()
-					}
-					resume, perr := a.parkForJobs(ctx, sid, loopStart)
-					if perr != nil {
-						res.Text, res.Content = terminalMessage, allText.String()
-						return res, perr
-					}
-					messages = a.addCorrective(sid, messages, resume)
-					continue
+			if (terminalName == respondToolName || noWork) && (a.parkableJobs(sid, loopStart) != "" || sess.hasPending()) {
+				if streams.text != nil && terminalMessage != "" && !prose && terminalName == respondToolName {
+					streams.text(terminalMessage)
+					streams.flush()
 				}
+				resume, perr := a.parkForJobs(ctx, sid, loopStart)
+				if perr != nil {
+					res.Text, res.Content = terminalMessage, allText.String()
+					return res, perr
+				}
+				messages = a.addCorrective(sid, messages, resume)
+				continue
 			}
 			// After the park: a check beside a job that still writes the files says nothing.
-			if terminalName == respondToolName && phase == "execute" && sess != nil && !terminalFailed {
+			if terminalName == respondToolName && phase == "execute" && !terminalFailed {
 				if ran, passed, tail := a.runPlanCheck(ctx, sess, "step says done"); ran && !passed && checkRefusals < maxCheckRefusals && (!policy.moreSteps || sess.checkHasPassed()) && !sess.unchangedSince(refusedTree) {
 					checkRefusals++
 					refusedTree, _ = snapTree(sess.Cwd)
@@ -1524,13 +1481,11 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 			stuckCalls = append(stuckCalls, r)
 		}
 		if stuckRounds >= stuckBailRounds {
-			if loopSess != nil {
-				loopSess.recordStuck(roundRepeats)
-			}
+			sess.recordStuck(roundRepeats)
 			// No error: the normal failure paths (replan, plan salvage) beat a hard error.
 			return finish(nil)
 		}
-		if !nudgedUI && sid != "" {
+		if !nudgedUI {
 			nudgedUI = true
 			a.say(ctx, sid, "⚠ Repeating with no new information: nudging the model to change course.\n")
 		}

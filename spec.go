@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -93,21 +92,23 @@ type specConfig struct {
 	// Bases holds HEAD as an item's first attempt found it: a failed attempt is
 	// committed too, and the next attempt's changes count from here.
 	Bases map[string]string `toml:"bases,omitempty"`
-	// Flaky holds the failure of a suite that failed and then passed with nothing
-	// changed; the next item round is asked to make that test deterministic first.
-	Flaky string `toml:"flaky,omitempty"`
-	// Isolation lists what codehalter's test run wrote outside its own temporary directory;
-	// the next item round makes those tests isolated first.
-	Isolation string `toml:"isolation,omitempty"`
-	// Snapshot lists the snapshot commands whose two renders of the same code differed; the
-	// next item round makes them deterministic first.
-	Snapshot string `toml:"snapshot,omitempty"`
-	// CacheDirs lists the build output directories git does not ignore, which the last commit
-	// left out; the next item round makes git ignore them first.
-	CacheDirs string `toml:"cache_dirs,omitempty"`
+	specFirst
 	// Pictures holds, per spec picture, the sha256 of the last render judged to match it: a later
 	// round whose render of that screen differs gets it looked at again (see checkPictures).
 	Pictures map[string]string `toml:"pictures,omitempty"`
+}
+
+// specFirst is what codehalter's own runs found that is no fault of the round they ran for: the
+// next item round is asked to fix it first (see specRoundPrompt).
+type specFirst struct {
+	// Flaky holds the failure of a suite that failed and then passed with nothing changed.
+	Flaky string `toml:"flaky,omitempty"`
+	// Isolation lists what codehalter's test run wrote outside its own temporary directory.
+	Isolation string `toml:"isolation,omitempty"`
+	// Snapshot lists the snapshot commands whose two renders of the same code differed.
+	Snapshot string `toml:"snapshot,omitempty"`
+	// CacheDirs lists the build output directories git does not ignore, which the last commit left out.
+	CacheDirs string `toml:"cache_dirs,omitempty"`
 }
 
 type specFinal struct {
@@ -405,12 +406,8 @@ func scanSpec(root string, patterns, context, skip []string) (*specIndex, error)
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(files, func(i, j int) bool {
-		di, dj := strings.Contains(files[i], "/"), strings.Contains(files[j], "/")
-		if di != dj {
-			return !di
-		}
-		return files[i] < files[j]
+	slices.SortFunc(files, func(a, b string) int {
+		return cmp.Or(cmp.Compare(min(strings.Count(a, "/"), 1), min(strings.Count(b, "/"), 1)), strings.Compare(a, b))
 	})
 
 	switch data, err := os.ReadFile(filepath.Join(root, specQuestionsFile)); {
@@ -424,33 +421,8 @@ func scanSpec(root string, patterns, context, skip []string) (*specIndex, error)
 		if err != nil {
 			return nil, err
 		}
-		doc := specDoc{rel: rel, lines: strings.Split(string(data), "\n")}
-		doc.navLine = make([]bool, len(doc.lines))
-		doc.fenced = make([]bool, len(doc.lines))
-		inNav, inFence := false, false
-		for i, ln := range doc.lines {
-			t := strings.TrimSpace(ln)
-			if strings.HasPrefix(t, "```") {
-				doc.fenced[i] = true
-				inFence = !inFence
-				continue
-			}
-			doc.fenced[i] = inFence
-			switch {
-			case strings.Contains(t, specNavOpen):
-				inNav = true
-				doc.navLine[i] = true
-				continue
-			case strings.Contains(t, specNavEnd):
-				inNav = false
-				doc.navLine[i] = true
-				continue
-			}
-			doc.navLine[i] = inNav || strings.HasPrefix(t, "<sub>")
-		}
-		di := len(idx.docs)
-		idx.docs = append(idx.docs, doc)
-		idx.indexDoc(di)
+		idx.docs = append(idx.docs, newSpecDoc(rel, string(data)))
+		idx.indexDoc(len(idx.docs) - 1)
 	}
 	if len(context) == 0 { // as specConfig.context reads it
 		context = defaultSpecContext(idx)
@@ -461,20 +433,39 @@ func scanSpec(root string, patterns, context, skip []string) (*specIndex, error)
 	// Headed and section items interleave in document order, so a chapter's file formats
 	// come before the flows that write them.
 	rank := [...]int{specDefHeading: 0, specDefSection: 0, specDefTableRow: 1, specDefMention: 2}
-	sort.Slice(idx.order, func(i, j int) bool {
-		a, b := idx.items[idx.order[i]], idx.items[idx.order[j]]
-		if rank[a.Kind] != rank[b.Kind] {
-			return rank[a.Kind] < rank[b.Kind]
-		}
-		if a.Doc != b.Doc {
-			return a.Doc < b.Doc
-		}
-		if a.Line != b.Line {
-			return a.Line < b.Line
-		}
-		return a.ID < b.ID
+	slices.SortFunc(idx.order, func(x, y string) int {
+		a, b := idx.items[x], idx.items[y]
+		return cmp.Or(rank[a.Kind]-rank[b.Kind], a.Doc-b.Doc, a.Line-b.Line, strings.Compare(x, y))
 	})
 	return idx, nil
+}
+
+func newSpecDoc(rel, content string) specDoc {
+	doc := specDoc{rel: rel, lines: strings.Split(content, "\n")}
+	doc.navLine = make([]bool, len(doc.lines))
+	doc.fenced = make([]bool, len(doc.lines))
+	inNav, inFence := false, false
+	for i, ln := range doc.lines {
+		t := strings.TrimSpace(ln)
+		if strings.HasPrefix(t, "```") {
+			doc.fenced[i] = true
+			inFence = !inFence
+			continue
+		}
+		doc.fenced[i] = inFence
+		switch {
+		case strings.Contains(t, specNavOpen):
+			inNav = true
+			doc.navLine[i] = true
+			continue
+		case strings.Contains(t, specNavEnd):
+			inNav = false
+			doc.navLine[i] = true
+			continue
+		}
+		doc.navLine[i] = inNav || strings.HasPrefix(t, "<sub>")
+	}
+	return doc
 }
 
 func (idx *specIndex) indexDoc(di int) {
@@ -595,14 +586,6 @@ func (idx *specIndex) addSectionItems(context, skip []string) {
 	for _, s := range skip {
 		isSkip[s] = true
 	}
-	defines := func(doc, start, end int) bool {
-		for _, it := range idx.items {
-			if it.Doc == doc && it.Line >= start && it.Line < end && (it.Kind == specDefHeading || it.Kind == specDefTableRow) {
-				return true
-			}
-		}
-		return false
-	}
 	var chosen []specSection
 	for _, s := range idx.sections {
 		d := idx.docs[s.doc]
@@ -614,12 +597,13 @@ func (idx *specIndex) addSectionItems(context, skip []string) {
 			continue
 		}
 		end := 0
-		if defines(s.doc, s.start, s.end) {
-			first := idx.firstHeadingItem(s.doc, s.start, s.end)
-			if first < 0 || specWords(idx.textNoNav(s.doc, s.start+1, first)) < specIntroMinWords {
+		if idx.firstItem(s.doc, s.start, s.end) != nil {
+			first := idx.firstItem(s.doc, s.start+1, s.end)
+			// A section of id table rows has no prose of its own above them.
+			if first == nil || first.Kind != specDefHeading || specWords(idx.textNoNav(s.doc, s.start+1, first.Line)) < specIntroMinWords {
 				continue
 			}
-			end = first
+			end = first.Line
 		}
 		text := idx.text(s.doc, s.start, cmp.Or(end, s.end))
 		if idx.headingItemsIn(text, "") >= specIndexThreshold || end == 0 && idx.isIDTable(s) {
@@ -639,18 +623,13 @@ func (idx *specIndex) addSectionItems(context, skip []string) {
 // that only says what the flows below are about is not one.
 const specIntroMinWords = 20
 
-// firstHeadingItem is the line of the first id heading in [start, end), or -1: a section of
-// id table rows has no prose of its own above them.
-func (idx *specIndex) firstHeadingItem(doc, start, end int) int {
-	first := -1
+// firstItem is the first item with a heading or a table row of its own in [start, end), or nil.
+func (idx *specIndex) firstItem(doc, start, end int) *specItem {
+	var first *specItem
 	for _, it := range idx.items {
-		if it.Doc == doc && it.Line > start && it.Line < end && (first < 0 || it.Line < first) {
-			if it.Kind == specDefTableRow {
-				return -1
-			}
-			if it.Kind == specDefHeading {
-				first = it.Line
-			}
+		if it.Doc == doc && it.Line >= start && it.Line < end && (it.Kind == specDefHeading || it.Kind == specDefTableRow) &&
+			(first == nil || it.Line < first.Line) {
+			first = it
 		}
 	}
 	return first
@@ -1035,39 +1014,22 @@ func testSourceText(rel, content string) string {
 
 func specCoverage(outAbs string, ids []string) (covered map[string]string, testFiles int, err error) {
 	covered = map[string]string{}
-	err = filepath.WalkDir(outAbs, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			if os.IsNotExist(err) {
-				return nil
-			}
-			return err
+	err = walkFiles(outAbs, func(path, rel string, _ os.DirEntry) bool {
+		content, ok := readSource(path)
+		if !ok {
+			return true
 		}
-		if d.IsDir() {
-			if path != outAbs && skipWalkDir(d.Name()) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil || info.Size() > 2<<20 {
-			return nil
-		}
-		data, err := os.ReadFile(path)
-		if err != nil || looksBinary(data) {
-			return nil
-		}
-		rel, _ := filepath.Rel(outAbs, path)
-		text := testNameText(rel, string(data))
+		text := testNameText(rel, content)
 		if text == "" {
-			return nil
+			return true
 		}
 		testFiles++
 		for _, id := range ids {
 			if _, done := covered[id]; !done && namesItem(text, id) {
-				covered[id] = filepath.ToSlash(rel)
+				covered[id] = rel
 			}
 		}
-		return nil
+		return true
 	})
 	return covered, testFiles, err
 }
@@ -1089,19 +1051,23 @@ func detectSpecTestCmd(outAbs string) string {
 	return ""
 }
 
+// justRecipeParams finds a recipe in dir's justfile; params is what its line holds before the colon (`filter=""`).
 func justRecipe(dir, name string) bool {
+	_, ok := justRecipeParams(dir, name)
+	return ok
+}
+
+func justRecipeParams(dir, name string) (params string, ok bool) {
 	for _, file := range []string{"justfile", "Justfile", ".justfile"} {
-		data, err := os.ReadFile(filepath.Join(dir, file))
-		if err != nil {
-			continue
-		}
+		data, _ := os.ReadFile(filepath.Join(dir, file)) // absent: no lines
 		for _, ln := range strings.Split(string(data), "\n") {
-			if strings.HasPrefix(ln, name+":") || strings.HasPrefix(ln, name+" ") {
-				return true
+			if rest, found := strings.CutPrefix(ln, name); found && (strings.HasPrefix(rest, ":") || strings.HasPrefix(rest, " ")) {
+				params, _, _ = strings.Cut(rest, ":")
+				return strings.TrimSpace(params), true
 			}
 		}
 	}
-	return false
+	return "", false
 }
 
 // specItemHash ignores whitespace so a reflowed paragraph does not re-open a finished item.
@@ -1159,14 +1125,10 @@ func specReconcile(cfg *specConfig, idx *specIndex, covered map[string]string) s
 	for _, id := range idx.order {
 		hashes[id] = specItemHash(idx, id)
 	}
-	var gone []string
-	for id := range cfg.Items {
-		if _, live := idx.items[id]; !live {
-			gone = append(gone, id)
+	for _, old := range slices.Sorted(maps.Keys(cfg.Items)) {
+		if _, live := idx.items[old]; live {
+			continue
 		}
-	}
-	sort.Strings(gone)
-	for _, old := range gone {
 		led := cfg.Items[old]
 		match := ""
 		for _, id := range idx.order {
@@ -1275,17 +1237,8 @@ func specDirCandidates(cwd string) []string {
 			}
 		}
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].score != out[j].score {
-			return out[i].score > out[j].score
-		}
-		if out[i].mds != out[j].mds {
-			return out[i].mds > out[j].mds
-		}
-		if out[i].depth != out[j].depth {
-			return out[i].depth < out[j].depth
-		}
-		return out[i].rel < out[j].rel
+	slices.SortFunc(out, func(a, b cand) int {
+		return cmp.Or(b.score-a.score, b.mds-a.mds, a.depth-b.depth, strings.Compare(a.rel, b.rel))
 	})
 	rels := make([]string, 0, len(out))
 	for _, c := range out {
@@ -1311,7 +1264,6 @@ func specEntryPage(specAbs string) (rel, content string) {
 	if len(mds) == 0 {
 		return "", ""
 	}
-	sort.Strings(mds)
 	pick := mds[0]
 	for _, name := range mds {
 		if l := strings.ToLower(name); l == "readme.md" || l == "index.md" {
@@ -1468,42 +1420,21 @@ func specGuessTarget(entry string) (outDir, target string) {
 	return "", ""
 }
 
-// specSectionFromText parses rather than using the live index: it reads a file recovered from git.
+// specSectionFromText reads a file recovered from git, not the live index.
 func specSectionFromText(content, id string) string {
-	slug := id
-	if i := strings.LastIndex(id, "#"); i >= 0 {
-		slug = id[i+1:]
-	}
-	lines := strings.Split(content, "\n")
-	heading := func(l string) (level int, title string) {
-		t := strings.TrimSpace(l)
-		if !strings.HasPrefix(t, "#") {
-			return 0, ""
-		}
-		level = len(t) - len(strings.TrimLeft(t, "#"))
-		return level, strings.TrimSpace(t[level:])
-	}
-	start, level := -1, 0
-	for i, l := range lines {
-		if h, title := heading(l); h > 0 && githubSlug(title) == slug {
-			start, level = i, h
-			break
+	idx := &specIndex{docs: []specDoc{newSpecDoc("", content)}, items: map[string]*specItem{},
+		patterns: []*regexp.Regexp{regexp.MustCompile(`\b` + regexp.QuoteMeta(id) + `\b`)}}
+	idx.indexDoc(0)
+	it, slug := idx.items[id], id[strings.LastIndex(id, "#")+1:]
+	for _, s := range idx.sections {
+		if s.slug == slug || it != nil && it.Kind == specDefHeading && s.start == it.Line {
+			return idx.text(0, s.start, s.end)
 		}
 	}
-	if start < 0 {
-		for _, l := range lines {
-			if containsID(l, id) {
-				return strings.TrimSpace(l)
-			}
-		}
+	if it == nil {
 		return ""
 	}
-	for i := start + 1; i < len(lines); i++ {
-		if h, _ := heading(lines[i]); h > 0 && h <= level {
-			return strings.Join(lines[start:i], "\n")
-		}
-	}
-	return strings.Join(lines[start:], "\n")
+	return strings.TrimSpace(idx.docs[0].lines[it.Line])
 }
 
 func renderSpecDelta(d specDelta) string {

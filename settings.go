@@ -75,6 +75,14 @@ func (c *LLMConnection) parallelCap() int {
 	return 1
 }
 
+// takesImages: the setting wins, since a server without /props (Halogen) cannot report vision.
+func (c *LLMConnection) takesImages(p probeResult) bool {
+	if c != nil && c.ImageSupport != nil {
+		return *c.ImageSupport
+	}
+	return p.ImageSupport
+}
+
 // Selection is whole-file, never a merge: the first existing candidate wins.
 type settingsSource struct {
 	Path   string

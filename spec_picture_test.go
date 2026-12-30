@@ -195,7 +195,7 @@ func TestSpecUnsteadySnapshotIsNotTheItemsFault(t *testing.T) {
 		t.Errorf("%d looks, snapshot note %q: want no look and the command named", m.callCount(), cfg.Snapshot)
 	}
 	// The next round is asked first; drawing it differently again is not a fix.
-	w := specWork{Item: item, Snapshot: cfg.Snapshot}
+	w := specWork{Item: item, specFirst: specFirst{Snapshot: cfg.Snapshot}}
 	if prompt, _ := a.specRoundPrompt(sess.ID, cfg, idx, w, "true", "off"); !strings.Contains(prompt, "First: a snapshot that is not deterministic") || !strings.Contains(prompt, "`just snapshot 03-window`") {
 		t.Errorf("the next round was not asked to fix the snapshot:\n%s", prompt)
 	}
@@ -204,7 +204,7 @@ func TestSpecUnsteadySnapshotIsNotTheItemsFault(t *testing.T) {
 		t.Error("the note was cleared by a round that drew the screen differently again")
 	}
 	writeTree(t, sess.Cwd, map[string]string{"steady": ""})
-	if !round(specWork{Item: item, Snapshot: cfg.Snapshot}, "// v4, the fix\n") || m.callCount() != 1 || cfg.Snapshot != "" {
+	if !round(specWork{Item: item, specFirst: specFirst{Snapshot: cfg.Snapshot}}, "// v4, the fix\n") || m.callCount() != 1 || cfg.Snapshot != "" {
 		t.Errorf("after the fix: %d looks, note %q, reason %q; want one look, no note, done", m.callCount(), cfg.Snapshot, r.reasons[item])
 	}
 }

@@ -25,23 +25,14 @@ const (
 // readTool searches and reads in one call: `grep -n` and the `sed -n` after it. Nothing it
 // serves is numbered line by line, which would cost 2-3 tokens a line; each part is headed by
 // its range.
-var readTool = Tool{Def: map[string]any{
-	"type": "function",
-	"function": map[string]any{
-		"name":        "read_file",
-		"description": "Read or search project files, one form per call:\n(1) To find something, search; do not read the whole file for it. {\"path\": \"src\", \"search\": \"wire_zoom(\"}: every match in a file or directory; a definition comes back whole, so no second call is needed.\n(2) {\"path\": \"src/cut.rs\", \"from\": 120, \"to\": 180}: those lines.\n(3) {\"path\": \"src/cut.rs\"}: the whole file, or the outline of a long one.\nText is exact and headed by its line range. A long answer stops at a line end and says where to go on.",
-		"parameters": map[string]any{
-			"type":     "object",
-			"required": []string{"path"},
-			"properties": map[string]any{
-				"path":   map[string]any{"type": "string", "description": "File, or a directory to list or search (`.` for the project)."},
-				"search": map[string]any{"type": "string", "description": "Plain text; a regular expression when the text itself is nowhere."},
-				"from":   map[string]any{"type": "integer"},
-				"to":     map[string]any{"type": "integer"},
-			},
-		},
-	},
-}, Execute: func(ctx context.Context, a *agent, sid string, rawArgs string) (string, bool) {
+var readTool = Tool{Def: define("read_file",
+	"Read or search project files, one form per call:\n(1) To find something, search; do not read the whole file for it. {\"path\": \"src\", \"search\": \"wire_zoom(\"}: every match in a file or directory; a definition comes back whole, so no second call is needed.\n(2) {\"path\": \"src/cut.rs\", \"from\": 120, \"to\": 180}: those lines.\n(3) {\"path\": \"src/cut.rs\"}: the whole file, or the outline of a long one.\nText is exact and headed by its line range. A long answer stops at a line end and says where to go on.",
+	[]string{"path"}, map[string]any{
+		"path":   prop("string", "File, or a directory to list or search (`.` for the project)."),
+		"search": prop("string", "Plain text; a regular expression when the text itself is nowhere."),
+		"from":   map[string]any{"type": "integer"},
+		"to":     map[string]any{"type": "integer"},
+	}), Execute: func(ctx context.Context, a *agent, sid string, rawArgs string) (string, bool) {
 	args := parseArgs(rawArgs)
 	search := args.str("search")
 	given := args.str("path")
@@ -71,7 +62,7 @@ var readTool = Tool{Def: map[string]any{
 	case info.IsDir():
 		out = searchFiles(path, given, search)
 	default:
-		content, err := fsRead(a, ctx, sid, path, nil, nil)
+		content, err := fsRead(a, ctx, sid, path)
 		if err != nil {
 			a.FailToolCall(ctx, sid, tcId, err.Error())
 			return "error reading file: " + err.Error(), true
@@ -106,30 +97,20 @@ func listDir(root, name string) string {
 	var all, top strings.Builder
 	n, below := 0, map[string]int{}
 	var order []string
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || p == root {
-			return nil
-		}
-		if d.IsDir() {
-			if skipWalkDir(d.Name()) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
+	walkFiles(root, func(_, rel string, d fs.DirEntry) bool {
 		size := int64(0)
 		if info, err := d.Info(); err == nil {
 			size = info.Size()
 		}
-		rel, _ := filepath.Rel(root, p)
 		line := fmt.Sprintf("%s (%s bytes)\n", rel, humanCount(int(size)))
 		n++
 		all.WriteString(line)
-		if dir, _, ok := strings.Cut(rel, string(filepath.Separator)); !ok {
+		if dir, _, ok := strings.Cut(rel, "/"); !ok {
 			top.WriteString(line)
 		} else if below[dir]++; below[dir] == 1 {
 			order = append(order, dir)
 		}
-		return nil
+		return true
 	})
 	if all.Len() <= readMaxList {
 		return strings.TrimSuffix(fmt.Sprintf("%s is a directory, %d files:\n%s", name, n, all.String()), "\n")
@@ -189,12 +170,12 @@ func readWhole(name, content string) string {
 		}
 	}
 	var b strings.Builder
-	n := 0
+	n, code := 0, codeLines(name, content)
 	for i := 0; i < len(lines); i++ {
 		if !definitionRe.MatchString(lines[i]) || len(leadingWS(lines[i])) > 8 {
 			continue
 		}
-		e, _, ok := blockEnd(lines, i)
+		e, _, ok := blockEnd(code, lines, i)
 		// A nested one-liner (`let x = ...`) is no landmark.
 		if !ok && len(leadingWS(lines[i])) > 0 || ok && e-i < 2 && len(leadingWS(lines[i])) > 0 {
 			continue
@@ -279,27 +260,15 @@ func searchFiles(root, name, search string, content ...string) string {
 	if len(content) > 0 {
 		files = []file{{name, fileLines(content[0])}}
 	} else {
-		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return nil
-			}
-			if d.IsDir() {
-				if p != root && skipWalkDir(d.Name()) {
-					return filepath.SkipDir
-				}
-				return nil
-			}
+		walkFiles(root, func(p, rel string, d fs.DirEntry) bool {
 			info, err := d.Info()
 			if err != nil || !info.Mode().IsRegular() || info.Size() > readMaxFileSize {
-				return nil
+				return true
 			}
-			b, err := os.ReadFile(p)
-			if err != nil || looksBinary(b) {
-				return nil
+			if b, err := os.ReadFile(p); err == nil && !looksBinary(b) {
+				files = append(files, file{filepath.Join(name, rel), fileLines(string(b))})
 			}
-			rel, _ := filepath.Rel(root, p)
-			files = append(files, file{filepath.Join(name, rel), fileLines(string(b))})
-			return nil
+			return true
 		})
 	}
 	match := func(l string) []int {
@@ -334,7 +303,8 @@ func searchFiles(root, name, search string, content ...string) string {
 	var b strings.Builder
 	shown := 0
 	for i, f := range files {
-		last := -1 // the last line served of this file
+		last := -1        // the last line served of this file
+		var code []string // the file for blockEnd, made once it is needed
 		for k := 0; k < len(hits[i]); k++ {
 			h := hits[i][k]
 			if h <= last {
@@ -347,7 +317,10 @@ func searchFiles(root, name, search string, content ...string) string {
 			shown++
 			sp, block := span{h, h}, false
 			if definitionRe.MatchString(f.lines[h]) {
-				if e, _, ok := blockEnd(f.lines, h); ok {
+				if code == nil {
+					code = codeLines(f.name, strings.Join(f.lines, "\n"))
+				}
+				if e, _, ok := blockEnd(code, f.lines, h); ok {
 					sp.to, block = e, true
 				}
 			}

@@ -329,7 +329,7 @@ func TestRenderLLMStatusWarnsModelNotInList(t *testing.T) {
 	}
 	a.probeLLMEntry(context.Background())
 
-	pr := a.connProbe[ts.URL+"\x00"+"qwopus3.6-27b"]
+	pr := a.connProbe
 	if !pr.ModelKnown {
 		t.Fatalf("ModelKnown: got false, want true (the server enumerated /v1/models)")
 	}

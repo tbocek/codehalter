@@ -42,9 +42,7 @@ func (r *specRun) checkPictures(ctx context.Context, item string, pics []string,
 	if len(pics) == 0 || !r.a.imagesSupported.Load() {
 		return nil, nil
 	}
-	r.a.cfgMu.RLock()
-	conn := r.a.settings.Conn()
-	r.a.cfgMu.RUnlock()
+	conn := r.a.llmConn()
 	if conn == nil {
 		return nil, nil
 	}
@@ -212,13 +210,8 @@ func (r *specRun) lookAtPicture(ctx context.Context, conn *LLMConnection, pic, r
 	if err != nil {
 		return v, err
 	}
-	// The object is the answer; a model may still talk around it.
-	start, end := strings.Index(out, "{"), strings.LastIndex(out, "}")
-	if start < 0 || end < start {
-		return v, fmt.Errorf("the reply holds no JSON object: %q", clipBytes(strings.TrimSpace(out), 400))
-	}
-	if err := json.Unmarshal([]byte(out[start:end+1]), &v); err != nil {
-		return v, fmt.Errorf("the reply's JSON does not parse (%v): %q", err, clipBytes(out[start:end+1], 400))
+	if err := json.Unmarshal([]byte(trimJSON(out)), &v); err != nil {
+		return v, fmt.Errorf("the reply holds no readable JSON object (%v): %q", err, clipBytes(strings.TrimSpace(out), 400))
 	}
 	if !strings.EqualFold(v.Verdict, "MATCH") && !strings.EqualFold(v.Verdict, "MISMATCH") {
 		return v, fmt.Errorf("the verdict is %q, neither MATCH nor MISMATCH", v.Verdict)

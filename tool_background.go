@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -87,8 +86,7 @@ const jobSweepFn = `sweep() {
 func (a *agent) launchJob(ctx context.Context, sid, rawArgs string, kind jobKind) (*backgroundJob, string) {
 	args := parseArgs(rawArgs)
 	cmdStr := args.str("command")
-	cmds := shellSegments(cmdStr, false)
-	if len(cmds) == 0 {
+	if strings.Trim(cmdStr, " \t\n;&|") == "" {
 		return nil, "error: command is required" + wrongToolHint(args)
 	}
 	sess := a.getSession(sid)
@@ -126,7 +124,7 @@ func (a *agent) launchJob(ctx context.Context, sid, rawArgs string, kind jobKind
 		return nil, fmt.Sprintf("refused: the pattern %q of `pgrep -f` or `pkill -f` matches this command's own text, because the shell running it carries that text in its command line: a wait on it never ends, a one-off check finds this command itself, and a pkill kills it. To look once whether something runs, write the pattern so it cannot match its own text: `pgrep -f \"[c]argo test\"`. Do not wait for a job by polling: %s", pat, dontWait)
 	}
 	ending := func(j *backgroundJob) bool { return j.kind != jobServer }
-	if jobs := a.runningBgJobs(sid, ending); jobs != "" && (kind == jobHandedOver && isSleepCmd(cmdStr) || processPollRe.MatchString(cmdStr)) {
+	if jobs := a.runningBgJobs(sid, ending); jobs != "" && (kind == jobHandedOver && sleepCmdRe.MatchString(cmdStr) || processPollRe.MatchString(cmdStr)) {
 		return nil, fmt.Sprintf("refused: do not wait for a background job yourself, with a sleep or a polling loop. %s still running; %s", jobs, dontWait)
 	}
 	// A second copy of a running job fights it for the same files, and one result overwrites
@@ -228,20 +226,31 @@ func (a *agent) registerBgJob(job *backgroundJob) {
 	a.bgJobs[job.id] = job
 }
 
+// jobsLocked is the session's running jobs, oldest first. Caller holds bgMu.
+func (a *agent) jobsLocked(sid string) []*backgroundJob {
+	jobs := slices.SortedFunc(maps.Values(a.bgJobs), func(x, y *backgroundJob) int { return x.id - y.id })
+	return slices.DeleteFunc(jobs, func(j *backgroundJob) bool { return j.sid != sid })
+}
+
+func (j *backgroundJob) label() string {
+	return fmt.Sprintf("job %d `%s`", j.id, truncate(j.cmdStr, 60))
+}
+
+func (j *backgroundJob) age() string { return humanDuration(time.Since(j.started).Milliseconds()) }
+
 func (a *agent) runningBgJobs(sid string, keep func(*backgroundJob) bool) string {
 	a.bgMu.Lock()
 	defer a.bgMu.Unlock()
 	var names []string
-	for _, j := range a.bgJobs {
-		if j.sid == sid && (keep == nil || keep(j)) {
-			state := fmt.Sprintf("%s so far", humanDuration(time.Since(j.started).Milliseconds()))
+	for _, j := range a.jobsLocked(sid) {
+		if keep == nil || keep(j) {
+			state := j.age() + " so far"
 			if quiet := time.Since(j.still); !j.still.IsZero() && quiet >= time.Minute {
 				state += fmt.Sprintf(", idle (almost no CPU, no output) for %s", humanDuration(quiet.Milliseconds()))
 			}
-			names = append(names, fmt.Sprintf("job %d `%s` (%s)", j.id, truncate(j.cmdStr, 60), state))
+			names = append(names, fmt.Sprintf("%s (%s)", j.label(), state))
 		}
 	}
-	sort.Strings(names)
 	return strings.Join(names, ", ")
 }
 
@@ -251,11 +260,7 @@ func (a *agent) jobDoingTheSame(sid, cmd string, writes []string) string {
 	same := strings.Join(strings.Fields(cmd), " ")
 	a.bgMu.Lock()
 	defer a.bgMu.Unlock()
-	for _, id := range slices.Sorted(maps.Keys(a.bgJobs)) {
-		j := a.bgJobs[id]
-		if j.sid != sid {
-			continue
-		}
+	for _, j := range a.jobsLocked(sid) {
 		what := ""
 		if strings.Join(strings.Fields(j.cmdStr), " ") == same {
 			what = "this same command"
@@ -263,8 +268,8 @@ func (a *agent) jobDoingTheSame(sid, cmd string, writes []string) string {
 			what = "a command that writes " + writes[i] + " too"
 		}
 		if what != "" {
-			return fmt.Sprintf("job %d `%s` (%s so far) is already running %s. A second copy would compete with it for the same files, and one result would overwrite the other. Its exit code and last output come to you when it exits; to start it again instead, %s first.",
-				j.id, truncate(j.cmdStr, 60), humanDuration(time.Since(j.started).Milliseconds()), what, stopHint(j.pid))
+			return fmt.Sprintf("%s (%s so far) is already running %s. A second copy would compete with it for the same files, and one result would overwrite the other. Its exit code and last output come to you when it exits; to start it again instead, %s first.",
+				j.label(), j.age(), what, stopHint(j.pid))
 		}
 	}
 	return ""
@@ -275,20 +280,17 @@ func (a *agent) jobDoingTheSame(sid, cmd string, writes []string) string {
 func (a *agent) sayRunningBgJobs(sess *Session) {
 	a.bgMu.Lock()
 	var jobs, servers []string
-	for _, j := range a.bgJobs {
-		if j.sid == sess.ID && !j.announced {
-			j.announced = true
-			name := fmt.Sprintf("job %d `%s`", j.id, truncate(j.cmdStr, 60))
-			if j.kind == jobServer {
-				servers = append(servers, name)
-			} else {
-				jobs = append(jobs, name)
-			}
+	for _, j := range a.jobsLocked(sess.ID) {
+		switch {
+		case j.announced:
+		case j.kind == jobServer:
+			servers = append(servers, j.label())
+		default:
+			jobs = append(jobs, j.label())
 		}
+		j.announced = true
 	}
 	a.bgMu.Unlock()
-	sort.Strings(jobs)
-	sort.Strings(servers)
 	if len(jobs) > 0 {
 		a.say(context.Background(), sess.ID, "\n⏳ Running in the background: "+strings.Join(jobs, ", ")+". When it exits I pick up the work that was waiting on it and tell you; you can carry on meanwhile.\n")
 	}
@@ -345,9 +347,8 @@ func (a *agent) jobsStoppedBy(sid, cmd string, since time.Time) []stoppedJob {
 	a.bgMu.Lock()
 	defer a.bgMu.Unlock()
 	var out []stoppedJob
-	for _, id := range slices.Sorted(maps.Keys(a.bgJobs)) {
-		j := a.bgJobs[id]
-		if j.sid != sid || j.kind == jobServer || !j.started.After(since) || j.pid <= 0 || !pids[j.pid] {
+	for _, j := range a.jobsLocked(sid) {
+		if j.kind == jobServer || !j.started.After(since) || j.pid <= 0 || !pids[j.pid] {
 			continue
 		}
 		out = append(out, stoppedJob{id: j.id, ran: time.Since(j.started), files: freshTargets(j.redirects, j.started)})
@@ -367,9 +368,9 @@ func (a *agent) stillRunningNote(sid string, since time.Time) string {
 	a.bgMu.Lock()
 	defer a.bgMu.Unlock()
 	var parts []string
-	for _, id := range slices.Sorted(maps.Keys(a.bgJobs)) {
-		if j := a.bgJobs[id]; j.sid == sid && j.kind != jobServer && j.started.After(since) {
-			parts = append(parts, fmt.Sprintf("job %d `%s` (%s so far, log %s): %s", j.id, truncate(j.cmdStr, 60), humanDuration(time.Since(j.started).Milliseconds()), j.logPath, stopHint(j.pid)))
+	for _, j := range a.jobsLocked(sid) {
+		if j.kind != jobServer && j.started.After(since) {
+			parts = append(parts, fmt.Sprintf("%s (%s so far, log %s): %s", j.label(), j.age(), j.logPath, stopHint(j.pid)))
 		}
 	}
 	return "[codehalter, not the user: this step is still waiting, and nothing has reported. Still running: " + strings.Join(parts, "; ") +
@@ -437,15 +438,12 @@ func removeJobFiles(files ...string) {
 
 func (a *agent) shutdownBackground() {
 	a.bgMu.Lock()
-	jobs := slices.Collect(maps.Values(a.bgJobs))
+	jobs := a.bgJobs
 	a.bgJobs = nil
 	a.bgMu.Unlock()
 	for _, j := range jobs {
-		if j.terminalId != "" && a.conn != nil {
-			a.killJob(j)
-			a.terminalRelease(j.sid, j.terminalId)
-		}
-		removeJobFiles(j.logPath, j.pidPath)
+		a.killJob(j)
+		a.endJob(j)
 	}
 }
 
@@ -454,30 +452,24 @@ func (a *agent) shutdownBackground() {
 // turn: after a /spec abort a suite's wake note resumed the aborted round as a plain turn.
 func (a *agent) stopJobsSince(sid string, since time.Time) []string {
 	a.bgMu.Lock()
-	var jobs []*backgroundJob
-	for _, id := range slices.Sorted(maps.Keys(a.bgJobs)) {
-		if j := a.bgJobs[id]; j.sid == sid && !j.started.Before(since) {
-			jobs = append(jobs, j)
-			delete(a.bgJobs, id)
-		}
+	jobs := slices.DeleteFunc(a.jobsLocked(sid), func(j *backgroundJob) bool { return j.started.Before(since) })
+	ids := map[int]bool{}
+	var names []string
+	for _, j := range jobs {
+		delete(a.bgJobs, j.id)
+		ids[j.id] = true
+		names = append(names, j.label())
 	}
 	a.bgMu.Unlock()
 	if len(jobs) == 0 {
 		return nil
-	}
-	ids := map[int]bool{}
-	var names []string
-	for _, j := range jobs {
-		ids[j.id] = true
-		names = append(names, fmt.Sprintf("job %d `%s`", j.id, truncate(j.cmdStr, 60)))
 	}
 	if sess := a.getSession(sid); sess != nil {
 		sess.dropJobNotes(ids)
 	}
 	for _, j := range jobs {
 		a.killJob(j)
-		a.terminalRelease(j.sid, j.terminalId)
-		removeJobFiles(j.logPath, j.pidPath)
+		a.endJob(j)
 	}
 	return names
 }
@@ -631,9 +623,8 @@ func runServerExecute(ctx context.Context, a *agent, sid string, rawArgs string)
 		delete(a.bgJobs, id)
 		a.bgMu.Unlock()
 		a.killJob(job)
-		a.terminalRelease(sid, job.terminalId)
 		tail := readLogTail(job.logPath, bgNoteTailCap)
-		removeJobFiles(job.logPath, job.pidPath)
+		a.endJob(job)
 		a.retitleToolCall(ctx, sid, job.tcId, fmt.Sprintf("Server: %s (job %d stopped)", job.cmdStr, job.id), "completed")
 		return fmt.Sprintf("server job %d stopped. Its last output:\n\n%s", job.id, tail), false
 	}
@@ -742,7 +733,7 @@ func (a *agent) watchBgJob(job *backgroundJob, stop chan struct{}) {
 		sess.recordJobRun(jobRun{cmd: job.cmdStr, code: exit.code(), started: job.started, ended: time.Now(), log: job.logPath})
 	}
 	a.retitleToolCall(context.Background(), job.sid, job.tcId, fmt.Sprintf("%s: %s (job %d %s)", jobVerb[job.kind], job.cmdStr, job.id, outcome), "completed")
-	took := humanDuration(time.Since(job.started).Milliseconds())
+	took := job.age()
 	sess.addBgNote(bgNote{
 		job:  job.id,
 		line: fmt.Sprintf("background job %d `%s` %s after %s", job.id, truncate(job.cmdStr, 80), outcome, took),
@@ -985,7 +976,7 @@ func (a *agent) wakeForBgJob(job *backgroundJob) {
 	if sess == nil {
 		return
 	}
-	age := humanDuration(time.Since(job.started).Milliseconds())
+	age := job.age()
 	sess.addBgNote(bgNote{
 		job:  job.id,
 		line: fmt.Sprintf("background job %d `%s` still running after %s, as asked", job.id, truncate(job.cmdStr, 80), age),

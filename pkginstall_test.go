@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,70 +8,65 @@ import (
 	"testing"
 )
 
-func osInfoWith(id, idLike string) osInfo {
-	return osInfo{Fields: map[string]string{"ID": id, "ID_LIKE": idLike}}
-}
-
-func TestDistroFamilies(t *testing.T) {
-	cases := []struct {
-		id, idLike string
-		want       []string
-	}{
-		{"arch", "", []string{"arch"}},
-		{"ubuntu", "debian", []string{"debian"}},
-		{"linuxmint", "ubuntu debian", []string{"debian"}},
-		{"fedora", "", []string{"fedora"}},
-		{"centos", "rhel fedora", []string{"fedora"}},
-		{"alpine", "", []string{"alpine"}},
-		{"opensuse-leap", "suse", []string{"suse"}},
-		{"wasmos", "", nil},
-	}
-	for _, c := range cases {
-		got := distroFamilies(osInfoWith(c.id, c.idLike))
-		if strings.Join(got, ",") != strings.Join(c.want, ",") {
-			t.Errorf("ID=%s ID_LIKE=%q: got %v, want %v", c.id, c.idLike, got, c.want)
-		}
-	}
-}
-
-func TestPkgInstallCmd(t *testing.T) {
-	cases := []struct {
-		family string
-		want   string
-	}{
-		{"arch", "sudo pacman -S --noconfirm --needed shfmt"},
-		{"debian", "sudo apt-get install -y --no-install-recommends shfmt"},
-		{"fedora", "sudo dnf -y install shfmt"},
-		{"alpine", "sudo apk add shfmt"},
-		{"suse", "sudo zypper -n install shfmt"},
-	}
-	for _, c := range cases {
-		argv, ok := pkgInstallCmd([]string{c.family}, "shfmt")
-		if !ok || strings.Join(argv, " ") != c.want {
-			t.Errorf("%s: got %v (%v), want %q", c.family, argv, ok, c.want)
-		}
-	}
-	if _, ok := pkgInstallCmd(nil, "shfmt"); ok {
-		t.Error("an unknown distro must not produce an install command")
-	}
-}
-
-// The package name differs per family for the same binary.
-func TestSyntaxToolPackagePerFamily(t *testing.T) {
-	for bin, want := range map[string][4]string{
-		"clang-format": {"clang", "clang-format", "clang", "clang"},
-		"go":           {"go", "golang-go", "golang", "go"},
-		"rustfmt":      {"rust", "rustfmt", "rustfmt", "rust"},
+func TestDistroFamily(t *testing.T) {
+	for _, c := range []struct{ id, idLike, want string }{
+		{"arch", "", "arch"},
+		{"ubuntu", "debian", "debian"},
+		{"linuxmint", "ubuntu debian", "debian"},
+		{"fedora", "", "fedora"},
+		{"centos", "rhel fedora", "fedora"},
+		{"alpine", "", "alpine"},
+		{"opensuse-leap", "suse", ""},
+		{"wasmos", "", ""},
 	} {
-		tool, ok := syntaxToolPackageFor(bin)
-		if !ok {
-			t.Fatalf("no package entry for %s", bin)
+		if got := distroFamily(osInfo{Fields: map[string]string{"ID": c.id, "ID_LIKE": c.idLike}}); got != c.want {
+			t.Errorf("ID=%s ID_LIKE=%q: got %q, want %q", c.id, c.idLike, got, c.want)
 		}
-		for i, fam := range []string{"arch", "debian", "fedora", "alpine"} {
-			pkg, ok := tool.packageName([]string{fam})
-			if !ok || pkg != want[i] {
-				t.Errorf("%s on %s: got %q (%v), want %q", bin, fam, pkg, ok, want[i])
+	}
+}
+
+// Every family can install every tool, live and as an image layer; go is not a word of golang-go.
+func TestSyntaxToolsInstallOnEveryFamily(t *testing.T) {
+	for family, d := range distros {
+		for _, tool := range syntaxTools {
+			pkg := tool.pkgs[family]
+			if pkg == "" {
+				t.Errorf("%s has no package for %s", family, tool.bin)
+				continue
 			}
+			path := filepath.Join(t.TempDir(), "Dockerfile")
+			writeTestFile(t, path, "FROM base\nRUN echo golang-gox rust-src zig-doc\n")
+			// The layer itself is what a second package is added to.
+			for _, p := range []string{pkg, "zz-second"} {
+				if note, err := ensureDockerfileLine(path, d, p, tool.bin); err != nil || strings.Contains(note, "already") {
+					t.Fatalf("%s/%s: %q, %v", family, p, note, err)
+				}
+			}
+			data, _ := os.ReadFile(path)
+			want := "\n\n# codehalter: syntax check for " + tool.bin + "\nRUN " + d.layer + " \\\n        zz-second \\\n        " + pkg + " \\\n    && " + d.cleanup + "\n"
+			if !strings.HasSuffix(string(data), want) {
+				t.Errorf("%s: got\n%s\nwant it to end in\n%s", family, data, want)
+			}
+		}
+	}
+}
+
+// A line that goes on with another command is no package list.
+func TestEnsureDockerfileLineLeavesChainedCommandsAlone(t *testing.T) {
+	for family, line := range map[string]string{
+		"arch":   "RUN pacman -Syu --noconfirm git && \\",
+		"debian": "RUN apt-get update && apt-get install -y git && \\",
+		"fedora": "RUN dnf -y install git ; \\",
+		"alpine": "# RUN apk add git \\",
+	} {
+		path := filepath.Join(t.TempDir(), "Dockerfile")
+		base := "FROM base\n" + line + "\n    echo done\n"
+		writeTestFile(t, path, base)
+		if _, err := ensureDockerfileLine(path, distros[family], "zig", "zig"); err != nil {
+			t.Fatal(err)
+		}
+		if data, _ := os.ReadFile(path); !strings.HasPrefix(string(data), base) {
+			t.Errorf("%s: the package went into another command:\n%s", family, data)
 		}
 	}
 }
@@ -94,7 +88,7 @@ func TestEnsureDockerfileLine(t *testing.T) {
 		if err := os.WriteFile(path, []byte(archImage), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		note, err := ensureDockerfileLine(path, []string{"arch"}, "go", "gofmt")
+		note, err := ensureDockerfileLine(path, distros["arch"], "go", "gofmt")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -109,19 +103,16 @@ func TestEnsureDockerfileLine(t *testing.T) {
 		if err := os.WriteFile(path, []byte(archImage), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ensureDockerfileLine(path, []string{"arch"}, "shfmt", "shfmt"); err != nil {
+		if _, err := ensureDockerfileLine(path, distros["arch"], "shfmt", "shfmt"); err != nil {
 			t.Fatal(err)
 		}
 		data, _ := os.ReadFile(path)
-		want := "        go \\\n        shfmt \\\n    && rm -rf /var/cache/pacman/pkg/*"
+		want := "--needed \\\n        shfmt \\\n        ca-certificates \\\n"
 		if !strings.Contains(string(data), want) {
 			t.Errorf("the package was not added to the list:\n%s", data)
 		}
 		if strings.Contains(string(data), "USER dev\n\nRUN") {
 			t.Error("a new layer was appended instead of extending the list")
-		}
-		if packageListed(archImage, "golang-go") {
-			t.Error("a word inside another package name must not match")
 		}
 	})
 
@@ -131,7 +122,7 @@ func TestEnsureDockerfileLine(t *testing.T) {
 		if err := os.WriteFile(path, []byte(base), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		note, err := ensureDockerfileLine(path, []string{"debian"}, "python3-ruff", "ruff")
+		note, err := ensureDockerfileLine(path, distros["debian"], "zig", "zig")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -139,7 +130,7 @@ func TestEnsureDockerfileLine(t *testing.T) {
 		if !strings.HasPrefix(string(data), base) || !strings.Contains(string(data), "apt-get install -y --no-install-recommends") {
 			t.Errorf("want the original kept plus a new layer, got %q:\n%s", note, data)
 		}
-		if !strings.Contains(string(data), "# codehalter: syntax check for ruff") {
+		if !strings.Contains(string(data), "# codehalter: syntax check for zig") {
 			t.Errorf("the new layer should say why it is there:\n%s", data)
 		}
 	})
@@ -153,11 +144,11 @@ func TestEnsureDockerfileLine(t *testing.T) {
 		if err := os.WriteFile(path, real, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if note, err := ensureDockerfileLine(path, []string{"arch"}, "shfmt", "shfmt"); err != nil || !strings.Contains(note, "already listed") {
+		if note, err := ensureDockerfileLine(path, distros["arch"], "shfmt", "shfmt"); err != nil || !strings.Contains(note, "already listed") {
 			t.Fatalf("shfmt is already in the image: %q, %v", note, err)
 		}
 		before, _ := os.ReadFile(path)
-		if _, err := ensureDockerfileLine(path, []string{"arch"}, "rust", "rustfmt"); err != nil {
+		if _, err := ensureDockerfileLine(path, distros["arch"], "rust", "rustfmt"); err != nil {
 			t.Fatal(err)
 		}
 		after, _ := os.ReadFile(path)
@@ -183,56 +174,17 @@ func TestEnsureDockerfileLine(t *testing.T) {
 		}
 		t.Logf("the only added line: %q", changed[0])
 	})
-
-	t.Run("unknown distro is refused, not guessed", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "Dockerfile")
-		if err := os.WriteFile(path, []byte(archImage), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := ensureDockerfileLine(path, nil, "shfmt", "shfmt"); err == nil {
-			t.Error("want an error for a distro with no package manager")
-		}
-	})
 }
 
-// A notice is said, not offered: no card, and above all no prompt turn behind it.
-// A bare test agent has no transport, so any offer would fail on the connection
-// rather than stay quiet; reaching that failure is what this test rules out.
-func TestProposeFixNoticeOnlySays(t *testing.T) {
+// The problem is a question whose accepted branch installs; the card itself defaults to
+// No (askNoYesWithCard), so only an explicit yes installs.
+func TestSyntaxToolProblemAsks(t *testing.T) {
 	a, s := newTestAgent(t)
-	before := s.messageCount()
-	a.proposeFix(context.Background(), s.ID, fixProblem{desc: "🟡 nothing to accept", notice: true})
-	if got := s.messageCount(); got != before {
-		t.Errorf("a notice added %d messages, want none", got-before)
+	p := syntaxToolProblem(a, s.Cwd, []syntaxTool{{bin: "rustfmt"}, {bin: "zig"}})
+	if p.install == nil {
+		t.Errorf("the card must be answerable and install on yes: %+v", p)
 	}
-}
-
-func TestSyntaxToolProblemWithoutAnyoneToAsk(t *testing.T) {
-	a, s := newTestAgent(t)
-	gaps := []syntaxGap{{bin: "rustfmt", langs: []string{"Rust"}, pkg: "rust", cmd: []string{"sudo", "pacman", "-S", "--noconfirm", "--needed", "rust"}}}
-	p := syntaxToolProblem(a, s.Cwd, gaps)
-	if !p.notice || p.install != nil || p.prompt != "" {
-		t.Errorf("with no elicitation and no terminal the problem must be a plain notice: %+v", p)
-	}
-	if !strings.Contains(p.desc, "rustfmt") || !strings.Contains(p.desc, "pacman") {
-		t.Errorf("the notice must name the tool and the command: %q", p.desc)
-	}
-}
-
-// With someone to ask, the problem is a question whose accepted branch installs; the
-// card itself defaults to No (askNoYesWithCard), so only an explicit yes installs.
-func TestSyntaxToolProblemAsksWhenSomeoneIsThere(t *testing.T) {
-	a, s := newTestAgent(t)
-	a.clientCaps.Elicitation = &struct {
-		Form *struct{} `json:"form"`
-		URL  *struct{} `json:"url"`
-	}{Form: &struct{}{}}
-	gaps := []syntaxGap{{bin: "rustfmt", langs: []string{"Rust"}, pkg: "rust", cmd: []string{"sudo", "pacman", "-S", "--noconfirm", "--needed", "rust"}}}
-	p := syntaxToolProblem(a, s.Cwd, gaps)
-	if p.notice || p.install == nil {
-		t.Errorf("with elicitation the card must be answerable and install on yes: %+v", p)
-	}
-	if !strings.Contains(p.desc, "install rustfmt") {
+	if !strings.Contains(p.desc, "install rustfmt, zig ") {
 		t.Errorf("the card must name what it would install: %q", p.desc)
 	}
 }
@@ -245,51 +197,23 @@ func writeTestFile(t *testing.T, path, content string) {
 }
 
 func TestDetectSyntaxGaps(t *testing.T) {
-	t.Run("a tree of languages every base image can already parse asks for nothing", func(t *testing.T) {
-		dir := t.TempDir()
-		writeTestFile(t, filepath.Join(dir, "main.go"), "package main\n")
-		writeTestFile(t, filepath.Join(dir, "a.py"), "x = 1\n")
-		writeTestFile(t, filepath.Join(dir, "run.sh"), "echo hi\n")
-		if gaps := detectSyntaxGaps(detectStacks(dir), dir); len(gaps) != 0 {
-			t.Errorf("go, python3 and bash are in every base image, so nothing is missing: %+v", gaps)
-		}
-	})
-
-	t.Run("a Go project without gofmt names the toolchain, not gofmt", func(t *testing.T) {
-		dir := t.TempDir()
-		writeTestFile(t, filepath.Join(dir, "main.go"), "package main\n")
-		t.Setenv("PATH", dir) // nothing on PATH: every probe is missing
-		gaps := detectSyntaxGaps([]string{"go"}, dir)
-		if len(gaps) != 1 || gaps[0].bin != "gofmt" {
-			t.Fatalf("want one gap for gofmt, got %+v", gaps)
-		}
-	})
-
-	t.Run("go project with gofmt present has no gap", func(t *testing.T) {
-		if _, err := exec.LookPath("gofmt"); err != nil {
-			t.Skip("gofmt not available")
-		}
-		dir := t.TempDir()
-		writeTestFile(t, filepath.Join(dir, "main.go"), "package main\n")
-		if gaps := detectSyntaxGaps([]string{"go"}, dir); len(gaps) != 0 {
+	if distroFamily(readOSInfo()) == "" {
+		t.Skip("no package manager codehalter knows here")
+	}
+	if _, err := exec.LookPath("gofmt"); err == nil {
+		if gaps := detectSyntaxGaps([]string{"go"}); len(gaps) != 0 {
 			t.Errorf("gofmt answers, so there is no gap, got %+v", gaps)
 		}
-	})
-
-	t.Run("a tree with no source files asks for nothing", func(t *testing.T) {
-		if gaps := detectSyntaxGaps(nil, t.TempDir()); len(gaps) != 0 {
-			t.Errorf("empty tree produced gaps: %+v", gaps)
-		}
-	})
-
-	t.Run("every gap names an installable command", func(t *testing.T) {
-		dir := t.TempDir()
-		writeTestFile(t, filepath.Join(dir, "x.rs"), "fn main() {}\n")
-		writeTestFile(t, filepath.Join(dir, "y.sh"), "echo hi\n")
-		for _, g := range detectSyntaxGaps([]string{"rust"}, dir) {
-			if g.pkg == "" || len(g.cmd) == 0 {
-				t.Errorf("gap %+v has no package or command", g)
-			}
-		}
-	})
+	}
+	t.Setenv("PATH", t.TempDir()) // nothing on PATH: every probe is missing
+	var got []string
+	for _, g := range detectSyntaxGaps([]string{"go", "js", "css", "java", "rust", "zig", "c"}) {
+		got = append(got, g.bin)
+	}
+	if strings.Join(got, " ") != "gofmt rustfmt zig" {
+		t.Errorf("want the toolchains that bring a parser, got %v", got)
+	}
+	if gaps := detectSyntaxGaps(nil); len(gaps) != 0 {
+		t.Errorf("a project without a known stack asks for nothing, got %+v", gaps)
+	}
 }

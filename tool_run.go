@@ -20,89 +20,32 @@ func (a *agent) discoverSandbox() {
 		return
 	}
 
-	a.tools.add(Tool{Def: map[string]any{
-		"type": "function",
-		"function": map[string]any{
-			"name":        "run_command",
-			"description": "Run a shell command: builds, tests, installs, git. Read and search files with `read_file`, change them with `edit_file` and `write_file`, not the shell. Waits up to 30 seconds. Still running then, it goes on as a background job, and its exit code and last output arrive by themselves before your next step; if nothing else is left, call `respond` saying you wait. Over two minutes: `run_background`. Never ends (dev server, watcher): `run_server`. No trailing `&`. Output is capped keeping its START and END, so do not pipe to `head` or `tail`; use `grep` to filter for a match, not to trim length.",
-			"parameters": map[string]any{
-				"type":     "object",
-				"required": []string{"command"},
-				"properties": map[string]any{
-					"wake_after": map[string]any{
-						"type":        "integer",
-						"description": "Optional, seconds: if it still runs in the background at this age, wake me once with its log tail. Its exit is reported separately.",
-					},
-					"command": map[string]any{
-						"type":        "string",
-						"description": "Shell command, run under bash -c. Examples: `which <tool>`, `apt-get install -y <pkg> && <tool> --version`, `cargo check 2>&1`.",
-					},
-				},
-			},
-		},
-	}, Execute: runCmdExecute})
+	a.tools.add(Tool{Def: define("run_command",
+		"Run a shell command: builds, tests, installs, git. Read and search files with `read_file`, change them with `edit_file` and `write_file`, not the shell. Waits up to 30 seconds. Still running then, it goes on as a background job, and its exit code and last output arrive by themselves before your next step; if nothing else is left, call `respond` saying you wait. Over two minutes: `run_background`. Never ends (dev server, watcher): `run_server`. No trailing `&`. Output is capped keeping its START and END, so do not pipe to `head` or `tail`; use `grep` to filter for a match, not to trim length.",
+		[]string{"command"}, map[string]any{
+			"wake_after": prop("integer", "Optional, seconds: if it still runs in the background at this age, wake me once with its log tail. Its exit is reported separately."),
+			"command":    prop("string", "Shell command, run under bash -c. Examples: `which <tool>`, `apt-get install -y <pkg> && <tool> --version`, `cargo check 2>&1`."),
+		}), Execute: runCmdExecute})
 
-	a.tools.add(Tool{Def: map[string]any{
-		"type": "function",
-		"function": map[string]any{
-			"name":        "run_background",
-			"description": "Start a command that ENDS on its own but takes over two minutes (a full test suite, a long build) and return at once. When it exits, its exit code, log path and last output arrive by themselves before your next step. Meanwhile do other work, or call `respond` saying you wait. Never poll or `sleep` for it; for a look before it exits, give `wake_after`. A job with almost no CPU and no output for 5 minutes is stopped as stuck. Returns the pid and a log path. Stop it early with `run_command: kill -TERM -<pid>; sleep 3; kill -KILL -<pid> 2>/dev/null; true`. No trailing `&`.",
-			"parameters": map[string]any{
-				"type":     "object",
-				"required": []string{"command"},
-				"properties": map[string]any{
-					"wake_after": map[string]any{
-						"type":        "integer",
-						"description": "Optional, seconds: wake me once at this age with the log tail if it still runs (a mid-way look). The exit is reported separately.",
-					},
-					"command": map[string]any{
-						"type":        "string",
-						"description": "Shell command, run under bash -c, no trailing `&`. Examples: `cd rust && just test > /tmp/test.log 2>&1`, `cargo build --release`.",
-					},
-				},
-			},
-		},
-	}, Execute: runBackgroundExecute})
+	a.tools.add(Tool{Def: define("run_background",
+		"Start a command that ENDS on its own but takes over two minutes (a full test suite, a long build) and return at once. When it exits, its exit code, log path and last output arrive by themselves before your next step. Meanwhile do other work, or call `respond` saying you wait. Never poll or `sleep` for it; for a look before it exits, give `wake_after`. A job with almost no CPU and no output for 5 minutes is stopped as stuck. Returns the pid and a log path. Stop it early with `run_command: kill -TERM -<pid>; sleep 3; kill -KILL -<pid> 2>/dev/null; true`. No trailing `&`.",
+		[]string{"command"}, map[string]any{
+			"wake_after": prop("integer", "Optional, seconds: wake me once at this age with the log tail if it still runs (a mid-way look). The exit is reported separately."),
+			"command":    prop("string", "Shell command, run under bash -c, no trailing `&`. Examples: `cd rust && just test > /tmp/test.log 2>&1`, `cargo build --release`."),
+		}), Execute: runBackgroundExecute})
 
-	a.tools.add(Tool{Def: map[string]any{
-		"type": "function",
-		"function": map[string]any{
-			"name":        "run_server",
-			"description": "Start a process that never ends on its own: a dev server (`npm run dev`), a watcher, a daemon, a fake service a manual check talks to. It runs until `{\"stop\": <its job id>}` or the session ends. With `port`, the call returns once that port accepts connections (up to 60 s). No trailing `&`.",
-			"parameters": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"command": map[string]any{
-						"type":        "string",
-						"description": "Shell command, run under bash -c, no trailing `&`. Examples: `python3 -m http.server 8765`, `npm run dev`.",
-					},
-					"port": map[string]any{
-						"type":        "integer",
-						"description": "Optional: the TCP port it listens on; the call waits until it accepts connections.",
-					},
-					"stop": map[string]any{
-						"type":        "integer",
-						"description": "Instead of command: the job id of a server you started, to stop it.",
-					},
-				},
-			},
-		},
-	}, Execute: runServerExecute})
+	a.tools.add(Tool{Def: define("run_server",
+		"Start a process that never ends on its own: a dev server (`npm run dev`), a watcher, a daemon, a fake service a manual check talks to. It runs until `{\"stop\": <its job id>}` or the session ends. With `port`, the call returns once that port accepts connections (up to 60 s). No trailing `&`.",
+		nil, map[string]any{
+			"command": prop("string", "Shell command, run under bash -c, no trailing `&`. Examples: `python3 -m http.server 8765`, `npm run dev`."),
+			"port":    prop("integer", "Optional: the TCP port it listens on; the call waits until it accepts connections."),
+			"stop":    prop("integer", "Instead of command: the job id of a server you started, to stop it."),
+		}), Execute: runServerExecute})
 }
 
-// isSleepCmd matches a line that starts with `sleep` (optionally after `cd`); a
+// sleepCmdRe matches a line that starts with `sleep` (optionally after `cd`); a
 // sleep later in the line is not a wait for a job.
-func isSleepCmd(cmd string) bool {
-	first := strings.TrimSpace(cmd)
-	if i := strings.IndexAny(first, ";&|\n"); i >= 0 {
-		head := strings.TrimSpace(first[:i])
-		if strings.HasPrefix(head, "cd ") {
-			first = strings.TrimSpace(first[i+1:])
-			first = strings.TrimLeft(first, "&|; ")
-		}
-	}
-	return first == "sleep" || strings.HasPrefix(first, "sleep ")
-}
+var sleepCmdRe = regexp.MustCompile(`^\s*(?:cd [^;&|\n]*[;&|\n][;&|\s]*)?sleep(?: |\s*$)`)
 
 // processPollRe finds a loop whose condition asks about a process, the shape of a
 // hand-made wait: `while pgrep -f x; do sleep 5; done`, `until ! kill -0 $pid; ...`.
@@ -111,48 +54,6 @@ var processPollRe = regexp.MustCompile(`\b(?:while|until)\b[^;\n]*?(?:\bpgrep\b|
 // pgrepRe finds `pgrep FLAGS PATTERN` and `pkill FLAGS PATTERN`: group 1 the flags
 // (`-f`, `-af`, `-a -f`), then the pattern quoted or bare.
 var pgrepRe = regexp.MustCompile(`\b(?:pgrep|pkill)((?:\s+-\w+)+)\s+(?:"([^"]*)"|'([^']*)'|([^\s;|&)]+))`)
-
-// shellSegments splits a command line at ; && || & and newlines outside quotes,
-// and at | too when pipes is set; without it a pipeline stays one command.
-func shellSegments(cmd string, pipes bool) []string {
-	var segs []string
-	var cur strings.Builder
-	var quote byte
-	flush := func() {
-		if s := strings.TrimSpace(cur.String()); s != "" {
-			segs = append(segs, s)
-		}
-		cur.Reset()
-	}
-	for i := 0; i < len(cmd); i++ {
-		c := cmd[i]
-		switch {
-		case quote != 0:
-			if c == '\\' && quote == '"' && i+1 < len(cmd) {
-				cur.WriteByte(c)
-				i++
-				c = cmd[i]
-			} else if c == quote {
-				quote = 0
-			}
-		case c == '\\' && i+1 < len(cmd):
-			cur.WriteByte(c)
-			i++
-			c = cmd[i]
-		case c == '\'' || c == '"':
-			quote = c
-		// A redirect's & (2>&1, &>f, |&) joins, it does not split.
-		case c == '&' && (i > 0 && (cmd[i-1] == '>' || cmd[i-1] == '|') || i+1 < len(cmd) && cmd[i+1] == '>'):
-		case c == '|' && !pipes && (i+1 >= len(cmd) || cmd[i+1] != '|') && (i == 0 || cmd[i-1] != '|'):
-		case c == ';' || c == '\n' || c == '|' || c == '&':
-			flush()
-			continue
-		}
-		cur.WriteByte(c)
-	}
-	flush()
-	return segs
-}
 
 // readOnlyTools only read files or print; git and find are checked further below.
 var readOnlyTools = map[string]bool{
@@ -167,18 +68,21 @@ var readOnlyGit = map[string]bool{
 	"blame": true, "rev-parse": true, "shortlog": true, "cat-file": true, "ls-tree": true,
 }
 
-// unquoted blanks each quoted span to a pair of quotes, so a > or a flag inside an
-// argument is not seen as one.
-func unquoted(seg string) string {
+// unquoted blanks each quoted span to a pair of quotes and an escaped character to _, so a
+// separator, a > or a flag inside an argument is not seen as one.
+func unquoted(cmd string) string {
 	var b strings.Builder
 	var quote byte
-	for i := 0; i < len(seg); i++ {
-		c := seg[i]
+	for i := 0; i < len(cmd); i++ {
+		c := cmd[i]
 		switch {
+		case c == '\\' && quote == 0:
+			i++
+			b.WriteByte('_')
+		case c == '\\' && quote == '"':
+			i++
 		case quote != 0:
-			if c == '\\' && quote == '"' {
-				i++
-			} else if c == quote {
+			if c == quote {
 				quote = 0
 				b.WriteString("''")
 			}
@@ -191,6 +95,10 @@ func unquoted(seg string) string {
 	return b.String()
 }
 
+// segmentRe: the commands of an unquoted line, split at ; && || | & and newlines; the & of a
+// redirect (2>&1, &>f) joins.
+var segmentRe = regexp.MustCompile(`(?:>&|&>|[^;&|\n])+`)
+
 // awkWritesRe: an awk program that runs a command or prints into a file or a pipe.
 var awkWritesRe = regexp.MustCompile(`system\(|\bprintf?\b[^;}]*(?:>|\|)\s*"`)
 
@@ -201,8 +109,8 @@ func onlyReads(cmd string) bool {
 		return false
 	}
 	reads := false
-	for _, seg := range shellSegments(cmd, true) {
-		fields := strings.Fields(unquoted(seg))
+	for _, seg := range segmentRe.FindAllString(unquoted(cmd), -1) {
+		fields := strings.Fields(seg)
 		if len(fields) == 0 {
 			continue
 		}
@@ -228,7 +136,7 @@ func onlyReads(cmd string) bool {
 				sub = f
 			}
 		}
-		if tool == "git" && !readOnlyGit[sub] || tool == "awk" && awkWritesRe.MatchString(seg) {
+		if tool == "git" && !readOnlyGit[sub] || tool == "awk" && awkWritesRe.MatchString(cmd) {
 			return false
 		}
 		// `uniq in out` writes its second name.
@@ -385,7 +293,7 @@ func wrongToolHint(args toolArgs) string {
 	return ""
 }
 
-// bgSleepRe finds `cmd & sleep N` inside a longer line, which isSleepCmd does
+// bgSleepRe finds `cmd & sleep N` inside a longer line, which sleepCmdRe does
 // not see. Group 1 is a backgrounded (subshell), group 2 the seconds.
 var bgSleepRe = regexp.MustCompile(`(?:\(([^()]*)\)\s*&|(?:^|[^&])&)\s*(?:;\s*)?sleep\s+(\d+)`)
 

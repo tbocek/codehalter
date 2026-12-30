@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -692,8 +693,8 @@ func TestReconcileMCPStopsARemovedServer(t *testing.T) {
 	}) {
 		t.Error("the stopped server's tools are still registered")
 	}
-	if len(a.mcp.clients) != 0 || len(a.mcp.applied) != 0 {
-		t.Errorf("still tracked: clients %v, applied %v", a.mcp.clients, a.mcp.applied)
+	if len(a.mcp.clients) != 0 {
+		t.Errorf("still tracked: %v", a.mcp.clients)
 	}
 }
 
@@ -736,5 +737,33 @@ func TestReconcileMCPStoppedRestartIsRetried(t *testing.T) {
 	}
 	if got, _ := header.Load().(string); got != "2" {
 		t.Errorf("the running server still has the old config: X-Cfg = %q", got)
+	}
+}
+
+// A server that closes its stdout but stays alive must not hold a call past its deadline, and one
+// that stops answering is told that the call is off, by the number the call went out with.
+func TestStdioTransportCallEndsWithItsContext(t *testing.T) {
+	seen := filepath.Join(t.TempDir(), "seen")
+	for name, script := range map[string]string{
+		"stdout closed": `exec >&-; sleep 5`,
+		"no answer":     `cat > ` + seen,
+	} {
+		tr, err := newStdioTransport(MCPServerConfig{Name: "x", Command: "sh", Args: []string{"-c", script}}, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		start := time.Now()
+		_, err = tr.send(ctx, mcpRequest{Method: "tools/call"})
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 3*time.Second {
+			t.Errorf("%s: got %v after %s, want the deadline", name, err, time.Since(start))
+		}
+		tr.close()
+	}
+	data, _ := os.ReadFile(seen)
+	if got := string(data); !strings.Contains(got, `"id":1,"method":"tools/call"`) ||
+		!strings.Contains(got, `"method":"notifications/cancelled","params":{"requestId":1}`) {
+		t.Errorf("the server saw %q", got)
 	}
 }

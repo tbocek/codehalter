@@ -147,7 +147,7 @@ func TestSpecUnreachable(t *testing.T) {
 	})
 	out := filepath.Join(cwd, "out")
 	ch := specRoundChanges(t.Context(), cwd, "out", "HEAD")
-	got := strings.Join(specUnreachable(out, ch, loadSpecProgram(out)), "\n")
+	got := strings.Join(specUnreachable(ch, loadSpecProgram(out)), "\n")
 	for _, want := range []string{"`run` (src/transcribe.rs:5): only tests call it",
 		"`Orphan` (go/b.go:5): nothing calls it", "`erase` (web/canvas.js:2): nothing calls it",
 		"`orphan_after` (src/tail.rs:10): nothing calls it"} {

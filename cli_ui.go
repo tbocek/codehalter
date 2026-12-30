@@ -461,23 +461,12 @@ func runeCells(r rune) int {
 // sanitize drops cursor-moving control chars from model/tool text and expands tabs (drawn up
 // to 8 columns, counted as 1); either would desync liveRows. Newlines are kept.
 func sanitize(s string) string {
-	if strings.IndexFunc(s, func(r rune) bool { return r < 0x20 && r != '\n' || r == 0x7f }) < 0 {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		switch {
-		case r == '\t':
-			b.WriteString("    ")
-		case r == '\n':
-			b.WriteRune(r)
-		case r < 0x20 || r == 0x7f:
-		default:
-			b.WriteRune(r)
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 && r != '\n' || r == 0x7f {
+			return -1
 		}
-	}
-	return b.String()
+		return r
+	}, strings.ReplaceAll(s, "\t", "    "))
 }
 
 func elapsed(d time.Duration) string {

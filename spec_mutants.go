@@ -14,11 +14,8 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 )
 
@@ -31,7 +28,6 @@ const specMutationHunks = 6
 type specHunk struct {
 	file     string // relative to the output directory
 	start    int
-	count    int
 	old, new []string
 }
 
@@ -57,11 +53,11 @@ func (h specHunk) undo(content string) string {
 		lines = lines[:len(lines)-1]
 	}
 	at := h.start - 1
-	if h.count == 0 {
+	if len(h.new) == 0 {
 		at = h.start
 	}
 	at = min(max(at, 0), len(lines))
-	end := min(at+h.count, len(lines))
+	end := min(at+len(h.new), len(lines))
 	old := make([]string, len(h.old))
 	for i, l := range h.old {
 		old[i] = l + "\n"
@@ -69,77 +65,23 @@ func (h specHunk) undo(content string) string {
 	return strings.Join(slices.Concat(lines[:at], old, lines[end:]), "")
 }
 
-var hunkFullRe = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
-
 // specRoundHunks lists the round's changes to program code that can each be undone alone, largest
 // first, at most limit. Left out: test code (a test file, an inline test module), a new file (taking
 // it out whole only breaks the build), moved lines, and a hunk whose code is the same once comments
 // are dropped and strings blanked (a reworded log line or comment is no behaviour a test owes).
-func specRoundHunks(ctx context.Context, cwd, outRel, base string, ch specChanges, limit int) []specHunk {
-	env, cleanup := intentToAddIndex(ctx, cwd, outRel)
-	defer cleanup()
-	c := exec.CommandContext(ctx, "git", "-C", cwd, "-c", "core.quotePath=false", "diff", base, "--find-renames", "--no-color", "--no-ext-diff", "--no-prefix", "--relative", "-U0", "--", outRel)
-	c.Env = env
-	out, err := c.Output()
-	if err != nil {
-		slog.Debug("spec: mutation diff", "err", err)
-		return nil
-	}
-	prefix := filepath.ToSlash(outRel) + "/"
-	var all []specHunk
-	cur, fresh := "", false
-	var h *specHunk
-	flush := func() {
-		if h != nil && cur != "" && !fresh {
-			all = append(all, *h)
-		}
-		h = nil
-	}
-	for _, l := range strings.Split(string(out), "\n") {
-		switch {
-		case strings.HasPrefix(l, "diff --git "):
-			flush()
-			cur, fresh = "", false
-		case h == nil && strings.HasPrefix(l, "--- "):
-			fresh = l[4:] == "/dev/null"
-		case h == nil && strings.HasPrefix(l, "+++ "):
-			cur = strings.TrimPrefix(strings.TrimRight(l[4:], "\t"), prefix)
-			if l[4:] == "/dev/null" {
-				cur = ""
-			}
-		case strings.HasPrefix(l, "@@"):
-			flush()
-			m := hunkFullRe.FindStringSubmatch(l)
-			if m == nil {
-				continue
-			}
-			start, _ := strconv.Atoi(m[3])
-			count := 1
-			if m[4] != "" {
-				count, _ = strconv.Atoi(m[4])
-			}
-			h = &specHunk{file: cur, start: start, count: count}
-		case h == nil:
-		case strings.HasPrefix(l, "-"):
-			h.old = append(h.old, l[1:])
-		case strings.HasPrefix(l, "+"):
-			h.new = append(h.new, l[1:])
-		}
-	}
-	flush()
-
+func specRoundHunks(outAbs string, ch specChanges, limit int) []specHunk {
 	var kept []specHunk
-	for _, h := range all {
-		data, err := os.ReadFile(filepath.Join(cwd, outRel, h.file))
+	for _, h := range ch.hunks {
+		data, err := os.ReadFile(filepath.Join(outAbs, h.file))
 		if err != nil {
 			continue
 		}
 		prod := prodSource(h.file, string(data))
-		if prod == "" || h.start+h.count-1 > strings.Count(prod, "\n") {
+		if prod == "" || h.start+len(h.new)-1 > strings.Count(prod, "\n") {
 			continue
 		}
-		moved := h.count > 0
-		for i := range h.count {
+		moved := len(h.new) > 0
+		for i := range len(h.new) {
 			moved = moved && ch.moved[h.file][h.start+i]
 		}
 		if moved {
@@ -174,7 +116,7 @@ func (r *specRun) mutationCmd() string {
 	}
 	switch dir := r.outAbs; {
 	case justRecipe(dir, "test"):
-		if justRecipeTakesArg(dir, "test") {
+		if params, _ := justRecipeParams(dir, "test"); params != "" {
 			return "just test {filter}"
 		}
 	case fileExists(dir, "Cargo.toml"):
@@ -183,22 +125,6 @@ func (r *specRun) mutationCmd() string {
 		return "go test ./... -v -run '(?i){filter}'"
 	}
 	return ""
-}
-
-// justRecipeTakesArg: the recipe's line names a parameter before its colon (`test filter="":`).
-func justRecipeTakesArg(dir, name string) bool {
-	for _, file := range []string{"justfile", "Justfile", ".justfile"} {
-		data, err := os.ReadFile(filepath.Join(dir, file))
-		if err != nil {
-			continue
-		}
-		for _, ln := range strings.Split(string(data), "\n") {
-			if rest, ok := strings.CutPrefix(ln, name+" "); ok && strings.Contains(rest, ":") {
-				return strings.TrimSpace(strings.SplitN(rest, ":", 2)[0]) != ""
-			}
-		}
-	}
-	return false
 }
 
 // tryMutant writes h undone into its file, runs cmd, and puts the file back whatever happened. It
@@ -227,13 +153,13 @@ func (r *specRun) tryMutant(ctx context.Context, h specHunk, n, of int, cmd stri
 // those the item's tests still pass without. The filter is the item's test token, else the stem of
 // the test file that names it; a filtered run that fails or does not show the filter on the code as
 // it is cannot judge anything, and the gate says so and stands down.
-func (r *specRun) unprovenHunks(ctx context.Context, item, base, coveredBy string, ch specChanges) []string {
+func (r *specRun) unprovenHunks(ctx context.Context, item, coveredBy string, ch specChanges) []string {
 	limit := cmp.Or(r.cfg.MutationHunks, specMutationHunks)
 	tmpl := r.mutationCmd()
 	if tmpl == "" || limit < 0 {
 		return nil
 	}
-	hunks := specRoundHunks(ctx, r.sess.Cwd, r.cfg.OutDir, base, ch, limit)
+	hunks := specRoundHunks(r.outAbs, ch, limit)
 	if len(hunks) == 0 {
 		return nil
 	}

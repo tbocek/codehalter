@@ -476,8 +476,8 @@ func TestShadowPersistsAcrossReload(t *testing.T) {
 		t.Fatalf("newSession: %v", err)
 	}
 	s.AddUser("hi")
-	s.appendShadow("Goal: a\nProgress: one")
-	s.appendShadow("Goal: a\nProgress: two")
+	s.addNote("Goal: a\nProgress: one", len(s.Messages))
+	s.addNote("Goal: a\nProgress: two", len(s.Messages))
 	if err := s.Save(); err != nil {
 		t.Fatalf("Save: %v", err)
 	}

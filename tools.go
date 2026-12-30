@@ -112,6 +112,20 @@ func contractNudge(policy phasePolicy, text string) string {
 	return fmt.Sprintf("%s, and nothing outside a tool call reaches the user. Call %s if the step is done, or the tool for the next step.", what, strings.Join(names, " or "))
 }
 
+// define is a tool's definition as it goes on the wire.
+func define(name, description string, required []string, props map[string]any) map[string]any {
+	params := map[string]any{"type": "object", "properties": props}
+	if required != nil {
+		params["required"] = required
+	}
+	return map[string]any{"type": "function", "function": map[string]any{
+		"name": name, "description": description, "parameters": params}}
+}
+
+func prop(typ, description string) map[string]any {
+	return map[string]any{"type": typ, "description": description}
+}
+
 func toolName(t Tool) string {
 	fn, _ := t.Def["function"].(map[string]any)
 	name, _ := fn["name"].(string)

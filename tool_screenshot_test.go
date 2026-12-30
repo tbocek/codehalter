@@ -238,7 +238,7 @@ func TestScreenshotReplayUsesStoredBytes(t *testing.T) {
 		ImageID: id,
 	}
 
-	got := a.replayToolOutput(s, tu)
+	got := a.replayToolOutput(s, tu, true)
 	parts, ok := got.([]any)
 	if !ok {
 		t.Fatalf("replay returned %T, want multimodal parts", got)
@@ -257,7 +257,7 @@ func TestScreenshotReplayUsesStoredBytes(t *testing.T) {
 	if err := os.Remove(matches[0]); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := a.replayToolOutput(s, tu).([]any); ok {
+	if _, ok := a.replayToolOutput(s, tu, true).([]any); ok {
 		t.Error("missing bytes should replay as text, not as parts")
 	}
 }

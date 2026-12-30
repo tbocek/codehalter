@@ -66,48 +66,15 @@ func (a *agent) ensureDevcontainer(ctx context.Context, cwd string, sid string) 
 	gitReadonly := false
 	// Only a .git directory: a .git file (worktree/submodule link) can't back the bind mount.
 	if info, err := os.Stat(filepath.Join(cwd, ".git")); err == nil && info.IsDir() {
-		yes, gtc, gerr := a.askNoYesWithCard(ctx, sid, "Make the repo's .git read-only inside the container? By default it is writable, so git commit/push work (codehalter still only commits when you ask).", "think", "Yes, read-only", "No, keep writable")
-		if gerr != nil {
-			a.FailToolCall(ctx, sid, gtc, gerr.Error())
-		} else {
-			gitReadonly = yes
-			done := ".git stays writable."
-			if yes {
-				done = "Will mount .git read-only."
-			}
-			a.CompleteToolCall(ctx, sid, gtc, []ToolCallContent{TextContent(done)})
-		}
+		gitReadonly = a.confirm(ctx, sid, a.askNoYesWithCard, "Make the repo's .git read-only inside the container? By default it is writable, so git commit/push work (codehalter still only commits when you ask).",
+			"Yes, read-only", "No, keep writable", "Will mount .git read-only.", ".git stays writable.")
 	}
-	gitconfig := false
-	if hostHasGitconfig() {
-		yes, ctc, cerr := a.askYesNoWithCard(ctx, sid, "Mount your ~/.gitconfig (read-only) into the container, so git uses your identity?", "think", "Yes, mount", "No")
-		if cerr != nil {
-			a.FailToolCall(ctx, sid, ctc, cerr.Error())
-		} else {
-			gitconfig = yes
-			done := "Not mounting ~/.gitconfig."
-			if yes {
-				done = "Will mount ~/.gitconfig read-only."
-			}
-			a.CompleteToolCall(ctx, sid, ctc, []ToolCallContent{TextContent(done)})
-		}
-	}
-	sshAgent := false
-	if hostSSHAgentAvailable() {
-		// Opt-in, No first: forwarding the agent hands the container every key
-		// loaded on the host, so a scripted run must not pick it.
-		yes, stc, serr := a.askNoYesWithCard(ctx, sid, "Forward your host SSH agent into the container? Lets git push / ssh use your host SSH keys.", "think", "Yes, forward SSH agent", "No")
-		if serr != nil {
-			a.FailToolCall(ctx, sid, stc, serr.Error())
-		} else {
-			sshAgent = yes
-			done := "Not forwarding the SSH agent."
-			if yes {
-				done = "Will forward the host SSH agent."
-			}
-			a.CompleteToolCall(ctx, sid, stc, []ToolCallContent{TextContent(done)})
-		}
-	}
+	gitconfig := hostHasGitconfig() && a.confirm(ctx, sid, a.askYesNoWithCard, "Mount your ~/.gitconfig (read-only) into the container, so git uses your identity?",
+		"Yes, mount", "No", "Will mount ~/.gitconfig read-only.", "Not mounting ~/.gitconfig.")
+	// Opt-in, No first: forwarding the agent hands the container every key
+	// loaded on the host, so a scripted run must not pick it.
+	sshAgent := hostSSHAgentAvailable() && a.confirm(ctx, sid, a.askNoYesWithCard, "Forward your host SSH agent into the container? Lets git push / ssh use your host SSH keys.",
+		"Yes, forward SSH agent", "No", "Will forward the host SSH agent.", "Not forwarding the SSH agent.")
 
 	// First, so a failure leaves no half-written .devcontainer behind.
 	if err := ensureGlobalSettings(); err != nil {

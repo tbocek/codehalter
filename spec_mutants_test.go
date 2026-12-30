@@ -20,7 +20,7 @@ func TestSpecRoundHunks(t *testing.T) {
 		"out/tests/t.rs": "fn t() { assert!(true) }\n",
 	})
 	ch := specRoundChanges(t.Context(), cwd, "out", "HEAD")
-	hunks := specRoundHunks(t.Context(), cwd, "out", "HEAD", ch, 6)
+	hunks := specRoundHunks(filepath.Join(cwd, "out"), ch, 6)
 	if len(hunks) != 1 || hunks[0].file != "src/a.rs" || hunks[0].start != 2 || !slices.Equal(hunks[0].old, []string{"    1"}) {
 		t.Fatalf("hunks = %+v, want only a.rs's changed body", hunks)
 	}
@@ -32,14 +32,14 @@ func TestSpecRoundHunks(t *testing.T) {
 	if !strings.Contains(undone, "{\n    1\n}\n// new note") || strings.Contains(undone, "+ 3") {
 		t.Errorf("undo gives back the old body and nothing else:\n%s", undone)
 	}
-	if got := specRoundHunks(t.Context(), cwd, "out", "HEAD", ch, 0); len(got) != 0 {
+	if got := specRoundHunks(filepath.Join(cwd, "out"), ch, 0); len(got) != 0 {
 		t.Errorf("a limit of 0 puts nothing back, got %d", len(got))
 	}
 }
 
 // A pure deletion is undone by putting the deleted lines back where they were.
 func TestSpecHunkUndoesADeletion(t *testing.T) {
-	h := specHunk{file: "a.go", start: 1, count: 0, old: []string{"two"}}
+	h := specHunk{file: "a.go", start: 1, old: []string{"two"}}
 	if got := h.undo("one\nthree\n"); got != "one\ntwo\nthree\n" {
 		t.Errorf("undo = %q", got)
 	}
@@ -60,7 +60,7 @@ func TestUnprovenHunks(t *testing.T) {
 	r := &specRun{a: a, sid: sess.ID, sess: sess, cfg: cfg, outAbs: filepath.Join(sess.Cwd, "out"), reasons: map[string]string{}}
 	ch := specRoundChanges(t.Context(), sess.Cwd, "out", "HEAD")
 
-	got := r.unprovenHunks(t.Context(), "F1.2", "HEAD", "", ch)
+	got := r.unprovenHunks(t.Context(), "F1.2", "", ch)
 	if len(got) != 1 || !strings.Contains(got[0], "src/a.rs:6") || !strings.Contains(got[0], "7") {
 		t.Errorf("unproven = %v, want other()'s change alone", got)
 	}
@@ -72,11 +72,11 @@ func TestUnprovenHunks(t *testing.T) {
 	}
 
 	cfg.MutationCmd = "true"
-	if got := r.unprovenHunks(t.Context(), "F1.2", "HEAD", "", ch); got != nil {
+	if got := r.unprovenHunks(t.Context(), "F1.2", "", ch); got != nil {
 		t.Errorf("a run that shows no filter judges nothing, got %v", got)
 	}
 	cfg.MutationCmd = "off"
-	if got := r.unprovenHunks(t.Context(), "F1.2", "HEAD", "", ch); got != nil {
+	if got := r.unprovenHunks(t.Context(), "F1.2", "", ch); got != nil {
 		t.Errorf("off is off, got %v", got)
 	}
 }

@@ -29,7 +29,9 @@ func commentMarks(ext string) (line []string, open, close string) {
 		return []string{"//"}, "/*", "*/"
 	case ".php":
 		return []string{"//", "#"}, "/*", "*/"
-	case ".py", ".rb", ".sh", ".bash", ".pl", ".r", ".ex", ".exs", ".jl", ".nim", ".cr":
+	case ".css":
+		return nil, "/*", "*/"
+	case ".py", ".rb", ".sh", ".bash", ".pl", ".r", ".ex", ".exs", ".jl", ".nim", ".cr", ".tf", ".conf", ".yaml", ".yml", ".toml":
 		return []string{"#"}, "", ""
 	case ".lua", ".sql", ".hs", ".elm":
 		return []string{"--"}, "", ""
@@ -65,7 +67,9 @@ func codeText(rel, src string, mode stringsMode) string {
 			i += n
 			continue
 		}
-		if slices.ContainsFunc(lineMarks, func(m string) bool { return strings.HasPrefix(rest, m) }) {
+		if slices.ContainsFunc(lineMarks, func(m string) bool {
+			return strings.HasPrefix(rest, m) && (m != "#" || i == 0 || strings.IndexByte(" \t\n", src[i-1]) >= 0) // not ${x#y}
+		}) {
 			j := strings.IndexByte(rest, '\n')
 			if j < 0 {
 				break
@@ -238,11 +242,11 @@ func specNamedIn(outAbs, id string, files []string) string {
 		if slices.ContainsFunc(strings.Split(filepath.Dir(rel), "/"), skipWalkDir) {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(outAbs, rel))
-		if err != nil || len(data) > 2<<20 || looksBinary(data) {
+		content, ok := readSource(filepath.Join(outAbs, rel))
+		if !ok {
 			continue
 		}
-		if text := testNameText(rel, string(data)); text != "" && namesItem(text, id) {
+		if text := testNameText(rel, content); text != "" && namesItem(text, id) {
 			return rel
 		}
 	}
@@ -260,6 +264,8 @@ type specChanges struct {
 	// moved: added lines whose text the round deleted elsewhere; moved code keeps
 	// its old findings.
 	moved map[string]map[int]bool
+	// hunks: the changes to files that were there before, for the mutation gate.
+	hunks []specHunk
 	ok    bool // false without git or without a first commit: the gates that need it are skipped
 }
 
@@ -292,28 +298,42 @@ func specRoundChanges(ctx context.Context, cwd, outRel, base string) specChanges
 		return ch
 	}
 	prefix := filepath.ToSlash(outRel) + "/"
-	cur, line, inHunk := "", 0, false
+	cur, fresh := "", false
+	var h *specHunk
+	flush := func() {
+		if h != nil && cur != "" && !fresh {
+			ch.hunks = append(ch.hunks, *h)
+		}
+		h = nil
+	}
 	for _, l := range strings.Split(diff, "\n") {
 		switch {
 		case strings.HasPrefix(l, "diff --git "):
-			inHunk = false
-		case !inHunk && strings.HasPrefix(l, "+++ "):
-			cur = strings.TrimPrefix(strings.TrimRight(l[4:], "\t"), prefix)
-			if l[4:] == "/dev/null" {
-				cur = ""
+			flush()
+			cur, fresh = "", false
+		case h == nil && strings.HasPrefix(l, "--- "):
+			fresh = l[4:] == "/dev/null"
+		case h == nil && strings.HasPrefix(l, "+++ "):
+			if l[4:] != "/dev/null" {
+				cur = strings.TrimPrefix(strings.TrimRight(l[4:], "\t"), prefix)
 			}
 		case strings.HasPrefix(l, "@@"):
-			inHunk = true
+			flush()
 			if m := hunkRe.FindStringSubmatch(l); m != nil {
-				line, _ = strconv.Atoi(m[1])
+				start, _ := strconv.Atoi(m[1])
+				h = &specHunk{file: cur, start: start}
 			}
-		case !inHunk:
-		case cur != "" && strings.HasPrefix(l, "+"):
-			ch.added[cur] = append(ch.added[cur], line)
-			addedLines = append(addedLines, addedLine{cur, line, l[1:]})
-			ch.grown[cur]++
-			line++
+		case h == nil:
+		case strings.HasPrefix(l, "+"):
+			h.new = append(h.new, l[1:])
+			if cur != "" {
+				line := h.start + len(h.new) - 1
+				ch.added[cur] = append(ch.added[cur], line)
+				addedLines = append(addedLines, addedLine{cur, line, l[1:]})
+				ch.grown[cur]++
+			}
 		case strings.HasPrefix(l, "-"):
+			h.old = append(h.old, l[1:])
 			if m := topLevelDefRe.FindStringSubmatch(l[1:]); m != nil {
 				ch.removed[m[1]+m[2]] = true
 			}
@@ -323,6 +343,7 @@ func specRoundChanges(ctx context.Context, cwd, outRel, base string) specChanges
 			}
 		}
 	}
+	flush()
 	untracked := ""
 	if env == nil { // the diff above did not see the new files
 		untracked, err = specGit(ctx, cwd, "-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard", "--", outRel)
@@ -499,6 +520,8 @@ type codeFile struct {
 	lines               []string
 	words               map[string][]int  // word → 0-based lines
 	aliases             map[string]string // module stem → the names this file imports it as
+	prod                string            // the program part of the file as written
+	total               int               // the whole file's lines
 }
 
 // multiImportRe opens an import that goes on over lines: `use crate::x::{`, `import {`.
@@ -594,38 +617,42 @@ type specProgram struct {
 	byRel     map[string]*codeFile
 	globbed   map[string]bool // stems re-exported whole (`pub use x::*`, `export * from './x'`)
 	testWords map[string]bool
-	defined   map[string]int // how many free functions of each name the program defines
+	defined   map[string]int      // how many free functions of each name the program defines
+	helpers   map[string][]string // free functions of whole test files → the files defining them
+}
+
+// readSource is a text file of at most 2 MiB.
+func readSource(path string) (string, bool) {
+	if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() || info.Size() > 2<<20 {
+		return "", false
+	}
+	data, err := os.ReadFile(path)
+	return string(data), err == nil && !looksBinary(data)
 }
 
 func loadSpecProgram(outAbs string) *specProgram {
-	p := &specProgram{byRel: map[string]*codeFile{}, globbed: map[string]bool{}, testWords: map[string]bool{}, defined: map[string]int{}}
-	_ = filepath.WalkDir(outAbs, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.IsDir() {
-			if path != outAbs && skipWalkDir(d.Name()) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		rel, _ := filepath.Rel(outAbs, path)
-		rel = filepath.ToSlash(rel)
+	p := &specProgram{byRel: map[string]*codeFile{}, globbed: map[string]bool{}, testWords: map[string]bool{}, defined: map[string]int{}, helpers: map[string][]string{}}
+	walkFiles(outAbs, func(path, rel string, _ os.DirEntry) bool {
 		if !codeExts[strings.ToLower(filepath.Ext(rel))] {
-			return nil
+			return true
 		}
-		data, err := os.ReadFile(path)
-		if err != nil || len(data) > 2<<20 || looksBinary(data) {
-			return nil
+		content, ok := readSource(path)
+		if !ok {
+			return true
 		}
-		content := string(data)
 		if t := testSourceText(rel, content); t != "" {
 			for w := range indexCode(rel, codeText(rel, t, blankStrings), t).words {
 				p.testWords[w] = true
 			}
+			if t == content {
+				for _, def := range defsIn(rel, t, nil) {
+					p.helpers[def.name] = append(p.helpers[def.name], rel)
+				}
+			}
 		}
 		if prod := prodSource(rel, content); prod != "" {
 			f := indexCode(rel, codeText(rel, prod, keepStrings), prod)
+			f.prod, f.total = prod, strings.Count(content, "\n")
 			p.files = append(p.files, f)
 			p.byRel[rel] = f
 			for _, l := range strings.Split(prod, "\n") {
@@ -634,7 +661,7 @@ func loadSpecProgram(outAbs string) *specProgram {
 				}
 			}
 		}
-		return nil
+		return true
 	})
 	for _, f := range p.files {
 		for _, l := range f.lines {
@@ -691,15 +718,14 @@ func (p *specProgram) called(d codeDef) bool {
 // specUnreachable lists the free functions the round added to the program that
 // only tests call, or nothing does. In naivepost 21 modules and ~580 public
 // functions were reachable from tests alone while their items counted as done.
-func specUnreachable(outAbs string, ch specChanges, prog *specProgram) []string {
+func specUnreachable(ch specChanges, prog *specProgram) []string {
 	var out []string
 	for _, rel := range ch.files() {
-		data, err := os.ReadFile(filepath.Join(outAbs, rel))
-		if err != nil || prog.byRel[rel] == nil {
+		f := prog.byRel[rel]
+		if f == nil {
 			continue
 		}
-		prod := prodSource(rel, string(data))
-		for _, d := range defsIn(rel, prod, ch.added[rel]) {
+		for _, d := range defsIn(rel, f.prod, ch.added[rel]) {
 			if ch.removed[d.name] || prog.called(d) {
 				continue
 			}
@@ -948,70 +974,38 @@ func measureSpecDebt(outAbs string, cfg *specConfig) specDebt {
 	var b strings.Builder
 	prog := loadSpecProgram(outAbs)
 	max := cfg.maxFileLines()
-	type big struct {
-		rel   string
-		lines int
-	}
-	var bigs []big
+	var bigs []*codeFile
 	var dead []string
 	for _, f := range prog.files {
-		data, err := os.ReadFile(filepath.Join(outAbs, f.rel))
-		if err != nil {
-			continue
+		if max > 0 && f.total > max {
+			d.overLines += f.total - max
+			bigs = append(bigs, f)
 		}
-		if n := strings.Count(string(data), "\n"); max > 0 && n > max {
-			d.overLines += n - max
-			bigs = append(bigs, big{f.rel, n})
-		}
-		for _, def := range defsIn(f.rel, prodSource(f.rel, string(data)), nil) {
+		for _, def := range defsIn(f.rel, f.prod, nil) {
 			if !prog.called(def) && !prog.testWords[def.name] {
 				dead = append(dead, fmt.Sprintf("`%s` (%s:%d)", def.name, def.file, def.line))
 			}
 		}
 	}
 	d.dead = len(dead)
-	helpers := map[string][]string{}
-	_ = filepath.WalkDir(outAbs, func(path string, e os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if e.IsDir() {
-			if path != outAbs && skipWalkDir(e.Name()) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		rel, _ := filepath.Rel(outAbs, path)
-		rel = filepath.ToSlash(rel)
-		data, err := os.ReadFile(path)
-		if err != nil || !codeExts[strings.ToLower(filepath.Ext(rel))] || looksBinary(data) {
-			return nil
-		}
-		if t := testSourceText(rel, string(data)); t == string(data) {
-			for _, def := range defsIn(rel, t, nil) {
-				helpers[def.name] = append(helpers[def.name], rel)
-			}
-		}
-		return nil
-	})
 	type copied struct {
 		name  string
 		files int
 	}
 	var copies []copied
-	for name, files := range helpers {
+	for name, files := range prog.helpers {
 		if len(files) > 1 {
 			d.copies += len(files) - 1
 			copies = append(copies, copied{name, len(files)})
 		}
 	}
-	slices.SortFunc(bigs, func(x, y big) int { return y.lines - x.lines })
+	slices.SortFunc(bigs, func(x, y *codeFile) int { return y.total - x.total })
 	slices.SortFunc(copies, func(x, y copied) int { return y.files - x.files })
 	slices.Sort(dead)
 	if len(bigs) > 0 {
 		fmt.Fprintf(&b, "Files over the %d-line budget, largest first:\n", max)
 		for _, x := range bigs[:min(len(bigs), 5)] {
-			fmt.Fprintf(&b, "- `%s`: %d lines\n", x.rel, x.lines)
+			fmt.Fprintf(&b, "- `%s`: %d lines\n", x.rel, x.total)
 		}
 	}
 	if len(dead) > 0 {

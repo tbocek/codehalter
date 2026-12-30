@@ -9,56 +9,37 @@ import (
 	"time"
 )
 
-// killGroup: SIGTERM to pid's group (the pid alone if it leads none), SIGKILL
-// after jobKillGrace; it returns at once.
+// killGroup: SIGTERM to pid's group (the pid alone if it leads none) and to every descendant,
+// SIGKILL after jobKillGrace; it returns at once.
 func killGroup(pid int) {
 	// The tree first, before any signal: a parent that dies reparents its children to init,
 	// and one in its own session or group (an Xvfb, a database a test started) outlived its
 	// job by hours.
-	var tree []int
-	for p := range treeUnder(procTable(), pid) {
-		if p != pid {
-			tree = append(tree, p)
-		}
-	}
-	for _, p := range tree {
-		if err := syscall.Kill(p, syscall.SIGTERM); err != nil {
-			slog.Debug("killGroup: SIGTERM to a descendant", "pid", p, "err", err)
-			continue
-		}
-		if err := syscall.Kill(p, syscall.SIGCONT); err != nil { // one that is stopped holds the SIGTERM
-			slog.Debug("killGroup: SIGCONT to a descendant", "pid", p, "err", err)
-		}
-	}
-	target := -pid
-	if err := syscall.Kill(target, syscall.SIGTERM); err != nil {
-		target = pid
-		if err := syscall.Kill(target, syscall.SIGTERM); err != nil {
-			slog.Debug("killGroup: SIGTERM", "pid", pid, "err", err)
+	targets := []int{-pid}
+	if syscall.Kill(-pid, 0) != nil {
+		if !processAlive(pid) {
 			return // nothing left to stop
 		}
+		targets[0] = pid
 	}
-	// A stopped process (state T) holds the SIGTERM until it is continued.
-	if err := syscall.Kill(target, syscall.SIGCONT); err != nil {
-		slog.Debug("killGroup: SIGCONT", "pid", pid, "err", err)
+	for p := range treeUnder(procTable(), pid) {
+		if p != pid {
+			targets = append(targets, p)
+		}
 	}
+	signal := func(sig syscall.Signal) {
+		for _, p := range targets {
+			if err := syscall.Kill(p, sig); err != nil && err != syscall.ESRCH { // ESRCH: gone already
+				slog.Debug("killGroup", "pid", p, "signal", sig, "err", err)
+			}
+		}
+	}
+	signal(syscall.SIGTERM)
+	signal(syscall.SIGCONT) // a stopped process (state T) holds the SIGTERM until it is continued
 	grace := jobKillGrace
 	go func() {
 		time.Sleep(grace)
-		for _, p := range tree {
-			if syscall.Kill(p, 0) != nil {
-				continue // gone after the SIGTERM
-			}
-			if err := syscall.Kill(p, syscall.SIGKILL); err != nil {
-				slog.Debug("killGroup: SIGKILL to a descendant", "pid", p, "err", err)
-			}
-		}
-		if syscall.Kill(target, 0) != nil {
-			return // gone after the SIGTERM
-		}
-		if err := syscall.Kill(target, syscall.SIGKILL); err != nil {
-			slog.Debug("killGroup: SIGKILL", "pid", pid, "err", err)
-		}
+		signal(syscall.SIGKILL)
 	}()
 }
 

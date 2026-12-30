@@ -15,35 +15,29 @@ import (
 // this share of the slot is refused. Compaction runs only on the server's 400.
 const compactTriggerPct = 80
 
-// The 400-recovery loop escalates keepFrom (keepWindowStart, then lastAssistantIndex).
-// The in-flight slice has no Shadow note yet, so it is summarised here.
+// foldHistory replaces the messages before keepFrom by notes. The 400-recovery loop escalates
+// keepFrom (keepWindowStart, then lastAssistantIndex).
 func (a *agent) foldHistory(ctx context.Context, sess *Session, keepFrom int) bool {
-	// Join pending notes first, or the turns rotating out lose them.
+	// Join a note or summary being written first, or this one builds on the state before it.
 	sess.waitSummarise()
 
 	if keepFrom <= 0 {
 		return false
 	}
 	sess.mu.Lock()
-	inFlightCompleted := append([]Message(nil), sess.Messages[sess.turnStartIdx:keepFrom]...)
-	keepMessages := append([]Message(nil), sess.Messages[keepFrom:]...)
+	unnoted := slices.Clone(sess.Messages[min(sess.Noted, keepFrom):keepFrom])
+	keepMessages := slices.Clone(sess.Messages[keepFrom:])
+	notes := slices.Clone(sess.Shadow)
 	sess.mu.Unlock()
 
-	var notes []string
-	if shadow := sess.drainShadow(); shadow != "" {
-		notes = append(notes, shadow)
-	}
-	if len(inFlightCompleted) > 0 {
-		a.say(ctx, sess.ID, "🗜 Context limit reached, compacting: summarising completed small turns, keeping the unfinished one…\n")
-		var note string
-		if prompt := a.loadPromptFile(sess.ID, "SUMMARISE.md"); prompt != "" {
-			// Paste mode, never prefix-extension: the context already overflowed.
-			if conn := a.connForBackgroundLLM(); conn != nil {
-				note = a.summariseSlice(ctx, sess, conn, prompt, inFlightCompleted)
-			}
+	if len(unnoted) > 0 {
+		a.say(ctx, sess.ID, "🗜 Context full: writing notes on the session so far, keeping the unfinished step…\n")
+		note := a.noteTurns(ctx, sess, a.connForBackgroundLLM(), keepFrom)
+		if ctx.Err() != nil {
+			return false // stopped by the user: the conversation stays as it is
 		}
 		if note == "" {
-			note = fallbackTurnNote(inFlightCompleted)
+			note = attachImageRefs(fallbackTurnNote(unnoted), unnoted)
 		}
 		notes = append(notes, note)
 	}
@@ -65,7 +59,7 @@ func (a *agent) foldHistory(ctx context.Context, sess *Session, keepFrom int) bo
 		return false
 	}
 	// No lock: rotate runs with no concurrent writer.
-	sess.turnStartIdx = 0
+	sess.turnStartIdx, sess.Shadow, sess.Noted = 0, nil, 0
 	// The fold rewrote the front, so the next full re-read is not a cache fault.
 	sess.resetCacheLineage()
 	// Only compaction may change the prefix, so refresh the system prompt here.
@@ -103,7 +97,7 @@ func (a *agent) scheduleSummaryFold(sess *Session, summary string) {
 		return
 	}
 	sess.enqueueSummarise(func() {
-		// Longer than a turn note's: 16 KB in, thousands of tokens out, nothing waiting.
+		// 16 KB in, thousands of tokens out, nothing waiting.
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 		out, _, _, err := a.llmStream(ctx, sess.ID, conn, []llmMessage{{
@@ -151,72 +145,129 @@ func keepImageRefs(old, folded string) string {
 	return strings.TrimRight(folded, "\n") + "\n\nAttached images:\n" + strings.Join(missing, "\n")
 }
 
-// Once per completed turn, so Shadow holds one note per turn. Background ctx:
-// cancelling the next prompt must not kill a note in flight.
-func (a *agent) backgroundSummarise(sess *Session) {
+// idleNoteAfter is how long a session waits for the user before the notes a compaction would
+// need are written ahead of it. A var so tests can shorten it.
+var idleNoteAfter = 5 * time.Minute
+
+// noteWhenIdle is armed as a turn ends. The next turn takes it back, also a note being written:
+// nothing is lost, the compaction writes what is missing.
+func (a *agent) noteWhenIdle(sess *Session) {
+	ctx, cancel := context.WithCancel(context.Background())
+	timer := time.AfterFunc(idleNoteAfter, func() {
+		conn := a.connForBackgroundLLM()
+		if conn == nil || a.getSession(sess.ID) != sess {
+			return
+		}
+		// Counted, it would show in the next turn's Done line as a reply nobody there made.
+		detached := *conn
+		detached.noTurnStats = true
+		sess.enqueueSummarise(func() {
+			to := sess.messageCount()
+			if note := a.noteTurns(ctx, sess, &detached, to); note != "" && ctx.Err() == nil {
+				sess.addNote(note, to)
+				sess.saveOrLog()
+			}
+		})
+	})
+	sess.ctl.mu.Lock()
+	sess.ctl.stopIdle = func() { timer.Stop(); cancel() }
+	sess.ctl.mu.Unlock()
+}
+
+// noteRoom is what writing notes takes in the context window, reasoning included.
+const noteRoom = 8 * 1024
+
+// noteTurns has the model write the notes on the messages before `to` that have none yet, "" when
+// it could not. The request extends the cached conversation, so the server reads only the
+// instruction; what leaves no room for the notes, or all if that failed, is pasted, clipped, into
+// a request of its own.
+func (a *agent) noteTurns(ctx context.Context, sess *Session, conn *LLMConnection, to int) string {
 	prompt := a.loadPromptFile(sess.ID, "SUMMARISE.md")
-	if prompt == "" {
-		return
-	}
-	conn := a.connForBackgroundLLM()
-	if conn == nil {
-		return
-	}
-	// The job runs after this turn's Done line, often into the next turn: counted, it
-	// showed there as a model reply nobody in that turn made.
-	detached := *conn
-	detached.noTurnStats = true
-	conn = &detached
-
 	sess.mu.Lock()
-	turn := append([]Message(nil), sess.Messages[sess.turnStartIdx:]...)
+	from, msgs := sess.Noted, slices.Clone(sess.Messages[:to])
 	sess.mu.Unlock()
-	if len(turn) == 0 {
-		return
+	if from >= to || prompt == "" || conn == nil {
+		return ""
+	}
+	cut, room := to, int(a.mainSlotTokens.Load())-noteRoom
+	for room > 0 && cut > from && promptSize(msgs, cut) > room {
+		cut--
 	}
 
-	// Prefix-extension: resend the cached conversation plus an instruction, so the
-	// server evaluates only the instruction. Built at enqueue so a queued job still
-	// summarises its own turn; the anchor quote is needed because a turn can hold
-	// synthetic inner user messages.
-	msgs := a.buildLLMContext(sess)
-	instr := prompt + "\n\nThe exchange to summarise is the FINAL turn of the conversation above, nothing before it."
-	for _, m := range turn {
-		if m.Role == "user" && strings.TrimSpace(m.Content) != "" {
-			instr += " That turn began with the user message: \"" + clipBytes(strings.TrimSpace(m.Content), 200) + "\""
-			break
+	var notes []string
+	if cut > from {
+		instr := prompt + "\n\nThe exchange to summarise is the conversation above"
+		if from > 0 {
+			instr += ", from the user message that begins \"" + clipUTF8(strings.TrimSpace(msgs[from].Content), 200) + "\" on; what comes before it is recorded already"
+		}
+		instr += ". Where it holds several requests of the user, write one such note for each, in order. Call `respond` with the notes as its message; nothing ends."
+		note, err := a.askForNotes(ctx, sess, conn, a.contextBefore(sess, cut, true), a.tools.defs(), instr)
+		if isContextFull(err) && slices.ContainsFunc(msgs, hasPicture) {
+			// A server also refuses a request for its number of pictures; the text alone fits then.
+			note, err = a.askForNotes(ctx, sess, conn, a.contextBefore(sess, cut, false), a.tools.defs(), instr)
+		}
+		if err != nil {
+			a.logSession(sess.ID, "SUMMARISE", "%v: pasting the transcript instead", err)
+			cut = from
+		} else {
+			notes = append(notes, note)
 		}
 	}
-	msgs = append(msgs, llmMessage{Role: "user", Content: instr})
-	sess.enqueueSummarise(func() {
-		// The note is written with reasoning on, like every call: at 35 tokens/s two minutes
-		// held about 4,000 tokens, thought and note together. Past the deadline the turn gets
-		// the fallback note.
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
-		defer cancel()
-		// Same tools as the foreground, or the prefix diverges (see summariseCall). No
-		// tool_choice "none": Halogen then renders the prompt without the tools and the
-		// whole conversation is re-read. A tool call instead of text gets the fallback note.
-		note := a.summariseCall(ctx, sess, conn, msgs, a.tools.defs(), turn)
-		sess.appendShadow(note)
-		// Now, so the note survives a kill in the idle gap before the next save.
-		sess.saveOrLog()
-	})
-}
-
-// tools must be the foreground's full array in prefix-extension mode (the template
-// renders them at the prompt head), nil in paste mode.
-func (a *agent) summariseCall(ctx context.Context, sess *Session, conn *LLMConnection, msgs []llmMessage, tools []map[string]any, turn []Message) string {
-	out, _, _, err := a.llmStream(ctx, sess.ID, conn, msgs, tools, nil, nil, nil)
-	if err != nil || strings.TrimSpace(out) == "" {
-		// Warn, not Debug: a fallback note silently degrades every later compaction.
-		slog.Warn("summarise: llm call failed, using raw fallback note", "sid", sess.ID, "server", conn.Server, "err", err)
-		a.logSession(sess.ID, "SUMMARISE", "failed on %s (%s): turn note fell back to a raw transcript: %v", conn.Server, conn.Model, err)
-		out = fallbackTurnNote(turn)
+	if cut < to && ctx.Err() == nil {
+		note := a.summariseSlice(ctx, sess, conn, prompt, msgs[cut:])
+		if note == "" {
+			return ""
+		}
+		notes = append(notes, note)
 	}
-	return attachImageRefs(out, turn)
+	return attachImageRefs(strings.Join(notes, "\n\n"), msgs[from:])
 }
 
+func hasPicture(m Message) bool {
+	return len(m.Images) > 0 || slices.ContainsFunc(m.ToolUses, func(tu ToolUse) bool { return tu.ImageID != "" || tu.Name == "view_image" })
+}
+
+// promptSize is about how many tokens a request with the messages before i takes: what the server
+// counted for the last reply among them, plus a quarter of the bytes since. 0 when it never did.
+func promptSize(msgs []Message, i int) int {
+	size := 0
+	for i--; i >= 0; i-- {
+		m := msgs[i]
+		size += len(m.Content) / 4
+		for _, tu := range m.ToolUses {
+			size += (len(tu.Input) + len(tu.Output)) / 4
+		}
+		if m.PromptTokens > 0 {
+			return size + m.PromptTokens
+		}
+	}
+	return 0
+}
+
+// askForNotes sends the conversation the server has cached plus one instruction. The notes come
+// as the message of a respond call: asked for plain text in the middle of a step, the model went
+// on with its next tool call in 8 of 13 cases. tools are the foreground's, or the prefix diverges.
+func (a *agent) askForNotes(ctx context.Context, sess *Session, conn *LLMConnection, messages []llmMessage, tools []map[string]any, instruction string) (string, error) {
+	// tool_choice is a grammar, not part of the prompt; "none" makes Halogen render the prompt
+	// without the tools and read all of it again. No cap on the tokens: the reasoning used up a
+	// smaller one before the notes were written.
+	ask := conn.withBody("tool_choice", nil) // a copy; the key is removed below
+	delete(ask.Params, "tool_choice")
+	ask.cacheLineage = false
+	notes, calls, _, err := a.llmStream(ctx, sess.ID, ask, append(slices.Clone(messages), llmMessage{Role: "user", Content: instruction}), tools, nil, nil, nil)
+	if err != nil {
+		return "", err
+	}
+	if len(calls) == 1 && calls[0].Function.Name == respondToolName {
+		notes, calls = parseArgs(calls[0].Function.Arguments).str("message"), nil
+	}
+	if notes = strings.TrimSpace(notes); notes == "" || len(calls) > 0 {
+		return "", fmt.Errorf("no notes: %d tool calls, %d bytes of text", len(calls), len(notes))
+	}
+	return notes, nil
+}
+
+// summariseSlice writes the note from a pasted, clipped transcript of the messages.
 func (a *agent) summariseSlice(ctx context.Context, sess *Session, conn *LLMConnection, prompt string, turn []Message) string {
 	var turnBuf strings.Builder
 	for _, m := range turn {
@@ -252,7 +303,14 @@ func (a *agent) summariseSlice(ctx context.Context, sess *Session, conn *LLMConn
 			"Do NOT repeat any of it: summarise ONLY the exchange below."
 	}
 	full := prompt + "\n" + clipBytes(turnBuf.String(), maxLLMInputBytes)
-	return a.summariseCall(ctx, sess, conn, []llmMessage{{Role: "user", Content: full}}, nil, turn)
+	out, _, _, err := a.llmStream(ctx, sess.ID, conn, []llmMessage{{Role: "user", Content: full}}, nil, nil, nil, nil)
+	if err != nil || strings.TrimSpace(out) == "" {
+		// Warn, not Debug: a compaction without notes silently degrades every later one.
+		slog.Warn("summarise: llm call failed", "sid", sess.ID, "server", conn.Server, "err", err)
+		a.logSession(sess.ID, "SUMMARISE", "failed on %s (%s): %v", conn.Server, conn.Model, err)
+		return ""
+	}
+	return strings.TrimSpace(out)
 }
 
 // Deterministic, so image IDs survive the summariser's paraphrasing.
@@ -272,7 +330,7 @@ func attachImageRefs(note string, turn []Message) string {
 	return strings.TrimRight(note, "\n") + "\n\n" + refs.String()
 }
 
-// Keeps the one-note-per-turn invariant compaction relies on when the summariser fails.
+// What a compaction keeps when no model could write the notes; the archive holds the rest.
 func fallbackTurnNote(turn []Message) string {
 	var b strings.Builder
 	b.WriteString("Progress: [automatic summary unavailable, raw excerpt follows]")
@@ -284,14 +342,14 @@ func fallbackTurnNote(turn []Message) string {
 			fmt.Fprintf(&b, "\n%s tool: %s(%s)", m.Role, tu.Name, clipBytes(tu.Input, 200))
 		}
 	}
-	return clipBytes(b.String(), 2400)
+	return clipBytes(b.String(), 8*1024)
 }
 
 // Must reproduce the live wire bytes so the prompt stays cached: never a tighter clip.
 // view_image is pure and re-runs; a tool that produced an image replays from ImageID.
-func (a *agent) replayToolOutput(sess *Session, tu ToolUse) any {
+func (a *agent) replayToolOutput(sess *Session, tu ToolUse, pictures bool) any {
 	text := liveToolOutput(tu.Name, tu.Input, tu.Output)
-	if tu.Failed || !a.imagesSupported.Load() {
+	if tu.Failed || !pictures {
 		return text
 	}
 	// Image file gone: no replay can be identical, so fall back rather than fail.
@@ -323,10 +381,16 @@ func wireCallID(tu ToolUse) string {
 
 // Images are inlined every turn so a message's wire bytes stay identical until compaction.
 func (a *agent) buildLLMContext(sess *Session) []llmMessage {
+	return a.contextBefore(sess, sess.messageCount(), true)
+}
+
+// contextBefore is the request for the messages before `to`; without pictures, each is named instead.
+func (a *agent) contextBefore(sess *Session, to int, pictures bool) []llmMessage {
+	pictures = pictures && a.imagesSupported.Load()
 	// Snapshot: foldHistory/rotate can reassign Messages while this ranges it.
 	sess.mu.Lock()
 	systemPrompt, summary := sess.SystemPrompt, sess.Summary
-	msgs := append([]Message(nil), sess.Messages...)
+	msgs := slices.Clone(sess.Messages[:min(to, len(sess.Messages))])
 	sess.mu.Unlock()
 
 	var messages []llmMessage
@@ -348,7 +412,7 @@ func (a *agent) buildLLMContext(sess *Session) []llmMessage {
 	for _, m := range msgs {
 		var content any = m.Content
 		if len(m.Images) > 0 {
-			if !a.imagesSupported.Load() {
+			if !pictures {
 				var buf strings.Builder
 				buf.WriteString(m.Content)
 				for _, img := range m.Images {
@@ -384,7 +448,7 @@ func (a *agent) buildLLMContext(sess *Session) []llmMessage {
 		for _, tu := range m.ToolUses {
 			messages = append(messages, llmMessage{
 				Role:       "tool",
-				Content:    a.replayToolOutput(sess, tu),
+				Content:    a.replayToolOutput(sess, tu, pictures),
 				ToolCallID: wireCallID(tu),
 			})
 		}
@@ -420,22 +484,9 @@ func (a *agent) checkpointStep(ctx context.Context, sess *Session, conn *LLMConn
 	}
 	// A refused checkpoint is asked again only after the step has grown some more.
 	sess.checkpointNotBefore = last + checkpointTokens/4
-	// The connection, tools and messages of the step itself, so the request is the
-	// cached prompt plus one message. tool_choice is a grammar, not part of the prompt.
-	// No cap of its own: the request reasons like any other call, and a smaller cap
-	// was used up by the reasoning before the notes were written.
-	ask := conn.withBody("tool_choice", nil) // a copy; the key is removed below
-	delete(ask.Params, "tool_choice")
-	ask.cacheLineage = false
-	msgs := append(slices.Clone(messages), llmMessage{Role: "user", Content: checkpointPrompt})
-	notes, toolCalls, _, err := a.llmStream(ctx, sess.ID, ask, msgs, tools, nil, nil, nil)
-	// Notes as a tool call: asked for plain text in the middle of a step, the model went on
-	// with its next tool call in 8 of 13 cases, and the transcript stayed.
-	if len(toolCalls) == 1 && toolCalls[0].Function.Name == respondToolName {
-		notes, toolCalls = parseArgs(toolCalls[0].Function.Arguments).str("message"), nil
-	}
-	if notes = strings.TrimSpace(notes); err != nil || notes == "" || len(toolCalls) > 0 {
-		a.logSession(sess.ID, "CHECKPOINT", "no notes (err=%v, %d tool calls, %d bytes of text): transcript kept", err, len(toolCalls), len(notes))
+	notes, err := a.askForNotes(ctx, sess, conn, messages, tools, checkpointPrompt)
+	if err != nil {
+		a.logSession(sess.ID, "CHECKPOINT", "%v: transcript kept", err)
 		return false
 	}
 	note := fmt.Sprintf("[codehalter] This step is long, so its first %d tool calls are left out from here on. Your own notes from that point:\n\n%s\n\nContinue the step from these notes. Read a file again when you need its content.", calls, notes)
@@ -445,7 +496,6 @@ func (a *agent) checkpointStep(ctx context.Context, sess *Session, conn *LLMConn
 	} else if ran {
 		note += fmt.Sprintf("\n\ncodehalter ran the plan's check `%s` at this point: it FAILS. Its output ended:\n%s", sess.checkCommand(), truncate(strings.TrimSpace(tail), 1200))
 	}
-	sess.waitSummarise()
 	if !sess.foldSpan(from, sess.messageCount(), note) {
 		return false
 	}

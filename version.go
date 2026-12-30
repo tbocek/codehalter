@@ -100,7 +100,7 @@ func latestRelease(ctx context.Context) (string, error) {
 	if c.ETag != "" {
 		req.Header.Set("If-None-Match", c.ETag)
 	}
-	resp, err := metaHTTPClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return fallback(err)
 	}
@@ -182,7 +182,7 @@ func selfUpdate(ctx context.Context, tag string) (string, error) {
 		return "", err
 	}
 	req.Header.Set("User-Agent", userAgent())
-	resp, err := metaHTTPClient.Do(req)
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		tmp.Close()
 		return "", err

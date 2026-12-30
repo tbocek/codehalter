@@ -1208,7 +1208,7 @@ func TestPlanAnswerInArgument(t *testing.T) {
 func TestPlanRedoIsAPlan(t *testing.T) {
 	a, s, mock := planPhaseAgent(t, sseToolCall("p1", submitPlanToolName,
 		`{"clear":true,"report_only":false,"subtasks":[],"redo":["F0.9","§03-shell#1-screen"]}`))
-	s.rt.specAudit = true
+	s.rt.specAudit.Store(true)
 	plan, err := a.runPlanPhase(context.Background(), s.ID, "")
 	if err != nil {
 		t.Fatalf("runPlanPhase: %v", err)
@@ -1648,7 +1648,7 @@ func TestToolLoopFoldsOnContextFull(t *testing.T) {
 		a, s := newTestAgent(t)
 		s.AddUser("old question")
 		s.AddAssistant("old answer")
-		s.appendShadow("Goal: old\nProgress: answered the old question")
+		s.addNote("Goal: old\nProgress: answered the old question", len(s.Messages))
 		s.AddUser("new question")
 		s.markTurnStart()
 		s.AddAssistant("step one")
@@ -1790,7 +1790,7 @@ func TestOrchestrateIgnoresRedoOutsideTheAudit(t *testing.T) {
 
 func TestOrchestrateAuditHandsOverRedo(t *testing.T) {
 	a, s, _ := planPhaseAgent(t, sseToolCall("p1", submitPlanToolName, `{"clear":true,"report_only":false,"redo":["F0.9","F1.2"]}`))
-	s.rt.specAudit = true
+	s.rt.specAudit.Store(true)
 	s.AddUser("audit")
 	if _, err := a.orchestrate(context.Background(), s.ID); err != nil {
 		t.Fatal(err)
@@ -1826,7 +1826,7 @@ func TestOrchestrateVerifyRunsNoSubtasks(t *testing.T) {
 	a, s, mock := planPhaseAgent(t,
 		sseToolCall("p1", submitPlanToolName, work),
 		sseToolCall("p2", submitPlanToolName, work))
-	s.rt.specVerify = true
+	s.rt.specVerify.Store(true)
 	s.AddUser("verify")
 	res, err := a.orchestrate(context.Background(), s.ID)
 	if err != nil {

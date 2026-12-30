@@ -35,10 +35,7 @@ func syntaxProbe(path string) []string {
 	case ".json":
 		return lookCmd("python3", "-c", "import json,sys; json.load(sys.stdin)")
 	case ".toml":
-		if !tomllibAvailable() {
-			return nil
-		}
-		return lookCmd("python3", "-c", "import tomllib,sys; tomllib.loads(sys.stdin.read())")
+		return tomlProbe()
 	case ".zig":
 		return lookCmd("zig", "ast-check")
 	case ".rb":
@@ -71,16 +68,13 @@ func probeNeedsFile(argv []string) bool {
 
 // tomllib landed in the stdlib in 3.11. An older python3 fails on valid TOML, so the
 // probe is dropped after one failed run against an empty document.
-var tomllibCheck = sync.OnceValue(func() bool {
+var tomlProbe = sync.OnceValue(func() []string {
 	argv := lookCmd("python3", "-c", "import tomllib,sys; tomllib.loads(sys.stdin.read())")
-	if argv == nil {
-		return false
+	if argv == nil || !runFilter(argv, "", "").parsed {
+		return nil
 	}
-	res := runFilter(argv, "", "")
-	return res.parsed
+	return argv
 })
-
-func tomllibAvailable() bool { return tomllibCheck() }
 
 type syntaxVerdict struct {
 	ok     bool
@@ -103,8 +97,6 @@ func firstErrorLine(tool, detail string) string {
 	return detail
 }
 
-// firstErrorLine drops a Python traceback's preamble and quotes the exception line,
-// which is the part that says what is wrong. Other tools are already down to one line.
 // probeParses answers whether content can be read by the language's own parser.
 // have=false means nothing here can tell (no probe for the extension, or its tool is
 // not installed): the write must go through, never blocked for a missing tool.
@@ -114,20 +106,16 @@ func probeParses(path, content string) syntaxVerdict {
 		return syntaxVerdict{}
 	}
 	if probeNeedsFile(argv) {
-		tmp, err := os.CreateTemp("", "codehalter-probe-*"+strings.ToLower(filepath.Ext(path)))
+		tmp, err := os.MkdirTemp("", "codehalter-probe-")
 		if err != nil {
 			return syntaxVerdict{have: true}
 		}
-		defer os.Remove(tmp.Name())
-		if _, err := tmp.WriteString(content); err != nil {
-			tmp.Close()
+		defer os.RemoveAll(tmp)
+		file := filepath.Join(tmp, "probe"+strings.ToLower(filepath.Ext(path)))
+		if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
 			return syntaxVerdict{have: true}
 		}
-		if err := tmp.Close(); err != nil {
-			return syntaxVerdict{have: true}
-		}
-		res := runFilter(append(argv, tmp.Name()), "", filepath.Dir(path))
-		return syntaxVerdict{ok: res.parsed, detail: res.detail, have: true}
+		argv, content = append(argv, file), ""
 	}
 	res := runFilter(argv, content, filepath.Dir(path))
 	return syntaxVerdict{ok: res.parsed, detail: res.detail, have: true}

@@ -660,7 +660,7 @@ func newSpecLoopRig(t *testing.T, files map[string]string, done func(id string) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.connProbe = map[string]probeResult{mock.ts.URL + "\x00m": {Reachable: true, ModelKnown: true, ModelLoaded: true}}
+	a.connProbe = probeResult{Reachable: true, ModelKnown: true, ModelLoaded: true}
 	a.cfgMu.Lock()
 	a.setSettings(loaded)
 	a.cfgMu.Unlock()
@@ -1285,7 +1285,7 @@ func TestSpecCommit(t *testing.T) {
 	if got := git("show", "--name-only", "--format=", "HEAD"); got != "app/main.go\napp/scratch/Cargo.toml" || cfg.CacheDirs != "app/scratch/target" {
 		t.Errorf("committed:\n%s\nleft out: %q; want the sources without app/scratch/target", got, cfg.CacheDirs)
 	}
-	w := specWork{Item: "F0.1", CacheDirs: cfg.CacheDirs}
+	w := specWork{Item: "F0.1", specFirst: specFirst{CacheDirs: cfg.CacheDirs}}
 	if prompt, _ := a.specRoundPrompt(sess.ID, cfg, idx, w, "true", "off"); !strings.Contains(prompt, "First: build output git does not ignore") || !strings.Contains(prompt, "app/scratch/target") {
 		t.Errorf("the next round was not asked to ignore it:\n%s", prompt)
 	}
@@ -1552,7 +1552,7 @@ func TestFinishRoundReusesACleanPass(t *testing.T) {
 	}
 	cfg := &specConfig{SpecDir: "spec", OutDir: "rust", TestCmd: "false", LintCmd: "off", Items: map[string]specLedger{}}
 	r := &specRun{a: a, sid: sess.ID, sess: sess, cfg: cfg, idx: idx, outAbs: filepath.Join(sess.Cwd, "rust"), reasons: map[string]string{}, blocked: map[string]string{}}
-	clean := &specInspection{res: specRoundResult{Mode: specModeItem, Covered: true, TestsPass: true}, coveredBy: "f0_1_thing"}
+	clean := &specRoundResult{Mode: specModeItem, Covered: true, TestsPass: true, CoveredBy: "f0_1_thing"}
 	done, _, err := r.finishRound(t.Context(), specWork{Item: "F0.1", Mode: specModeItem}, nil, sess.toolMark(), time.Now(), clean)
 	if err != nil || !done {
 		t.Fatalf("done %v, err %v: want the clean pass to decide", done, err)
