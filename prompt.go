@@ -1101,17 +1101,21 @@ func (a *agent) systemPrompt(sid string) (string, error) {
 		b.WriteString(skills)
 	}
 	fmt.Fprintf(&b, "Project directory: %s\n", sess.Cwd)
-	if name, content := loadAgentsFile(sess.Cwd); content != "" {
+	name, content := loadAgentsFile(sess.Cwd)
+	if content != "" {
 		over := ""
 		if len(content) > agentsFileBudget {
 			over = fmt.Sprintf(" %s is %d KB now, over its %d KB budget: the next time you edit it, make it SHORTER, delete what the code, the tests and git already say.", name, len(content)/1024, agentsFileBudget/1024)
 		}
-		fmt.Fprintf(&b, "\n\n## Project instructions (%s)\n\nThis project ships the following instructions for agents working in it. Follow them as authoritative project conventions, unless they conflict with a direct request from the user in this conversation. They are meant to hold across sessions, so when your work makes one of them wrong (the stack, the layout, how the project is built, run or tested), fix that line in %s in the same task: a line left stale here is believed by every session after this one. It is a brief for the next agent, not a log of your work: change the line that became wrong, in as few words as it takes; never record what a task did, which widgets or constants it added, or what you measured (the code, the tests and git hold that). If you add a line, remove or shorten another; keep it under about 150 lines.%s\n\n%s\n", name, name, over, content)
+		fmt.Fprintf(&b, "\n\n## Project instructions (%s)\n\nThis project ships the following instructions for agents working in it. Follow them as authoritative project conventions, unless they conflict with a direct request from the user in this conversation. They are meant to hold across sessions, so when your work makes one of them wrong (the stack, the layout, how the project is built, run or tested), fix that line in %s in the same task: a line left stale here is believed by every session after this one. It is a brief for the next agent, not a log of your work: change the line that became wrong, in as few words as it takes; never record what a task did, which widgets or constants it added, or what you measured (the code, the tests and git hold that). If you add a line, remove or shorten another, but never a rule the user stated; keep it under about 150 lines.%s\n\n%s\n", name, name, over, content)
 	}
 
+	if name == "" {
+		name = "AGENT.md"
+	}
 	// Only the directories, never the moving item count: the prefix must stay stable.
 	if cfg, err := loadSpecConfig(sess.Cwd); err == nil && cfg != nil {
-		fmt.Fprintf(&b, "\n\n## This project is built with /spec\n\n`%s/` is implemented into `%s/` item by item by /spec, which only the user starts. A chat request is done as asked, without reading the spec to check it: `/spec verify` compares such changes with the spec later, when the user runs it. Inside a /spec round (the prompt says which item it is) the item is already chosen: plan and execute that item, and leave AGENT.md alone: it is read-only while /spec runs.\n", cfg.SpecDir, cfg.OutDir)
+		fmt.Fprintf(&b, "\n\n## This project is built with /spec\n\n`%s/` is implemented into `%s/` item by item by /spec, which only the user starts. A chat request is done as asked, without reading the spec to check it: `/spec verify` compares such changes with the spec later, when the user runs it. Inside a /spec round (the prompt says which item it is) the item is already chosen: plan and execute that item, and leave %s alone: it is read-only while /spec runs. Only a lasting rule the user types meanwhile goes in, as one line in the user's own words.\n", cfg.SpecDir, cfg.OutDir, name)
 	}
 
 	// In the cached prefix, not re-sent per phase: each copy would stack in history.
@@ -1120,7 +1124,7 @@ func (a *agent) systemPrompt(sid string) (string, error) {
 	for _, f := range []string{"EXECUTE.md", "PLAN.md"} {
 		if text := a.loadPromptFile(sid, f); text != "" {
 			b.WriteString("\n\n")
-			b.WriteString(text)
+			b.WriteString(strings.ReplaceAll(text, "{{agent_file}}", name))
 		}
 	}
 
@@ -1142,21 +1146,46 @@ var agentsFileNames = []string{"AGENTS.md", "AGENT.md", "agents.md", "agent.md"}
 const agentsFileBudget = 12 * 1024
 
 // agentsFileRefusal: during /spec rounds the brief is read-only, since every
-// round planned a bullet for its item and it went from 73 to 179 lines in a day;
-// elsewhere, over budget, it may not grow.
+// round planned a bullet for its item and it went from 73 to 179 lines in a day; only a rule the
+// user types meanwhile goes in. Elsewhere, over budget, it may not grow.
 func (a *agent) agentsFileRefusal(sid, path, oldContent, newContent string) string {
 	sess := a.getSession(sid)
 	if sess == nil || filepath.Dir(path) != filepath.Clean(sess.Cwd) || !slices.Contains(agentsFileNames, filepath.Base(path)) {
 		return ""
 	}
 	if sess.specFence() != "" {
-		return fmt.Sprintf("refused: %s is read-only while /spec runs. It is the project brief, not a log: this round's work is recorded in the code, its tests and git. Nothing was written; go on with the task without it.", filepath.Base(path))
+		said := sess.saidDuringSpec()
+		if addsOnlyWhatUserSaid(said, oldContent, newContent) {
+			return ""
+		}
+		refusal := fmt.Sprintf("refused: %s is read-only while /spec runs. It is the project brief, not a log: this round's work is recorded in the code, its tests and git. Nothing was written; go on with the task without it.", filepath.Base(path))
+		if len(said) > 0 {
+			refusal += fmt.Sprintf(" The one exception is a rule the user typed during this run and meant for all future work: add it as one line that copies the user's words, with no heading, and change nothing else. The user typed: %q", said[max(0, len(said)-3):])
+		}
+		return refusal
 	}
 	if len(newContent) <= agentsFileBudget || len(newContent) <= len(oldContent) {
 		return ""
 	}
 	return fmt.Sprintf("refused: %s would be %.1f KB, over its %d KB budget, and this change makes it longer. Nothing was written. It is a brief for the next agent, not a log of the work: in the same edit, shorten or delete lines that the code, the tests and git already say, so the file does not grow.",
 		filepath.Base(path), float64(len(newContent))/1024, agentsFileBudget/1024)
+}
+
+// addsOnlyWhatUserSaid: next is old with lines added, each a run of words from one of the user's messages.
+func addsOnlyWhatUserSaid(said []string, old, next string) bool {
+	kept, added := strings.Split(strings.TrimSpace(old), "\n"), false
+	for _, line := range strings.Split(strings.TrimSpace(next), "\n") {
+		switch {
+		case len(kept) > 0 && line == kept[0]:
+			kept = kept[1:]
+		case strings.TrimSpace(line) == "":
+		case slices.ContainsFunc(said, func(text string) bool { return quoteInRequest(text, line) }):
+			added = true
+		default:
+			return false
+		}
+	}
+	return added && strings.TrimSpace(strings.Join(kept, "")) == ""
 }
 
 func loadAgentsFile(cwd string) (string, string) {

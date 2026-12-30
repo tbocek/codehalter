@@ -361,6 +361,69 @@ func TestAgentsFileMayNotGrowOverBudget(t *testing.T) {
 	}
 }
 
+// While /spec runs only what the user typed meanwhile gets into the brief: a line in the user's
+// words, added, with every other line kept. What the model thinks up stays out, and so does what
+// was typed before the loop.
+func TestAgentsFileTakesTheUsersRuleDuringSpec(t *testing.T) {
+	a, s := newTestAgent(t)
+	brief := filepath.Join(s.Cwd, "AGENT.md")
+	const body = "# Brief\n\n- Go 1.26\n- tests: just test\n"
+	s.addSteer("From now on use tabs in every justfile.")
+	s.setSpecFence(filepath.Join(s.Cwd, "spec"))
+	write := func(content string) string {
+		t.Helper()
+		b, _ := json.Marshal(map[string]string{"path": brief, "content": content})
+		return callTool(t, a, s.ID, "write_file", string(b)).Output
+	}
+	for _, c := range []struct{ name, said, content, want string }{
+		{"nothing typed during the run", "", body + "- From now on use tabs in every justfile.\n", "refused:"},
+		{"a new brief with the user's rule", "Looks good. Never push, you do not have the creds!", "- Never push, you do not have the creds\n", "file written"},
+		{"the rule among the old lines", "", "# Brief\n\n- Go 1.26\n- never push, you do not have the creds\n- tests: just test\n", "file written"},
+		{"the model's own line", "", body + "- F0.1 added the switch\n", "The user typed: [\"Looks good. Never push"},
+		{"the rule with a line of the model's", "", body + "- Never push, you do not have the creds\n- F0.1 added the switch\n", "refused:"},
+		{"the rule in place of another line", "", "# Brief\n\n- Go 1.26\n- Never push, you do not have the creds\n", "refused:"},
+		{"nothing new", "", body, "refused:"},
+	} {
+		if c.said != "" {
+			s.addSteer(c.said)
+		}
+		old := body
+		if c.name == "a new brief with the user's rule" {
+			old = ""
+			os.Remove(brief)
+		} else if err := os.WriteFile(brief, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out := write(c.content)
+		if !strings.Contains(out, c.want) {
+			t.Errorf("%s: %q, want %q", c.name, out, c.want)
+		}
+		if got, _ := os.ReadFile(brief); strings.HasPrefix(out, "refused:") && string(got) != old {
+			t.Errorf("%s: refused, but the file holds %q", c.name, got)
+		}
+	}
+	// A loop that starts later does not know what was typed in this one.
+	s.setSpecFence("")
+	s.setSpecFence(filepath.Join(s.Cwd, "spec"))
+	if out := write(body + "- Never push, you do not have the creds\n"); !strings.HasPrefix(out, "refused:") {
+		t.Errorf("a rule from an earlier loop: %q", out)
+	}
+}
+
+// The prompt names the brief the project has, or the one to create.
+func TestSystemPromptNamesTheBriefForRules(t *testing.T) {
+	a, s := newTestAgent(t)
+	for _, name := range []string{"AGENT.md", "AGENTS.md"} {
+		if name == "AGENTS.md" {
+			writeTree(t, s.Cwd, map[string]string{name: "# Brief\n"})
+		}
+		p, err := a.systemPrompt(s.ID)
+		if err != nil || !strings.Contains(p, "add it to `"+name+"` as one line") || strings.Contains(p, "{{agent_file}}") {
+			t.Errorf("%s is not named as the place for a rule (err %v)", name, err)
+		}
+	}
+}
+
 // write_file never erases a file over a non-string content, creates a new file,
 // and tells the model when the file changed on disk since codehalter wrote it.
 func TestWriteFile(t *testing.T) {

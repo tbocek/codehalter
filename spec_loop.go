@@ -44,7 +44,7 @@ func (e *specQuestionError) Error() string { return "the planner needs an answer
 // setSpecFence takes an absolute dir; "" lifts the fence.
 func (s *Session) setSpecFence(dir string) {
 	s.rt.mu.Lock()
-	s.rt.specFenceDir = dir
+	s.rt.specFenceDir, s.rt.specSaid = dir, nil
 	s.rt.mu.Unlock()
 }
 
@@ -127,6 +127,12 @@ func (s *Session) specFence() string {
 	s.rt.mu.Lock()
 	defer s.rt.mu.Unlock()
 	return s.rt.specFenceDir
+}
+
+func (s *Session) saidDuringSpec() []string {
+	s.rt.mu.Lock()
+	defer s.rt.mu.Unlock()
+	return slices.Clone(s.rt.specSaid)
 }
 
 // specFenceRefusal is enforced in code, not in a prompt: deleting an id from the spec is the one

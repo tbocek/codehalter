@@ -165,6 +165,9 @@ type sessionRuntime struct {
 	specAbort context.CancelFunc
 	// specFenceDir is read-only for the file tools while a /spec loop runs.
 	specFenceDir string
+	// specSaid is what the user typed while that loop runs: the only thing it lets into the brief
+	// (see agentsFileRefusal).
+	specSaid []string
 	// specHandoff is the /spec redo audit's list of items, read when its turn ends.
 	specHandoff string
 	// specAudit: a bare /spec redo is auditing, so the planner's list is not asked about.
@@ -600,6 +603,9 @@ func (s *Session) takeFixes(fixes []fixProblem) []fixProblem {
 func (s *Session) addSteer(text string) {
 	s.rt.mu.Lock()
 	s.rt.pending = append(s.rt.pending, pendingInput{text: text})
+	if s.rt.specFenceDir != "" {
+		s.rt.specSaid = append(s.rt.specSaid, text)
+	}
 	s.rt.mu.Unlock()
 	s.addInput()
 }

@@ -16,4 +16,5 @@ Rules:
 - A long command reports when it ends: never sleep or poll.
 - An install the project keeps needing also goes into `.devcontainer/Dockerfile`.
 - The plan turns out wrong: `submit_plan` with the remaining subtasks. The goal is not reached: `respond` with `failed: true` and why.
+- The user states a rule for all future work ("never push", "from now on use pnpm"): before any other work, add it to `{{agent_file}}` as one line in their words, with the reason if they gave one, and say so in `respond`. When they take it back, delete the line. A "never" or "always" about the work at hand is part of the task and does not go there.
 - Commit or push only when the user asks: message into `.codehalter/.git_commit`, then `git commit -F .codehalter/.git_commit`.
