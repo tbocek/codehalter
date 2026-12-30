@@ -1945,6 +1945,12 @@ func (a *agent) runSpecTests(ctx context.Context, sid, outAbs, outRel, cmd strin
 // looked like a stuck one. It returns whether the command passed, the tail of its output
 // with the exit status, and how long it took.
 func (a *agent) runCheckCommand(ctx context.Context, sid, dir, title, cmd string, env ...string) (bool, string, string) {
+	ok, tail, took, _ := a.runCheckTimed(ctx, sid, dir, title, cmd, env...)
+	return ok, tail, humanDuration(took.Milliseconds())
+}
+
+// runCheckTimed is runCheckCommand with the time and the CPU time it took.
+func (a *agent) runCheckTimed(ctx context.Context, sid, dir, title, cmd string, env ...string) (ok bool, tail string, took, cpu time.Duration) {
 	tcId := a.StartToolCall(ctx, sid, title, "execute", nil)
 	tctx, cancel := context.WithTimeout(ctx, specTestTimeout)
 	defer cancel()
@@ -2004,11 +2010,14 @@ func (a *agent) runCheckCommand(ctx context.Context, sid, dir, title, cmd string
 	} else {
 		a.CompleteToolCall(ctx, sid, tcId, nil)
 	}
-	tail := collapseStackTraces(out)
+	tail = collapseStackTraces(out)
 	if len(tail) > specTestTailBytes {
 		tail = "…" + tailUTF8(tail, specTestTailBytes)
 	}
-	took := humanDuration(time.Since(start).Milliseconds())
+	took = time.Since(start)
+	if c.ProcessState != nil {
+		cpu = c.ProcessState.UserTime() + c.ProcessState.SystemTime()
+	}
 	if err != nil {
 		// Always append the exit status: a command that dies before printing leaves an empty tail.
 		switch {
@@ -2019,9 +2028,9 @@ func (a *agent) runCheckCommand(ctx context.Context, sid, dir, title, cmd string
 		default:
 			tail += fmt.Sprintf("\n[%v]", err)
 		}
-		return false, tail, took
+		return false, tail, took, cpu
 	}
-	return true, tail, took
+	return true, tail, took, cpu
 }
 
 // lockedBuffer collects a command's output while another goroutine reads it.

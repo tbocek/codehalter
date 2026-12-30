@@ -186,6 +186,7 @@ func runCmdExecute(ctx context.Context, a *agent, sid string, rawArgs string) (s
 	select {
 	case res := <-job.exited:
 		out, oerr := a.terminalOutput(ctx, sid, job.terminalId)
+		idle := a.idleProcessors(job, false)
 		a.endJob(job)
 		if res.err != nil {
 			// -1 tells "never got to finish" apart from a real exit 1.
@@ -202,7 +203,7 @@ func runCmdExecute(ctx context.Context, a *agent, sid string, rawArgs string) (s
 		if canConfine() && !installsOnly(job.cmdStr) {
 			denied = deniedNote(out)
 		}
-		return fmt.Sprintf("exit %d\n\n%s", exitCode, boundedCapture(out)) + denied + hint(), false
+		return fmt.Sprintf("exit %d\n\n%s", exitCode, boundedCapture(out)) + denied + idle + hint(), false
 	case <-ctx.Done():
 		out, oerr := a.terminalOutput(context.Background(), sid, job.terminalId)
 		if oerr != nil {
@@ -216,9 +217,10 @@ func runCmdExecute(ctx context.Context, a *agent, sid string, rawArgs string) (s
 	}
 
 	waited := humanDuration(cmdHandoverWait.Milliseconds())
+	idle := a.idleProcessors(job, true) // before the handover, which starts the job's watcher
 	notice := a.jobNotice(job, "still running after "+waited+", now")
 	a.retitleToolCall(ctx, sid, job.tcId, fmt.Sprintf("Run: %s (still running after %s, continues as job %d)", job.cmdStr, waited, job.id), "in_progress")
-	return hint() + "\n" + notice, false
+	return hint() + "\n" + notice + idle, false
 }
 
 // toolHints returns (note for the model, chat line for the user). There are

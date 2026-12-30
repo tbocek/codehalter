@@ -77,7 +77,7 @@ func skillBody(cwd, name string) string {
 	if !ok {
 		return ""
 	}
-	return expandCmdPlaceholders(body)
+	return expandCmdPlaceholders(strings.ReplaceAll(body, "{{machine}}", machine()))
 }
 
 // loadSkills runs only at session start and compaction (see checkEnv).
