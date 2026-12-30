@@ -73,7 +73,7 @@ func TestWriteInstrumentedInjects(t *testing.T) {
 	html := string(got)
 	for _, want := range []string{
 		`<base href="file://` + filepath.Dir(src) + `/">`,
-		`document.querySelector(".x")`,
+		`document.querySelectorAll(".x")`,
 		`http://127.0.0.1:1234/`,
 		`x.open('GET',`, // synchronous XHR: async loses the race with firefox exiting
 		`, false)`,
@@ -122,8 +122,8 @@ func TestSelectorNoteReportsAMiss(t *testing.T) {
 	cases := []struct {
 		name, report, want string
 	}{
-		{"hit", "matched=1 top=1204px height=310px", "top=1204px"},
-		{"miss", "matched=0", "matched NO element"},
+		{"hit", `{"matched":1,"boxes":[{"name":"div.grid","l":0,"t":1204,"r":900,"b":1514}]}`, "1 div.grid: x 0 to 900, y 1204 to 1514 (900 x 310)"},
+		{"miss", `{"matched":0,"boxes":[]}`, "matched NO element"},
 		{"silent", "", "could not be resolved"},
 	}
 	for _, tc := range cases {
@@ -136,6 +136,29 @@ func TestSelectorNoteReportsAMiss(t *testing.T) {
 				t.Errorf("note should quote the selector, got %q", got)
 			}
 		})
+	}
+}
+
+// Each match says where it lies from the one before it: a gap below or beside, an overlap,
+// inside it; the rest over the cap is counted.
+func TestSelectorNoteMeasuresTheGaps(t *testing.T) {
+	box := func(l, t, r, b float64) string {
+		return fmt.Sprintf(`{"name":"p","l":%g,"t":%g,"r":%g,"b":%g}`, l, t, r, b)
+	}
+	for _, tc := range []struct{ name, next, want string }{
+		{"below", box(16, 264.04, 900, 282), ", 8 below 1"},
+		{"above", box(16, 0, 900, 6), ", 10 above 1"},
+		{"beside", box(908.5, 16, 1000, 900), ", 8.5 right of 1"},
+		{"touching", box(16, 255.8, 900, 282), ", 0 below 1"},
+		{"inside", box(20, 20, 40, 40), ", inside 1"},
+		{"overlap", box(16, 250, 920, 282), ", overlaps 1 by 884 x 6"},
+		{"diagonal", box(920, 300, 940, 320), "(20 x 20)\n(38 more not measured)"},
+		{"hidden", `{"name":"p","off":true}`, "2 p: not displayed"},
+	} {
+		got := selectorNote("p", `{"matched":40,"boxes":[`+box(16, 16, 900, 256)+","+tc.next+`]}`)
+		if !strings.Contains(got, tc.want) {
+			t.Errorf("%s: note = %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }
 
@@ -210,8 +233,8 @@ func TestScreenshotEndToEnd(t *testing.T) {
 	if len(parts) != 2 {
 		t.Fatalf("want [text, image_url], got %d parts", len(parts))
 	}
-	if !strings.Contains(text, "top=3000px") {
-		t.Errorf("selector note should carry the measured offset, got %q", text)
+	if !strings.Contains(text, "1 div#target: x 0 to 400, y 3000 to 3200 (400 x 200)") {
+		t.Errorf("selector note should carry the measured box, got %q", text)
 	}
 	// The stored bytes are the ONLY thing replay has: it never re-renders.
 	data, mime, err := readImageFile(s.Cwd, id)
@@ -220,6 +243,44 @@ func TestScreenshotEndToEnd(t *testing.T) {
 	}
 	if mime != "image/png" || !strings.HasPrefix(string(data), "\x89PNG") {
 		t.Errorf("stored file is not a PNG: mime=%q head=%q", mime, data[:min(8, len(data))])
+	}
+}
+
+// The same view asked for with another selector is not attached twice, but its numbers
+// arrive; an LLM without images gets the numbers alone.
+func TestScreenshotNumbersWithoutAPicture(t *testing.T) {
+	if _, err := findFirefox(); err != nil {
+		t.Skipf("no firefox: %v", err)
+	}
+	if testing.Short() {
+		t.Skip("launches a browser")
+	}
+	a, s := newTestAgent(t)
+	page := `<html><head><style>body{margin:0} p{margin:0;height:50px} .b{margin-top:7px}</style></head><body><p class="a">x</p><p class="b">y</p></body></html>`
+	if err := os.WriteFile(filepath.Join(s.Cwd, "page.html"), []byte(page), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	shoot := func(selector string) ToolUse {
+		t.Helper()
+		tc := toolCall{}
+		tc.Function.Name = "screenshot"
+		tc.Function.Arguments = fmt.Sprintf(`{"path":"page.html","selector":%q,"width":400,"height":400}`, selector)
+		tu, _ := a.runToolCall(t.Context(), s.ID, tc)
+		if tu.Failed {
+			t.Fatalf("screenshot %s: %s", selector, tu.Output)
+		}
+		return tu
+	}
+	const want = "2 p.b: x 0 to 400, y 57 to 107 (400 x 50), 7 below 1"
+	a.imagesSupported.Store(false)
+	if tu := shoot(".a, .b"); tu.ImageID != "" || !strings.Contains(tu.Output, want) {
+		t.Errorf("without images: id %q, %q, want %q", tu.ImageID, tu.Output, want)
+	}
+	a.imagesSupported.Store(true)
+	first := shoot(".a")
+	s.Messages = append(s.Messages, Message{Role: "assistant", ToolUses: []ToolUse{first}})
+	if tu := shoot(".a, .b"); tu.ImageID != "" || !strings.Contains(tu.Output, "already in your view") || !strings.Contains(tu.Output, want) {
+		t.Errorf("same view: id %q, %q, want the note and %q", tu.ImageID, tu.Output, want)
 	}
 }
 

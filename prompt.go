@@ -52,7 +52,7 @@ func (s *Session) completionCheckText(request string) string {
 		}
 	}
 	return completionCheckMark + ": every subtask passed and the turn is about to end. The user's request, word for word:\n\n" + quote + "\n\n" +
-		"Read it once more. Before you decide, use the result once yourself with `run_command`, the way the user will, on something no test or earlier command has tried: the case most likely to be wrong. What the executor says is no proof.\n" +
+		"Read it once more. Before you decide, use the result once yourself with `run_command` (a page: with `screenshot`), the way the user will, on something no test or earlier command has tried: the case most likely to be wrong. What the executor says is no proof.\n" +
 		"- Something the request asks for is not done, or the executor named work as not done, not completed or a next step: call `submit_plan` with the `subtasks` for exactly that, without redoing what is done, and with `request_quote`: the words of the request this work serves, copied exactly. codehalter checks that they are there. Name all that is missing now, in one plan: a round for each part costs far more than the part.\n" +
 		"- The request sets no end (\"keep improving\", \"as small as possible\"): it is fulfilled only when the last round of work brought no gain. Until then plan the next improvement, a different one than before.\n" +
 		"- The request is fulfilled, and your own try shows it: call `submit_plan` with no subtasks and `answer` set to \"done\".\n" +

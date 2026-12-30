@@ -423,6 +423,9 @@ func (a *agent) runToolCall(ctx context.Context, sid string, tc toolCall) (ToolU
 		case sess != nil && sess.imageInView(id):
 			// The same pixels are already in view: a note, not a second copy.
 			result, sameImage = fmt.Sprintf("[This picture of %s is the same as %s, which is already in your view above, so it is not attached again: nothing on it changed since.]", parseArgs(args).str("path"), id), id
+			if _, measured, ok := strings.Cut(text, "\n"); ok {
+				result += "\n" + measured // another selector on the same view
+			}
 		default:
 			multimodal, imageID = parts, id
 		}

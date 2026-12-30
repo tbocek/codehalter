@@ -13,6 +13,7 @@ import (
 	_ "image/jpeg"
 	"image/png"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -21,6 +22,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -39,6 +41,8 @@ const (
 	screenshotTimeout  = 90 * time.Second
 	// Page pixels left above a `selector` element.
 	screenshotMargin = 40
+	// How many matches of `selector` are measured.
+	screenshotMaxBoxes = 40
 )
 
 var (
@@ -48,10 +52,10 @@ var (
 
 var screenshotTool = Tool{
 	Def: define("screenshot",
-		"Render a local HTML, SVG or image file with headless Firefox and look at it. Check each rendering you changed (CSS, template, page) this way instead of asking the user. It shows WHETHER something is off; measure a distance as a number.",
+		"Render a local HTML, SVG or image file with headless Firefox and look at it. Check each rendering you changed (CSS, template, page) this way instead of asking the user. With `selector` it also measures: position and size in px of every match, and the gap to the match before it.",
 		[]string{"path"}, map[string]any{
 			"path":     prop("string", "The BUILT file the user sees, inside the project, no URL."),
-			"selector": prop("string", "CSS selector: its first match is put at the top. Use it for one part of a long page."),
+			"selector": prop("string", "CSS selector, a list too: `.video, .caption`. The first match is put at the top, every match is measured."),
 			"region":   listProp(prop("integer", ""), "Only for a picture file: [x, y, width, height] in its own pixels, returned enlarged."),
 			"width":    prop("integer", fmt.Sprintf("Viewport in px, default %d, max %d.", screenshotDefaultWidth, screenshotMaxWidth)),
 			"height":   prop("integer", fmt.Sprintf("Default %d, max %d.", screenshotDefaultHeight, screenshotMaxHeight)),
@@ -60,12 +64,28 @@ var screenshotTool = Tool{
 	Execute: screenshotExecuteFallback,
 }
 
-// screenshotExecuteFallback is reached when the LLM takes no images: tell the
-// user, who can fix the config, rather than burn a browser launch.
+// screenshotExecuteFallback is reached when the LLM takes no images. The numbers of a
+// `selector` need none; else tell the user, who can fix the config, rather than burn a
+// browser launch.
 func screenshotExecuteFallback(ctx context.Context, a *agent, sid string, rawArgs string) (string, bool) {
 	if !a.imagesSupported.Load() {
+		args := parseArgs(rawArgs)
+		if selector := strings.TrimSpace(args.str("selector")); selector != "" {
+			rel, abs, bin, bad := screenshotTarget(a, sid, args)
+			if bad != "" {
+				return bad, true
+			}
+			if bin != "" {
+				_, note, err := renderPage(ctx, bin, abs, selector,
+					clampDimension(args, "width", screenshotDefaultWidth, screenshotMaxWidth), clampDimension(args, "height", screenshotDefaultHeight, screenshotMaxHeight))
+				if err != nil {
+					return "screenshot: " + err.Error(), true
+				}
+				return "[" + rel + " rendered; this LLM takes no images, so only the numbers.]" + note, false
+			}
+		}
 		a.say(ctx, sid, "❕ The model asked for a screenshot, but this LLM reports no image support, so it can't be shown one. If your model does accept images, set `image_support = true` on its [[llm]] entry in settings.toml.\n")
-		return "screenshot: this LLM doesn't accept image inputs, so the rendering can't be delivered (the user has been told). Verify it as a NUMBER instead: render the page and print the measurement as text.", true
+		return "screenshot: this LLM doesn't accept image inputs, so the rendering can't be delivered (the user has been told). Verify it as a NUMBER instead: pass `selector` and it returns the position and size of every match.", true
 	}
 	return "screenshot: internal: dispatch missed the intercept. Try once more; if it persists, verify the rendering as a number instead.", true
 }
@@ -78,24 +98,12 @@ func dispatchScreenshot(ctx context.Context, a *agent, sid string, rawArgs strin
 		return "screenshot: no session", nil, "", true
 	}
 	args := parseArgs(rawArgs)
-	rel := strings.TrimSpace(args.str("path"))
-	if rel == "" {
-		return "screenshot: missing `path`. Pass the project-relative path of the file to render, e.g. `out/index.html`.", nil, "", true
+	rel, abs, bin, bad := screenshotTarget(a, sid, args)
+	if bad != "" {
+		return bad, nil, "", true
 	}
-	abs, err := a.resolvePath(sid, rel)
-	if err != nil {
-		return "screenshot: " + err.Error(), nil, "", true
-	}
-	if info, err := os.Stat(abs); err != nil || info.IsDir() {
-		return fmt.Sprintf("screenshot: %s is not a readable file. Only files inside the project can be rendered; there is no URL mode.", rel), nil, "", true
-	}
-	switch strings.ToLower(filepath.Ext(abs)) {
-	case ".png", ".jpg", ".jpeg":
+	if bin == "" {
 		return a.viewPicture(ctx, sid, sess, rel, abs, args)
-	}
-	bin, err := findFirefox()
-	if err != nil {
-		return "screenshot: " + err.Error() + ". Install it (the OS skill has the package name) and call screenshot again, or verify the rendering as a number instead.", nil, "", true
 	}
 	width := clampDimension(args, "width", screenshotDefaultWidth, screenshotMaxWidth)
 	height := clampDimension(args, "height", screenshotDefaultHeight, screenshotMaxHeight)
@@ -116,9 +124,33 @@ func dispatchScreenshot(ctx context.Context, a *agent, sid string, rawArgs strin
 		a.FailToolCall(ctx, sid, tcID, msg)
 		return msg, nil, "", true
 	}
-	text := fmt.Sprintf("[Screenshot of %s (%dx%d) attached as %s.%s]", rel, width, height, id, note)
+	text := fmt.Sprintf("[Screenshot of %s (%dx%d) attached as %s.]%s", rel, width, height, id, note)
 	a.CompleteToolCall(ctx, sid, tcID, []ToolCallContent{TextContent(fmt.Sprintf("%s, %d KiB%s", id, len(png)/1024, note))})
 	return text, imageParts(text, "image/png", png), id, false
+}
+
+// screenshotTarget resolves the file to render and the browser for it; bin is empty for a
+// picture file, which needs none. bad is what to tell the model instead.
+func screenshotTarget(a *agent, sid string, args toolArgs) (rel, abs, bin, bad string) {
+	rel = strings.TrimSpace(args.str("path"))
+	if rel == "" {
+		return "", "", "", "screenshot: missing `path`. Pass the project-relative path of the file to render, e.g. `out/index.html`."
+	}
+	abs, err := a.resolvePath(sid, rel)
+	if err != nil {
+		return "", "", "", "screenshot: " + err.Error()
+	}
+	if info, err := os.Stat(abs); err != nil || info.IsDir() {
+		return "", "", "", fmt.Sprintf("screenshot: %s is not a readable file. Only files inside the project can be rendered; there is no URL mode.", rel)
+	}
+	switch strings.ToLower(filepath.Ext(abs)) {
+	case ".png", ".jpg", ".jpeg":
+		return rel, abs, "", ""
+	}
+	if bin, err = findFirefox(); err != nil {
+		return "", "", "", "screenshot: " + err.Error() + ". Install it (the OS skill has the package name) and call screenshot again."
+	}
+	return rel, abs, bin, ""
 }
 
 // imageParts is shared by live dispatch and history replay, which keeps a
@@ -203,22 +235,74 @@ func renderPage(ctx context.Context, bin, page, selector string, width, height i
 			len(data)/1024, maxScreenshotBytes/1024)
 	}
 	if b != nil {
-		note = " " + selectorNote(selector, b.report())
+		note = "\n" + selectorNote(selector, b.report())
 	}
 	return data, note, nil
 }
 
-// selectorNote exists for the selector that matched nothing: otherwise the model
-// gets the top of the page with no reason to doubt it.
+// pageReport is what the instrumented page sends: the number of matches, and the boxes of
+// the first screenshotMaxBoxes in page px. A box without a size is not rendered.
+type pageReport struct {
+	Matched int `json:"matched"`
+	Boxes   []struct {
+		Name string  `json:"name"`
+		L    float64 `json:"l"`
+		T    float64 `json:"t"`
+		R    float64 `json:"r"`
+		B    float64 `json:"b"`
+		Off  bool    `json:"off"` // display:none, or inside one
+	} `json:"boxes"`
+}
+
+// selectorNote says where the matches are, as numbers: without them every run on a layout
+// complaint wrote its own Firefox probe, up to fifteen commands in one turn. A selector that
+// matched nothing is said, else the model gets the top of the page with no reason to doubt it.
 func selectorNote(selector, report string) string {
-	switch {
-	case strings.HasPrefix(report, "matched=1"):
-		return fmt.Sprintf("Selector %q is at the top of the shot (%s).", selector, strings.TrimSpace(strings.TrimPrefix(report, "matched=1")))
-	case report == "matched=0":
-		return fmt.Sprintf("Selector %q matched NO element, so this is the top of the page, not what you asked for.", selector)
-	default:
-		return fmt.Sprintf("Selector %q could not be resolved (the page reported nothing), so this is the top of the page.", selector)
+	var p pageReport
+	if err := json.Unmarshal([]byte(report), &p); err != nil {
+		return fmt.Sprintf("Selector %q could not be resolved (no valid CSS selector, or the page reported nothing), so this is the top of the page.", selector)
 	}
+	if p.Matched == 0 || len(p.Boxes) == 0 {
+		return fmt.Sprintf("Selector %q matched NO element, so this is the top of the page, not what you asked for.", selector)
+	}
+	px := func(v float64) string { return strconv.FormatFloat(math.Round(v*10)/10, 'f', -1, 64) }
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "Selector %q matched %d, the first at the top of the shot. Measured in page px:", selector, p.Matched)
+	for i, b := range p.Boxes {
+		if b.Off {
+			fmt.Fprintf(&sb, "\n%d %s: not displayed", i+1, b.Name)
+			continue
+		}
+		fmt.Fprintf(&sb, "\n%d %s: x %s to %s, y %s to %s (%s x %s)", i+1, b.Name, px(b.L), px(b.R), px(b.T), px(b.B), px(b.R-b.L), px(b.B-b.T))
+		if i == 0 || p.Boxes[i-1].Off {
+			continue
+		}
+		// The distance per axis; negative is an overlap on that axis. Half a pixel is rounding.
+		o := p.Boxes[i-1]
+		dx, dy := max(b.L-o.R, o.L-b.R), max(b.T-o.B, o.T-b.B)
+		side := func(after bool, yes, no string) string {
+			if after {
+				return yes
+			}
+			return no
+		}
+		switch {
+		case dx <= -0.5 && dy > -0.5:
+			fmt.Fprintf(&sb, ", %s %s %d", px(max(0, dy)), side(b.T >= o.T, "below", "above"), i)
+		case dy <= -0.5 && dx > -0.5:
+			fmt.Fprintf(&sb, ", %s %s %d", px(max(0, dx)), side(b.L >= o.L, "right of", "left of"), i)
+		case dx <= -0.5 && dy <= -0.5:
+			if b.L >= o.L-0.5 && b.R <= o.R+0.5 && b.T >= o.T-0.5 && b.B <= o.B+0.5 {
+				fmt.Fprintf(&sb, ", inside %d", i)
+			} else {
+				fmt.Fprintf(&sb, ", overlaps %d by %s x %s", i, px(-dx), px(-dy))
+			}
+		}
+	}
+	if more := p.Matched - len(p.Boxes); more > 0 {
+		fmt.Fprintf(&sb, "\n(%d more not measured)", more)
+	}
+	return sb.String()
 }
 
 func writeInstrumented(dir, page, selector, beaconURL string) (string, error) {
@@ -244,16 +328,19 @@ func writeInstrumented(dir, page, selector, beaconURL string) (string, error) {
 	// translateY, not scrollTop: --screenshot renders from the document top
 	// however it was scrolled. The XHR is synchronous so it beats Firefox's exit.
 	script := fmt.Sprintf(`<script>window.addEventListener('load', function () {
-  var el = document.querySelector(%s), out = 'matched=0';
-  if (el) {
-    var r = el.getBoundingClientRect(), top = r.top + window.scrollY;
-    document.documentElement.style.transform = 'translateY(' + (%d - top) + 'px)';
-    out = 'matched=1 top=' + top.toFixed(0) + 'px height=' + r.height.toFixed(0) + 'px';
+  var els = document.querySelectorAll(%s), rep = {matched: els.length, boxes: []};
+  for (var i = 0; i < els.length && i < %d; i++) {
+    var el = els[i], r = el.getBoundingClientRect(), cls = (el.getAttribute('class') || '').trim();
+    rep.boxes.push({name: el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + (cls ? '.' + cls.split(/\s+/).slice(0, 2).join('.') : ''),
+      l: r.left + window.scrollX, t: r.top + window.scrollY, r: r.right + window.scrollX, b: r.bottom + window.scrollY, off: !el.getClientRects().length});
+  }
+  if (els.length) {
+    document.documentElement.style.transform = 'translateY(' + (%d - rep.boxes[0].t) + 'px)';
   }
   var x = new XMLHttpRequest();
-  x.open('GET', %s + '?' + encodeURIComponent(out), false);
+  x.open('GET', %s + '?' + encodeURIComponent(JSON.stringify(rep)), false);
   try { x.send(); } catch (e) {}
-});</script>`, selJSON, screenshotMargin, urlJSON)
+});</script>`, selJSON, screenshotMaxBoxes, screenshotMargin, urlJSON)
 	if loc := bodyCloseRe.FindStringIndex(html); loc != nil {
 		html = html[:loc[0]] + script + html[loc[0]:]
 	} else {

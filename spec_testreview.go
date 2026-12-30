@@ -69,8 +69,14 @@ func (r *specRun) reviewTests(ctx context.Context, item, base string, ch specCha
 	if len(others) > 0 {
 		names = clipBytes(strings.Join(others, "\n"), specTestReviewNamesBytes)
 	}
+	// Not told why the item came back, the review had a round remove its only test of the gap
+	// the completion check had found, and the round then counted as one that changed nothing.
+	sentBack := ""
+	if found, ok := strings.CutPrefix(r.cfg.Redo[item], specCheckMark); ok {
+		sentBack = "\nThis item was done and was sent back, because this is missing: " + found + "\nA test of exactly that is wanted: do not report it under 1 or 2.\n"
+	}
 	prompt := r.a.renderSpecPrompt(r.sid, "SPEC-TESTS.md", []string{
-		"{{id}}", item, "{{section}}", r.idx.slice(item, r.cfg.SpecDir).Text,
+		"{{sent_back}}", sentBack, "{{id}}", item, "{{section}}", r.idx.slice(item, r.cfg.SpecDir).Text,
 		"{{diff}}", clipBytes(string(out), specTestReviewDiffBytes), "{{tests}}", names,
 	})
 	tctx, cancel := context.WithTimeout(ctx, specTestReviewTimeout)

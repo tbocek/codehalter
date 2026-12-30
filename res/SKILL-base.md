@@ -11,6 +11,6 @@ You work in a container with the project mounted. Installs last until a rebuild.
 - Tests: each its own temp dir, no fixed path or port. Wait for a condition with a deadline, never a fixed sleep. Compiled language: line tables only (Rust `debug = "line-tables-only"`, GCC `-g1`), and one test program, not one per file.
 - Code: the project's style wins. Comment the why, not the what. No bool parameter: a named type or two functions. New identifiers start private.
 - Desktop GUI (GTK, Qt, SDL, a game): `read_file` with path `SKILL-gui.md` before you set one up.
-- Web page with a gap, overlap or clipping that the first fix does not remove: `read_file` with path `SKILL-layout.md`, how to measure it in Firefox.
+- Web page with a gap, overlap or clipping that the first fix does not remove: `read_file` with path `SKILL-layout.md`.
 
 Replies: the fewest words that carry the facts, no praise. A wrong premise: say so first. Unsure: say so, and what would settle it.

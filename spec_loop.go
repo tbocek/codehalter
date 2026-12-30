@@ -890,7 +890,7 @@ func (r *specRun) pickWork(ctx context.Context, covered map[string]string, testF
 	w.Reason = r.reasons[w.Item]
 	// The differences stay in the reason on every attempt; a failed attempt adds why it failed.
 	if found, ok := strings.CutPrefix(cfg.Redo[w.Item], specCheckMark); ok {
-		w.Reason = strings.TrimSpace("The completion check found that the program does not do all this item's spec text says yet, though its tests pass. Build what is missing, in the program, not in a test; where the spec pictures a screen, look at yours next to the picture. What is missing:\n\n" + found + "\n\n" + w.Reason)
+		w.Reason = strings.TrimSpace("The completion check found that the program does not do all this item's spec text says yet, though its tests pass. Build what is missing, in the program, not in a test; where the spec pictures a screen, look at yours next to the picture. Try it first: when the program does it by now, because another item's fix did it, leave the program alone and add the test that proves it, named after this item. What is missing:\n\n" + found + "\n\n" + w.Reason)
 	} else if w.Reason == "" && w.Redo {
 		w.Reason = specRedoReason
 	}
