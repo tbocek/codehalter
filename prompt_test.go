@@ -212,7 +212,7 @@ func TestSystemPromptIncludesAgentsFile(t *testing.T) {
 	if !strings.Contains(sp, "## Project instructions (AGENTS.md)") || !strings.Contains(sp, "Always use tabs.") {
 		t.Errorf("system prompt should fold in AGENTS.md:\n%s", sp)
 	}
-	if !strings.Contains(sp, "not a log of your work") || strings.Contains(sp, "over its") {
+	if !strings.Contains(sp, "It is a brief, not a log") || strings.Contains(sp, "over its") {
 		t.Errorf("a short brief must carry the brief rule and no size flag:\n%s", sp)
 	}
 	long := strings.Repeat("- a line of notes about what some round built\n", 400)

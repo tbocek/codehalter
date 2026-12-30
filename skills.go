@@ -14,11 +14,10 @@ import (
 
 // skillSet is sorted so the cached prompt prefix is byte-stable. It keys on what is present
 // in the tree, never on PATH: the model needs SKILL-justfile.md before it installs `just`.
-func skillSet(cwd string, stacks []string) []string {
+// SKILL-gui.md and SKILL-layout.md are not in it: the base skill names them, and read_file
+// serves them when the work needs one.
+func skillSet(cwd string) []string {
 	names := []string{"SKILL-base.md"}
-	if slices.Contains(stacks, "css") {
-		names = append(names, "SKILL-layout.md")
-	}
 	if slices.ContainsFunc([]string{"justfile", "Justfile", ".justfile"}, func(n string) bool { return fileExists(cwd, n) }) {
 		names = append(names, "SKILL-justfile.md")
 	}

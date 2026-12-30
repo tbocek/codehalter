@@ -21,25 +21,25 @@ func (a *agent) discoverSandbox() {
 	}
 
 	a.tools.add(Tool{Def: define("run_command",
-		"Run a shell command: builds, tests, installs, git. Read and search files with `read_file`, change them with `edit_file` and `write_file`, not the shell. Waits up to 30 seconds. Still running then, it goes on as a background job, and its exit code and last output arrive by themselves before your next step; if nothing else is left, call `respond` saying you wait. Over two minutes: `run_background`. Never ends (dev server, watcher): `run_server`. No trailing `&`. Output is capped keeping its START and END, so do not pipe to `head` or `tail`; use `grep` to filter for a match, not to trim length.",
+		"Run a shell command with bash: builds, tests, installs, git. Files are read with `read_file` and changed with `edit_file` and `write_file`, not here. After 30 seconds it goes on as a background job; its exit code and last output arrive by themselves before your next step. Never `sleep` or poll for it: do other work, or call `respond` saying you wait. Known to take over two minutes: `run_background`. Never ends (dev server, watcher): `run_server`. No trailing `&`. Long output keeps its start and end, so no `head` or `tail`.",
 		[]string{"command"}, map[string]any{
-			"wake_after": prop("integer", "Optional, seconds: if it still runs in the background at this age, wake me once with its log tail. Its exit is reported separately."),
-			"command":    prop("string", "Shell command, run under bash -c. Examples: `which <tool>`, `apt-get install -y <pkg> && <tool> --version`, `cargo check 2>&1`."),
+			"command":    prop("string", ""),
+			"wake_after": prop("integer", "Seconds: if it still runs at this age, wake me once with the end of its log."),
 		}), Execute: runCmdExecute})
 
 	a.tools.add(Tool{Def: define("run_background",
-		"Start a command that ENDS on its own but takes over two minutes (a full test suite, a long build) and return at once. When it exits, its exit code, log path and last output arrive by themselves before your next step. Meanwhile do other work, or call `respond` saying you wait. Never poll or `sleep` for it; for a look before it exits, give `wake_after`. A job with almost no CPU and no output for 5 minutes is stopped as stuck. Returns the pid and a log path. Stop it early with `run_command: kill -TERM -<pid>; sleep 3; kill -KILL -<pid> 2>/dev/null; true`. No trailing `&`.",
+		"Like `run_command`, for a command known to take over two minutes (a full test suite, a long build): returns at once with its pid and log path. One with almost no CPU and no output for 5 minutes is stopped as stuck.",
 		[]string{"command"}, map[string]any{
-			"wake_after": prop("integer", "Optional, seconds: wake me once at this age with the log tail if it still runs (a mid-way look). The exit is reported separately."),
-			"command":    prop("string", "Shell command, run under bash -c, no trailing `&`. Examples: `cd rust && just test > /tmp/test.log 2>&1`, `cargo build --release`."),
+			"command":    prop("string", ""),
+			"wake_after": prop("integer", "As in `run_command`."),
 		}), Execute: runBackgroundExecute})
 
 	a.tools.add(Tool{Def: define("run_server",
-		"Start a process that never ends on its own: a dev server (`npm run dev`), a watcher, a daemon, a fake service a manual check talks to. It runs until `{\"stop\": <its job id>}` or the session ends. With `port`, the call returns once that port accepts connections (up to 60 s). No trailing `&`.",
+		"Start a process that never ends on its own: a dev server, a watcher, a fake service for a check. It runs until `{\"stop\": <job id>}` or the end of the session. No trailing `&`.",
 		nil, map[string]any{
-			"command": prop("string", "Shell command, run under bash -c, no trailing `&`. Examples: `python3 -m http.server 8765`, `npm run dev`."),
-			"port":    prop("integer", "Optional: the TCP port it listens on; the call waits until it accepts connections."),
-			"stop":    prop("integer", "Instead of command: the job id of a server you started, to stop it."),
+			"command": prop("string", "Such as `npm run dev`."),
+			"port":    prop("integer", "The port it listens on: returns once it accepts connections, up to 60 s."),
+			"stop":    prop("integer", "Instead of command: the job id to stop."),
 		}), Execute: runServerExecute})
 }
 
@@ -211,14 +211,10 @@ func runCmdExecute(ctx context.Context, a *agent, sid string, rawArgs string) (s
 	case <-time.After(cmdHandoverWait):
 	}
 
-	wake := a.handOver(job)
 	waited := humanDuration(cmdHandoverWait.Milliseconds())
+	notice := a.jobNotice(job, "still running after "+waited+", now")
 	a.retitleToolCall(ctx, sid, job.tcId, fmt.Sprintf("Run: %s (still running after %s, continues as job %d)", job.cmdStr, waited, job.id), "in_progress")
-	return hint() + "\n" + fmt.Sprintf("still running after %s: it continues as background job %d (pid %d), nothing was killed. "+
-		"When it exits, codehalter hands you its exit code and last output by itself, before your next step.%s "+
-		"Do other work meanwhile if there is any; if not, call `respond` saying you are waiting for job %d: that parks the turn, it does not end it, and you continue here the moment the job reports. "+
-		"Never sleep or poll for it. Read its output any time with `run_command: cat %s`; %s. Output so far:\n\n%s",
-		waited, job.id, job.pid, wake, job.id, job.logPath, stopHint(job.pid), outputSoFar(job, bgLogTailCap, true)), false
+	return hint() + "\n" + notice, false
 }
 
 // toolHints returns (note for the model, chat line for the user). There are

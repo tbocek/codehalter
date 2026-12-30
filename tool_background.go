@@ -568,14 +568,19 @@ func runBackgroundExecute(ctx context.Context, a *agent, sid string, rawArgs str
 	case <-time.After(bgJobGrace):
 	}
 
-	wake := a.handOver(job)
-	stop := stopHint(job.pid)
-	idle := fmt.Sprintf("call `respond` saying you are waiting for job %d: that parks this step, it does not end it, and you continue here the moment the job reports. "+
-		"A job whose processes neither use CPU nor write output for %s is stuck and gets stopped; a server or a watcher, which never ends on its own, belongs in `run_server`", job.id, humanDuration(bgStuckAfter.Milliseconds()))
-	result := fmt.Sprintf("background job %d running (pid %d). It keeps running across tool calls and across turns. When it exits, codehalter reports the exit code and the last output by itself, so do NOT poll or sleep waiting for it: carry on with other work, or if there is none, %s.%s Read its output any time with `run_command: cat %s` (or tail/grep it); %s. Output so far:\n\n%s",
-		job.id, job.pid, idle, wake, job.logPath, stop, outputSoFar(job, bgLogTailCap, true))
+	result := a.jobNotice(job, "running as")
 	a.retitleToolCall(ctx, sid, job.tcId, fmt.Sprintf("Background: %s (pid %d)", job.cmdStr, job.pid), "completed")
 	return result, false
+}
+
+// jobNotice hands a running job over to the background and tells the model. It stays in the
+// conversation, so it says only what the model needs to go on.
+func (a *agent) jobNotice(job *backgroundJob, state string) string {
+	wake := a.handOver(job)
+	return fmt.Sprintf("%s background job %d (pid %d, log %s). Its exit code and last output arrive by themselves. "+
+		"Do other work, or if there is none call `respond` saying you wait for job %d: that only parks the step, it goes on when the job reports. Never sleep or poll.%s "+
+		"If it has to end early, %s. Output so far:\n\n%s",
+		state, job.id, job.pid, job.logPath, job.id, wake, stopHint(job.pid), outputSoFar(job, bgLogTailCap, true))
 }
 
 // exitedAtStart reports a job that ended before run_background or run_server returned.

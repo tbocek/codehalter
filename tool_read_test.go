@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -87,5 +88,35 @@ func TestReadFileLargeDirectory(t *testing.T) {
 	got := callTool(t, a, s.ID, "read_file", `{"path":"many"}`).Output
 	if want := "many is a directory with 301 files in all; its first level:\ntop.txt (5 bytes)\nd/ (300 files)"; got != want {
 		t.Errorf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+// A skill the base skill only names is read on demand, though no project holds the file.
+func TestReadServesShippedSkill(t *testing.T) {
+	a, s := newTestAgent(t)
+	read := func(path string) (string, bool) {
+		return readTool.Execute(t.Context(), a, s.ID, `{"path": "`+path+`"}`)
+	}
+	named := regexp.MustCompile("SKILL-[a-z]+\\.md")
+	entries, err := resMD.ReadDir("res")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		data, _ := resMD.ReadFile("res/" + e.Name())
+		for _, name := range named.FindAllString(string(data), -1) {
+			if out, failed := read(name); failed || out != skillBody(s.Cwd, name) || out == "" {
+				t.Errorf("%s names %s, but read_file answers: %s", e.Name(), name, truncate(out, 200))
+			}
+		}
+	}
+	if out, failed := read("SKILL-nothing.md"); !failed {
+		t.Errorf("a skill that does not exist was served: %s", out)
+	}
+	if err := os.WriteFile(filepath.Join(s.Cwd, sessionDir, "SKILL-gui.md"), []byte("our own\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, _ := read("SKILL-gui.md"); out != "our own\n" {
+		t.Errorf("the project's override was not served: %s", truncate(out, 200))
 	}
 }

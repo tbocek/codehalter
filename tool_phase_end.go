@@ -11,6 +11,8 @@ import (
 
 const submitPlanToolName = "submit_plan"
 
+// submitPlanTool keeps its long descriptions: with a line each, the completion check wrote half
+// as many tokens again (30 runs each).
 var submitPlanTool = Tool{Def: define(submitPlanToolName,
 	"Submit the finished plan and end planning. Call it exactly once, when you have gathered everything and decided how to proceed. A pure lookup you can already answer: the COMPLETE answer in `answer`, no subtasks (your reasoning is never shown, and text beside a tool call is often dropped). No planning tools run after it.",
 	[]string{}, map[string]any{
@@ -66,10 +68,10 @@ var submitPlanTool = Tool{Def: define(submitPlanToolName,
 const respondToolName = "respond"
 
 var respondTool = Tool{Def: define(respondToolName,
-	"Your final user-facing message; ends the turn. Call it exactly once, when the task is done: everything you would write as a reply goes in `message`. No tools run after it.",
+	"Your final message to the user; ends the turn. Call it once, when the task is done, with the whole reply in `message`.",
 	[]string{"message"}, map[string]any{
-		"message": prop("string", "The full user-facing message, what you would write as your final reply."),
-		"failed":  prop("boolean", "True only when THIS task is not done: its change could not be made to work, or it is impossible. Codehalter then plans again. A test that was already failing, or is not about this task, is no reason."),
+		"message": prop("string", ""),
+		"failed":  prop("boolean", "True only when THIS task could not be done; codehalter then plans again. Not for a test that failed before or is about something else."),
 	}), Execute: func(ctx context.Context, a *agent, sid string, rawArgs string) (string, bool) {
 	var args struct {
 		Message string `json:"message"`

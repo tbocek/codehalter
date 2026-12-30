@@ -32,7 +32,7 @@ func TestCheckEnvInjectsMidSessionSkillNotPrompt(t *testing.T) {
 	}
 	const frozen = "EXISTING PROMPT: do not mutate"
 	s.SystemPrompt = frozen
-	s.promptSkills = skillSet(s.Cwd, nil)
+	s.promptSkills = skillSet(s.Cwd)
 
 	body := "# Zzz skill\n\nuse the zzz tool wisely\n"
 	if err := os.WriteFile(filepath.Join(cfgDir, "SKILL-zzz.md"), []byte(body), 0o644); err != nil {

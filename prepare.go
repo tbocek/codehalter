@@ -463,7 +463,7 @@ func (a *agent) checkEnv(sess *Session, sid string) []fixProblem {
 	// The system prompt leads every request, so changing it mid-session busts the prefix cache.
 	// A skill that becomes applicable later is appended as a user message and enters the prompt
 	// at the next compaction; promptSkills tracks what the prompt already holds.
-	skills := skillSet(sess.Cwd, stacks)
+	skills := skillSet(sess.Cwd)
 	if sess.promptSkills == nil {
 		sess.promptSkills = skills
 	}
@@ -650,7 +650,7 @@ func (a *agent) notifyCapabilities(ctx context.Context, sess *Session, sid strin
 		b.WriteString("Empty project: I'll ask about language and runner on your first message.\n\n")
 	}
 
-	if files := skillSet(sess.Cwd, sess.knownStacks); len(files) > 0 {
+	if files := skillSet(sess.Cwd); len(files) > 0 {
 		names := make([]string, len(files))
 		for i, n := range files {
 			names[i] = strings.TrimSuffix(strings.TrimPrefix(n, "SKILL-"), ".md")

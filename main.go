@@ -327,9 +327,6 @@ func (a *agent) initSession(cwd string, s *Session, mcpOffer []acpMCPServer) (er
 			return fmt.Errorf("writing the mcp.toml placeholder: %w", err)
 		}
 	}
-	// systemPrompt below picks skills from knownStacks before checkEnv has run.
-	s.knownStacks = detectStacks(cwd)
-
 	// Always rebuild: a loaded session may carry one from another host, and a fix
 	// card must not send an LLM call with it.
 	if sp, err := a.systemPrompt(s.ID); err != nil {

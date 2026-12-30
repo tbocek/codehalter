@@ -10,7 +10,7 @@ import (
 
 func TestSkillSetNeedsNothingOnDisk(t *testing.T) {
 	cwd := t.TempDir()
-	names := skillSet(cwd, nil)
+	names := skillSet(cwd)
 	if !slices.Contains(names, "SKILL-base.md") {
 		t.Fatalf("skillSet on a bare dir = %v, want the base skill in it", names)
 	}
@@ -26,20 +26,14 @@ func TestSkillSetNeedsNothingOnDisk(t *testing.T) {
 // Applicability is read off the tree and the container, not off what is installed.
 func TestSkillSetApplicability(t *testing.T) {
 	cwd := t.TempDir()
-	if slices.Contains(skillSet(cwd, nil), "SKILL-justfile.md") {
+	if slices.Contains(skillSet(cwd), "SKILL-justfile.md") {
 		t.Error("the justfile skill applied to a project with no justfile")
 	}
 	if err := os.WriteFile(filepath.Join(cwd, "justfile"), []byte("test:\n\ttrue\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(skillSet(cwd, nil), "SKILL-justfile.md") {
+	if !slices.Contains(skillSet(cwd), "SKILL-justfile.md") {
 		t.Error("a justfile in the tree did not pull in its skill")
-	}
-	if slices.Contains(skillSet(cwd, nil), "SKILL-layout.md") {
-		t.Error("the layout skill applied to a project with no stylesheets")
-	}
-	if !slices.Contains(skillSet(cwd, []string{"css"}), "SKILL-layout.md") {
-		t.Error("the css stack did not pull in the layout skill")
 	}
 }
 
@@ -62,7 +56,7 @@ func TestSkillOverrideAndOwnSkills(t *testing.T) {
 	if got := skillBody(cwd, "SKILL-base.md"); got != "my own base\n" {
 		t.Errorf("the override did not win: %q", truncate(got, 80))
 	}
-	if n := len(skillSet(cwd, nil)); n != len(skillSet(t.TempDir(), nil)) {
+	if n := len(skillSet(cwd)); n != len(skillSet(t.TempDir())) {
 		t.Error("an override changed the size of the set; it replaces, it does not add")
 	}
 	if err := os.Remove(override); err != nil {
@@ -75,7 +69,7 @@ func TestSkillOverrideAndOwnSkills(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "SKILL-house-rules.md"), []byte("# ours\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	names := skillSet(cwd, nil)
+	names := skillSet(cwd)
 	if !slices.Contains(names, "SKILL-house-rules.md") {
 		t.Fatalf("a project's own skill was not picked up: %v", names)
 	}
@@ -163,7 +157,7 @@ func TestLoadSkillsDeterministic(t *testing.T) {
 		}
 	}
 
-	names := skillSet(cwd, nil)
+	names := skillSet(cwd)
 	first := loadSkills(cwd, names)
 	for i := range 5 {
 		if got := loadSkills(cwd, names); got != first {

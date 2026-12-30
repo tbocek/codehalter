@@ -284,9 +284,9 @@ var browserPortCounter atomic.Int32
 
 var webTools = []Tool{
 	{Def: define("web_search",
-		"Search the web with DuckDuckGo: up to 10 results (title, URL, snippet) to triage; page content is NOT fetched. Snippets are not enough for a factual answer: follow up with web_read on 1 to 3 of the most promising URLs. Skip that only when every result is off-topic, and then search again with a better query.",
+		fmt.Sprintf("Search the web: up to %d results with title, URL and snippet. A snippet does not settle a fact: open 1 to 3 of the best with `web_read`. All off-topic: search again with better words.", maxWebSearchResults),
 		[]string{"query"}, map[string]any{
-			"query": prop("string", "Keywords, not a sentence: specific terms, exact error messages, versions, API names. Quote exact phrases."),
+			"query": prop("string", "Keywords, not a sentence; exact phrases in quotes."),
 		}), Execute: func(ctx context.Context, a *agent, sid string, rawArgs string) (string, bool) {
 		args := parseArgs(rawArgs)
 		query := args.str("query")
@@ -349,11 +349,11 @@ var webTools = []Tool{
 	// Deliberately no "answer my question" mode: the model reads the text
 	// itself, without the extra round trip.
 	{Def: define("web_read",
-		fmt.Sprintf("Open a URL in Firefox and return the page's extracted text, truncated at %d characters. The full body is cached for this session, so `offset`/`limit` read a deeper region without re-fetching. Read it yourself: quote exact versions, names, commands and URLs from it.", maxRawPageChars),
+		fmt.Sprintf("Open a URL and return the page's text, at most %d characters. Quote versions, names, commands and URLs exactly from it.", maxRawPageChars),
 		[]string{"url"}, map[string]any{
-			"url":    prop("string", "The URL to read"),
-			"offset": prop("integer", "Character offset into the page body to start at. Pair with limit to view a specific range of a page already cached from an earlier call (no HTTP re-fetch). Omit (or 0) on the first call."),
-			"limit":  prop("integer", fmt.Sprintf("Max characters to return starting at offset (hard cap %d). Use after a truncated read to view a deeper region of the cached body. Omit on the first call.", maxWebRangeChars)),
+			"url":    prop("string", ""),
+			"offset": prop("integer", "Go on in a page already read, from this character."),
+			"limit":  prop("integer", fmt.Sprintf("With offset: how many characters, max %d.", maxWebRangeChars)),
 		}), Execute: webReadExecute},
 }
 

@@ -1658,7 +1658,7 @@ func (a *agent) specRoundPrompt(sid string, cfg *specConfig, idx *specIndex, w s
 	if lintCmd != "" {
 		lint = fmt.Sprintf("`%s`, run from `%s/`", lintCmd, cfg.OutDir)
 		if w.LintMissing != "" {
-			lint += fmt.Sprintf(". It does not run in this container yet (%s): install it first, the way SKILL-base.md installs tools, and persist the install in `.devcontainer/Dockerfile`", w.LintMissing)
+			lint += fmt.Sprintf(". It does not run in this container yet (%s): install it first, and persist the install in `.devcontainer/Dockerfile`", w.LintMissing)
 		}
 	}
 	maxLines := strconv.Itoa(cfg.maxFileLines())

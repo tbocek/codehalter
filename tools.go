@@ -122,8 +122,23 @@ func define(name, description string, required []string, props map[string]any) m
 		"name": name, "description": description, "parameters": params}}
 }
 
+// prop is one parameter; one its tool's description already explains has no text of its own.
 func prop(typ, description string) map[string]any {
-	return map[string]any{"type": typ, "description": description}
+	p := map[string]any{"type": typ}
+	if description != "" {
+		p["description"] = description
+	}
+	return p
+}
+
+func listProp(items map[string]any, description string) map[string]any {
+	p := prop("array", description)
+	p["items"] = items
+	return p
+}
+
+func objectProp(required []string, props map[string]any) map[string]any {
+	return map[string]any{"type": "object", "required": required, "properties": props}
 }
 
 func toolName(t Tool) string {

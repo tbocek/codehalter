@@ -48,21 +48,13 @@ var (
 
 var screenshotTool = Tool{
 	Def: define("screenshot",
-		"Render a local HTML/SVG/image file with headless Firefox and look at the result. "+
-			"Use it to CHECK a rendering you changed (CSS, template, generated page) instead of asking the user whether it looks right. "+
-			"Point `path` at the BUILT file the user sees, not the source template it was generated from. "+
-			"`selector` puts one element at the top of the shot: that is how you inspect a block of a long page without pushing a huge image into the prompt. "+
-			"A screenshot tells you WHETHER something is off, not by how much: for a distance, measure it as a number instead.",
+		"Render a local HTML, SVG or image file with headless Firefox and look at it. Check each rendering you changed (CSS, template, page) this way instead of asking the user. It shows WHETHER something is off; measure a distance as a number.",
 		[]string{"path"}, map[string]any{
-			"path": prop("string", "Project-relative path of the file to render, e.g. `out/index.html`. Must be inside the project; there is no URL mode."),
-			"region": map[string]any{
-				"type":        "array",
-				"items":       map[string]any{"type": "integer"},
-				"description": "Only for a picture file (.png, .jpg): [x, y, width, height] in the picture's own pixels, returned enlarged, for a close look at one part of a screen: {\"path\": \"shots/06-lane.png\", \"region\": [0, 560, 1500, 260]}. The reply for a whole picture states its size in pixels. Use this instead of cropping with a script.",
-			},
-			"selector": prop("string", "Optional CSS selector. Its first match is scrolled to the top of the shot, and the reply says whether it matched and where it sits."),
-			"width":    prop("integer", fmt.Sprintf("Viewport width in px. Default %d, max %d.", screenshotDefaultWidth, screenshotMaxWidth)),
-			"height":   prop("integer", fmt.Sprintf("Viewport height in px. Default %d, max %d. A taller shot captures more of the page and costs more; prefer `selector`.", screenshotDefaultHeight, screenshotMaxHeight)),
+			"path":     prop("string", "The BUILT file the user sees, inside the project, no URL."),
+			"selector": prop("string", "CSS selector: its first match is put at the top. Use it for one part of a long page."),
+			"region":   listProp(prop("integer", ""), "Only for a picture file: [x, y, width, height] in its own pixels, returned enlarged."),
+			"width":    prop("integer", fmt.Sprintf("Viewport in px, default %d, max %d.", screenshotDefaultWidth, screenshotMaxWidth)),
+			"height":   prop("integer", fmt.Sprintf("Default %d, max %d.", screenshotDefaultHeight, screenshotMaxHeight)),
 		}),
 	// Only a fallback: real success goes through dispatchScreenshot.
 	Execute: screenshotExecuteFallback,

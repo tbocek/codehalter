@@ -11,9 +11,9 @@ import (
 
 var viewImageTool = Tool{
 	Def: define("view_image",
-		"Fetch an image attached earlier back into view, by the `id` (img_<hex>) from an `[Image img_…]` reference. Such references stand in the Summary after a compaction, or in history where the image bytes could not be read. Call it only to look again: every fetch puts the whole image back into the prompt.",
+		"Look again at an image attached earlier, by the id in an `[Image img_…]` reference. Each call puts the whole image back into the prompt.",
 		[]string{"id"}, map[string]any{
-			"id": prop("string", "The image id from a view_image reference, e.g. `img_a1b2c3d4e5f60718`."),
+			"id": prop("string", "Such as `img_a1b2c3d4e5f60718`."),
 		}),
 	// Only a fallback: real success goes through dispatchViewImage.
 	Execute: viewImageExecuteFallback,

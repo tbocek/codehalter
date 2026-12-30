@@ -199,10 +199,10 @@ func walkFiles(root string, visit func(path, rel string, d os.DirEntry) bool) (u
 
 var fileTools = []Tool{
 	{Def: define("write_file",
-		"Create a NEW file, or fully regenerate a small generated one. Not for changing a file you read: rewriting a large file from memory loses content; use edit_file.",
+		"Create a NEW file, or regenerate a small generated one. A file you only change: `edit_file`.",
 		[]string{"path", "content"}, map[string]any{
-			"path":    prop("string", "Absolute or project-relative. `workspaces/foo` (no leading slash) is also tried as `/workspaces/foo`."),
-			"content": prop("string", "The whole file content; it replaces the file."),
+			"path":    prop("string", ""),
+			"content": prop("string", "The whole file."),
 		}), Execute: func(ctx context.Context, a *agent, sid string, rawArgs string) (string, bool) {
 		args := parseArgs(rawArgs)
 		if args.wrongType("content") {
@@ -237,27 +237,22 @@ var fileTools = []Tool{
 	}},
 
 	{Def: define("edit_file",
-		"Change an EXISTING file. Use it over write_file and over a script through run_command: it is checked and shown as a diff. One form per call:\n(1) An exact change: {\"path\": \"src/cut.rs\", \"old_text\": \"let zoom = 1.0;\", \"new_text\": \"let zoom = params::ZOOM;\"}. old_text must be unique; copy it from a fresh read.\n(2) A whole block: {\"path\": \"src/ui/window.rs\", \"start\": \"fn wire_zoom(\", \"end\": \"}\", \"new_text\": \"...\"}. Replaces the start line through the end line; an `end` of only a closing bracket means the block's own closing line.\n(3) Several changes to one file: {\"path\": \"src/ui/window.rs\", \"edits\": [{\"old_text\": \"...\", \"new_text\": \"...\"}, {\"start\": \"fn wire_zoom(\", \"end\": \"}\", \"new_text\": \"...\"}]}, in order, all or none.\nAn error comes back as a message: fix and retry.",
+		`Change an EXISTING file, always with this and not with a script. One form per call:
+(1) {"path": "src/cut.rs", "old_text": "let zoom = 1.0;", "new_text": "let zoom = params::ZOOM;"}: exact text, unique in the file, copied from a fresh read. An empty new_text deletes.
+(2) {"path": "src/ui/window.rs", "start": "fn wire_zoom(", "end": "}", "new_text": "..."}: replaces whole lines, from the one line containing `+"`start` through the next line containing `end`. An `end` of only a closing bracket means the block's own closing line. Without `end`"+`: the start line alone.
+(3) {"path": "src/ui/window.rs", "edits": [{"old_text": "...", "new_text": "..."}, {"start": "fn wire_zoom(", "end": "}", "new_text": "..."}]}: several changes in order, all or none.`,
 		[]string{"path"}, map[string]any{
-			"edits": map[string]any{
-				"type":        "array",
-				"description": "SEVERAL changes to this file in ONE call, instead of the fields below: each {old_text, new_text} or {start, end, new_text}, in order, all or none; an error names the one that failed.",
-				"items": map[string]any{
-					"type":     "object",
-					"required": []string{"new_text"},
-					"properties": map[string]any{
-						"old_text": map[string]any{"type": "string"},
-						"start":    map[string]any{"type": "string"},
-						"end":      map[string]any{"type": "string"},
-						"new_text": map[string]any{"type": "string"},
-					},
-				},
-			},
-			"path":     prop("string", "Absolute or project-relative. `workspaces/foo` (no leading slash) is also tried as `/workspaces/foo`."),
-			"old_text": prop("string", "Form (1): the exact text, byte for byte (whitespace, indentation, newlines) and unique in the file: include enough context to tell it apart."),
-			"start":    prop("string", "Form (2): a fragment of the block's FIRST line, unique in the file (`fn cut_form_column(`)."),
-			"end":      prop("string", "Form (2): a fragment of the block's LAST line; the first line at or after `start` containing it ends the block. Only a closing bracket (`}`) means the block's own closing line, found by its braces. Omit to replace the start line alone."),
-			"new_text": prop("string", "Replacement: for (1) of old_text, for (2) of the whole lines start through end. An empty string deletes."),
+			"path":     prop("string", ""),
+			"old_text": prop("string", ""),
+			"new_text": prop("string", ""),
+			"start":    prop("string", ""),
+			"end":      prop("string", ""),
+			"edits": listProp(objectProp([]string{"new_text"}, map[string]any{
+				"old_text": prop("string", ""),
+				"new_text": prop("string", ""),
+				"start":    prop("string", ""),
+				"end":      prop("string", ""),
+			}), ""),
 		}), Execute: func(ctx context.Context, a *agent, sid string, rawArgs string) (string, bool) {
 		args := parseArgs(rawArgs)
 		if args.wrongType("old_text") || args.wrongType("new_text") {

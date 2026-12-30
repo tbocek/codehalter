@@ -29,7 +29,7 @@ func TestRunBackgroundStaysRunning(t *testing.T) {
 	if failed {
 		t.Fatalf("run_background marked the turn failed: %s", res)
 	}
-	if !strings.Contains(res, "running (pid") {
+	if !strings.Contains(res, "running as background job") {
 		t.Fatalf("expected a running job, got: %s", res)
 	}
 
@@ -153,7 +153,7 @@ func TestBackgroundJobReportsWhenTurnEnds(t *testing.T) {
 
 	h.sess.ctl.held.Lock() // a turn is running
 	res, failed := runBackgroundExecute(context.Background(), h.agent, h.sess.ID, `{"command":"sleep 0.3; echo experiment-done; exit 4"}`)
-	if failed || !strings.Contains(res, "do NOT poll") {
+	if failed || !strings.Contains(res, "Never sleep or poll") {
 		t.Fatalf("launch = (%q, failed=%v), want a running job that tells the model not to poll", res, failed)
 	}
 
@@ -427,7 +427,7 @@ func TestRunBackgroundRefusesASecondCopy(t *testing.T) {
 	}
 
 	first, _ := runBackgroundExecute(context.Background(), h.agent, h.sess.ID, cmd("sleep 5 > suite.log 2>&1; echo \"exit=$?\" >> suite.log"))
-	if !strings.Contains(first, "running (pid") {
+	if !strings.Contains(first, "running as background job") {
 		t.Fatalf("the first job did not start: %s", first)
 	}
 	var job *backgroundJob

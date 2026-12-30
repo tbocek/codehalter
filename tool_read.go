@@ -26,12 +26,16 @@ const (
 // serves is numbered line by line, which would cost 2-3 tokens a line; each part is headed by
 // its range.
 var readTool = Tool{Def: define("read_file",
-	"Read or search project files, one form per call:\n(1) To find something, search; do not read the whole file for it. {\"path\": \"src\", \"search\": \"wire_zoom(\"}: every match in a file or directory; a definition comes back whole, so no second call is needed.\n(2) {\"path\": \"src/cut.rs\", \"from\": 120, \"to\": 180}: those lines.\n(3) {\"path\": \"src/cut.rs\"}: the whole file, or the outline of a long one.\nText is exact and headed by its line range. A long answer stops at a line end and says where to go on.",
+	`Read or search project files, one form per call:
+(1) {"path": "src", "search": "wire_zoom("}: every match in a file or directory, a definition as a whole. Search to find something, do not read the whole file for it.
+(2) {"path": "src/cut.rs", "from": 120, "to": 180}: those lines.
+(3) {"path": "src/cut.rs"}: the whole file, the outline of a long one, or a directory's list.
+A long answer says where to go on.`,
 	[]string{"path"}, map[string]any{
-		"path":   prop("string", "File, or a directory to list or search (`.` for the project)."),
+		"path":   prop("string", "`.` is the project."),
 		"search": prop("string", "Plain text; a regular expression when the text itself is nowhere."),
-		"from":   map[string]any{"type": "integer"},
-		"to":     map[string]any{"type": "integer"},
+		"from":   prop("integer", ""),
+		"to":     prop("integer", ""),
 	}), Execute: func(ctx context.Context, a *agent, sid string, rawArgs string) (string, bool) {
 	args := parseArgs(rawArgs)
 	search := args.str("search")
@@ -48,6 +52,10 @@ var readTool = Tool{Def: define("read_file",
 	}
 	info, err := os.Stat(path)
 	if err != nil {
+		// The skills that load on demand: SKILL-base.md names them, no project holds them.
+		if name := filepath.Base(given); strings.HasPrefix(name, "SKILL-") && shipped(name) {
+			return skillBody(a.getSession(sid).Cwd, name), false
+		}
 		return "error: " + given + " does not exist. List files with `git ls-files`.", true
 	}
 	title := "Reading: " + given

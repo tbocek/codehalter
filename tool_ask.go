@@ -241,28 +241,15 @@ func (a *agent) askQuestionsForm(ctx context.Context, sid, tcId, intro string, q
 }
 
 var askUserTool = Tool{Def: define("ask_user",
-	"Ask the user. Several things to ask: put them ALL in `questions` in one call, one entry each; the user gets one form with a field per question and answers each on its own. "+
-		"Per question: `options` for a pick-one list, `multiple` to let the user tick several of them, `allow_text` for a text box beside the options; with no options the user gets a text box. "+
-		"A single question may also go in `question`/`options`/`allow_text` directly.",
-	[]string{}, map[string]any{
-		"questions": map[string]any{
-			"type":        "array",
-			"description": "One entry per question, all shown in one form. Use it for two or more questions instead of packing them into one text.",
-			"items": map[string]any{
-				"type":     "object",
-				"required": []string{"question"},
-				"properties": map[string]any{
-					"question":   prop("string", "One question, on its own."),
-					"options":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Answers to pick from. Each string is both the label and the answer you get back."},
-					"multiple":   prop("boolean", "The user may tick several options."),
-					"allow_text": prop("boolean", "A text box beside the options, for an answer they do not cover."),
-				},
-			},
-		},
-		"intro":      prop("string", "With `questions`: one or two sentences shown above them, such as the draft the questions are about."),
-		"question":   prop("string", "A single question, when there is only one."),
-		"options":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "With `question`: answers to offer as buttons. Each string is both the label and the answer you get back. Two options ([\"Yes\", \"No\"]) is a yes/no question."},
-		"allow_text": prop("boolean", "With `question`: let the user type their own answer instead of picking an option."),
+	"Ask the user. All questions go into one call and are shown as one form. `options` makes a pick-one list, `multiple` lets the user tick several, `allow_text` adds a text box. Without options the user gets a text box.",
+	[]string{"questions"}, map[string]any{
+		"intro": prop("string", "One or two sentences shown above the questions."),
+		"questions": listProp(objectProp([]string{"question"}, map[string]any{
+			"question":   prop("string", ""),
+			"options":    listProp(prop("string", ""), "The label is also the answer you get back."),
+			"multiple":   prop("boolean", ""),
+			"allow_text": prop("boolean", ""),
+		}), ""),
 	}), Execute: func(ctx context.Context, a *agent, sid string, rawArgs string) (string, bool) {
 	var args struct {
 		Questions []askQuestion `json:"questions"`

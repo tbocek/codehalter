@@ -33,7 +33,7 @@ codehalter measures again after the round. It counts when:
 - A file over the budget: move whole groups of related functions (one screen, one flow, one widget family) into a new module next to it, and leave the calls in place. One group per step, and the suite passes after each step.
 - A function nothing calls: delete it, and its now unused helpers. If the spec needs it, the item it belongs to calls it in its own round; do not wire it here.
 - A test helper copied into several test files: put one copy in a shared test module (Rust: `tests/common/mod.rs` with `mod common;` in each test file; Go: a `_test.go` helper file in the package; Python: `conftest.py`; JS: a helper module the tests import), and delete the copies.
-- Do not touch what no target names. Do not add features, tests for new behaviour, or comments that retell the code.
+- Do not touch what no target names. No features, no tests for new behaviour.
 - Run the suite once, last, after your final edit, as its own command: `cd {{out_dir}} && {{test_cmd}}`.
 
 {{previous}}

@@ -232,7 +232,7 @@ func TestRunCommandHandsOverAfterWait(t *testing.T) {
 	if failed {
 		t.Fatal("a handover must not fail the turn")
 	}
-	for _, want := range []string{"still running after", "background job 1", "nothing was killed", "started", "parks the turn", "woken after 1m"} {
+	for _, want := range []string{"still running after", "now background job 1", "started", "parks the step", "woken after 1m"} {
 		if !strings.Contains(result, want) {
 			t.Errorf("handover result lacks %q: %q", want, result)
 		}

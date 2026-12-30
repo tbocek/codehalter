@@ -1097,7 +1097,7 @@ func (a *agent) systemPrompt(sid string) (string, error) {
 	}
 
 	var b strings.Builder
-	if skills := loadSkills(sess.Cwd, skillSet(sess.Cwd, sess.knownStacks)); skills != "" {
+	if skills := loadSkills(sess.Cwd, skillSet(sess.Cwd)); skills != "" {
 		b.WriteString(skills)
 	}
 	fmt.Fprintf(&b, "Project directory: %s\n", sess.Cwd)
@@ -1107,7 +1107,7 @@ func (a *agent) systemPrompt(sid string) (string, error) {
 		if len(content) > agentsFileBudget {
 			over = fmt.Sprintf(" %s is %d KB now, over its %d KB budget: the next time you edit it, make it SHORTER, delete what the code, the tests and git already say.", name, len(content)/1024, agentsFileBudget/1024)
 		}
-		fmt.Fprintf(&b, "\n\n## Project instructions (%s)\n\nThis project ships the following instructions for agents working in it. Follow them as authoritative project conventions, unless they conflict with a direct request from the user in this conversation. They are meant to hold across sessions, so when your work makes one of them wrong (the stack, the layout, how the project is built, run or tested), fix that line in %s in the same task: a line left stale here is believed by every session after this one. It is a brief for the next agent, not a log of your work: change the line that became wrong, in as few words as it takes; never record what a task did, which widgets or constants it added, or what you measured (the code, the tests and git hold that). If you add a line, remove or shorten another, but never a rule the user stated; keep it under about 150 lines.%s\n\n%s\n", name, name, over, content)
+		fmt.Fprintf(&b, "\n\n## Project instructions (%s)\n\nThe project's own instructions. Follow them, unless the user asks for something else here. When your work makes a line wrong, correct that line in %s in the same task: every later session believes it. It is a brief, not a log: nothing about what a task did. A new line takes the place of another, but never of a rule the user stated; at most 150 lines.%s\n\n%s\n", name, name, over, content)
 	}
 
 	if name == "" {

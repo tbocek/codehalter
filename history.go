@@ -65,7 +65,7 @@ func (a *agent) foldHistory(ctx context.Context, sess *Session, keepFrom int) bo
 	// Only compaction may change the prefix, so refresh the system prompt here.
 	if sysPrompt, err := a.systemPrompt(sess.ID); err == nil {
 		sess.SystemPrompt = sysPrompt
-		sess.promptSkills = skillSet(sess.Cwd, sess.knownStacks)
+		sess.promptSkills = skillSet(sess.Cwd)
 	}
 	if err := sess.Save(); err != nil {
 		a.say(ctx, sess.ID, fmt.Sprintf("⚠ Compacted in-memory but persisting failed: %s. Archive %s is on disk; the live session file will diverge until the next Save.\n\n", err.Error(), archiveID))
