@@ -463,6 +463,12 @@ The server caches tokens, not messages, and it keeps one prompt state per render
 
 codehalter used to run the executor with reasoning off, and paid for it in machinery: a closed `<think></think>` appended for the model to continue (an extension of the prompt on llama.cpp, but Halogen resumed its cache only from its last checkpoint after one, a median 5,360 tokens re-read per call), a fallback to `enable_thinking = false` where the continuation was refused (a second rendering, re-read at every plan ↔ execute switch), a warning for gateways that appended a message after the closed block and so emptied every reply, and an escalation that moved a stuck step to the thinking sampler. All of that is gone. Every phase reasons and is sent with the same table, so there is one rendering per turn and nothing to switch. The rewind detector stays: it reports any call whose cached count falls short, whatever the cause (a slot the server reclaimed while idle, a settings change mid-turn).
 
+### Thinking goes back to the model
+
+A reply is in the server's cache as the model wrote it, thinking first. codehalter sends it back the same way (`reasoning_content` in the assistant message), so the next call reads only what is new. It used to drop the thinking, and the cache then ended where the reply began: in three 45-minute runs 40% of the calls read 150,000 to 200,000 tokens again, and a model that had thought a design through and then only looked at a file started the design again. A reply that is cut off at `max_tokens` keeps its thinking too, and the model goes on from there.
+
+Kept thinking does not count towards the length at which a long step is cut back to notes. llama.cpp and vLLM accept the field; a server that refuses it is asked again without it and does not get it again until codehalter restarts. A chat template may still leave out the thinking of earlier turns: then the server reads that part again after each new user message, and the log says so (`prefix cache rewound`).
+
 ## How it works
 
 1. Zed spawns `codehalter` as a subprocess and communicates via JSON-RPC 2.0 over stdio.

@@ -233,7 +233,7 @@ func promptSize(msgs []Message, i int) int {
 	size := 0
 	for i--; i >= 0; i-- {
 		m := msgs[i]
-		size += len(m.Content) / 4
+		size += (len(m.Content) + len(m.Thinking)) / 4
 		for _, tu := range m.ToolUses {
 			size += (len(tu.Input) + len(tu.Output)) / 4
 		}
@@ -444,7 +444,7 @@ func (a *agent) contextBefore(sess *Session, to int, pictures bool) []llmMessage
 			toolCalls = append(toolCalls, tc)
 		}
 
-		messages = append(messages, llmMessage{Role: m.Role, Content: content, ToolCalls: toolCalls})
+		messages = append(messages, llmMessage{Role: m.Role, Content: content, ToolCalls: toolCalls, Thinking: m.Thinking})
 		for _, tu := range m.ToolUses {
 			messages = append(messages, llmMessage{
 				Role:       "tool",

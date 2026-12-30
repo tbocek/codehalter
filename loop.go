@@ -1026,7 +1026,7 @@ func (a *agent) newLoopStreams(ctx context.Context, sid string, stream bool) loo
 // a dropped or refused connection and, in plan and execute, the server's
 // context-full refusal (by folding history). It returns the messages too: a
 // corrective turn or a fold rewrites them.
-func (a *agent) callModelRecovering(ctx context.Context, sid string, sess *Session, conn *LLMConnection, messages []llmMessage, tools []map[string]any, phase string, streams loopStreams) (string, []toolCall, []llmMessage, error) {
+func (a *agent) callModelRecovering(ctx context.Context, sid string, sess *Session, conn *LLMConnection, messages []llmMessage, tools []map[string]any, phase string, streams loopStreams) (string, string, []toolCall, []llmMessage, error) {
 	// Each fold step strictly shrinks the context, so recovery terminates.
 	recoverStep := 0
 	recoverKeepFrom := []func(*Session) int{
@@ -1041,37 +1041,45 @@ func (a *agent) callModelRecovering(ctx context.Context, sid string, sess *Sessi
 	var downFor time.Duration
 	for {
 		// Fresh sink per attempt: an aborted attempt's partial arguments must not carry over.
-		text, calls, _, err := a.llmStream(ctx, sid, &callConn, messages, tools, streams.text, streams.think, a.planTableSink(ctx, sid))
+		text, calls, thinking, err := a.llmStream(ctx, sid, &callConn, messages, tools, streams.text, streams.think, a.planTableSink(ctx, sid))
 		streams.flush()
 		if err == nil {
-			return text, calls, messages, nil
+			return text, thinking, calls, messages, nil
 		}
 		var ce *capHitError
 		if errors.As(err, &ce) {
+			if !capDoubled {
+				// What it thought and wrote stays, so the next reply goes on from there. Only an
+				// unfinished tool call is lost.
+				if ce.Text != "" || ce.Thinking != "" {
+					sess.addReply(ce.Text, ce.Thinking)
+					messages = append(messages, llmMessage{Role: "assistant", Content: ce.Text, Thinking: ce.Thinking})
+				}
+				messages = a.addCorrective(sid, messages, fmt.Sprintf(
+					"Your reply was cut off at the %d-token output limit. Your thinking and text up to there are kept above; a tool call that was not finished was NOT applied. Go on from there, do not start again, and act now: make the next tool call. If you are writing a large file, write it in parts: write_file with the first part, then extend it with edit_file.", ce.Cap))
+			}
 			switch {
 			case !capNudged:
 				capNudged = true
-				a.logSession(sid, "RECOVER", "generation hit the max_tokens cap (%d): retrying with a be-concise nudge", ce.Cap)
-				a.say(ctx, sid, "⚠ Reply hit the output-token cap; retrying with a be-concise instruction.\n")
-				messages = a.addCorrective(sid, messages, fmt.Sprintf(
-					"Your previous response was cut off at the %d-token output limit and was DISCARDED: nothing of it was applied. Respond again, keeping the output well under that limit: be concise. If you are writing a large file, write it in parts: write_file with the first part, then extend it with edit_file.", ce.Cap))
+				a.logSession(sid, "RECOVER", "generation hit the max_tokens cap (%d): the model goes on from what it has", ce.Cap)
+				a.say(ctx, sid, "⚠ Reply hit the output-token cap; asked the model to go on from there.\n")
 				continue
 			case !capDoubled:
 				// A file that needs more than the cap cannot be made concise. The cap is
 				// a sampler setting, so the doubled retry keeps the prefix cache.
 				capDoubled = true
 				callConn = *callConn.withBody("max_tokens", 2*ce.Cap)
-				a.logSession(sid, "RECOVER", "still at the cap after the nudge: one retry with max_tokens=%d", 2*ce.Cap)
-				a.say(ctx, sid, fmt.Sprintf("⚠ Still at the cap; retrying once with max_tokens=%d.\n", 2*ce.Cap))
+				a.logSession(sid, "RECOVER", "again at the cap: one more reply with max_tokens=%d", 2*ce.Cap)
+				a.say(ctx, sid, fmt.Sprintf("⚠ Again at the cap; one more reply with max_tokens=%d.\n", 2*ce.Cap))
 				continue
 			}
-			return "", nil, messages, err
+			return "", "", nil, messages, err
 		}
 		if isTransientStreamError(err) {
 			wait := transientStreamBackoff
 			switch refused := strings.Contains(err.Error(), "connection refused"); {
 			case refused && downFor >= serverDownPatience:
-				return "", nil, messages, fmt.Errorf("the LLM server refused connections for %s; start it, then send the message again: %w", humanDuration(downFor.Milliseconds()), err)
+				return "", "", nil, messages, fmt.Errorf("the LLM server refused connections for %s; start it, then send the message again: %w", humanDuration(downFor.Milliseconds()), err)
 			case refused:
 				wait = min(transientStreamBackoff<<refusals, time.Minute)
 				refusals++
@@ -1081,7 +1089,7 @@ func (a *agent) callModelRecovering(ctx context.Context, sid string, sess *Sessi
 					a.say(ctx, sid, fmt.Sprintf("\n⟲ The LLM server refuses connections (restarting?); retrying for up to %s.\n", humanDuration(serverDownPatience.Milliseconds())))
 				}
 			case transientRetries >= maxTransientStreamRetries:
-				return "", nil, messages, fmt.Errorf("lost the connection to the LLM mid-response %d times (the server or router dropped the stream); this is usually transient, try again in a moment", transientRetries+1)
+				return "", "", nil, messages, fmt.Errorf("lost the connection to the LLM mid-response %d times (the server or router dropped the stream); this is usually transient, try again in a moment", transientRetries+1)
 			default:
 				transientRetries++
 				a.logSession(sid, "RECOVER", "stream dropped mid-response (%v): retry %d/%d", err, transientRetries, maxTransientStreamRetries)
@@ -1092,12 +1100,12 @@ func (a *agent) callModelRecovering(ctx context.Context, sid string, sess *Sessi
 			case <-time.After(wait):
 				continue
 			case <-ctx.Done():
-				return "", nil, messages, ctx.Err()
+				return "", "", nil, messages, ctx.Err()
 			}
 		}
 		if !isContextFull(err) || // 400 reject OR n_ctx-ceiling truncation
 			(phase != "plan" && phase != "execute") {
-			return "", nil, messages, err
+			return "", "", nil, messages, err
 		}
 		folded := false
 		for recoverStep < len(recoverKeepFrom) {
@@ -1109,7 +1117,7 @@ func (a *agent) callModelRecovering(ctx context.Context, sid string, sess *Sessi
 			}
 		}
 		if !folded {
-			return "", nil, messages, err
+			return "", "", nil, messages, err
 		}
 		messages = a.buildLLMContext(sess)
 	}
@@ -1252,7 +1260,7 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 		if phase == "execute" && a.checkpointStep(ctx, sess, conn, messages, tools) {
 			messages = a.buildLLMContext(sess)
 		}
-		text, calls, rewritten, err := a.callModelRecovering(ctx, sid, sess, conn, messages, tools, phase, streams)
+		text, thinking, calls, rewritten, err := a.callModelRecovering(ctx, sid, sess, conn, messages, tools, phase, streams)
 		messages = rewritten
 		if err != nil {
 			if ctx.Err() == nil {
@@ -1263,7 +1271,7 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 		allText.WriteString(text)
 
 		// One message per iteration, not a merged turn, so a replay reproduces the wire.
-		sess.AddAssistant(text)
+		sess.addReply(text, thinking)
 		sess.recordLastPromptTokens() // stamp the call's prompt_tokens for keepWindowStart
 		sess.saveOrLog()
 
@@ -1280,7 +1288,7 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 				return finish(nil)
 			}
 			nudged, nudgedEmpty = true, empty
-			messages = append(messages, llmMessage{Role: "assistant", Content: text})
+			messages = append(messages, llmMessage{Role: "assistant", Content: text, Thinking: thinking})
 			messages = a.addCorrective(sid, messages, contractNudge(policy, text))
 			a.say(ctx, sid, "\n⚠ The model replied without the tool call this step needs; asking it once more.\n")
 			continue
@@ -1303,6 +1311,7 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 			Role:      "assistant",
 			Content:   text,
 			ToolCalls: calls,
+			Thinking:  thinking,
 		})
 
 		// The rest of the batch still runs, so its results land in history.

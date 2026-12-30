@@ -27,6 +27,8 @@ type Message struct {
 	Images    []ImageData `toml:"images,omitempty"`
 	ToolUses  []ToolUse   `toml:"tool_uses,omitempty"`
 	StartedAt time.Time   `toml:"started_at,omitempty"`
+	// Thinking is what the model reasoned before this assistant message, replayed verbatim.
+	Thinking string `toml:"thinking,omitempty"`
 	// PromptTokens is the context size at the call that produced this assistant
 	// message (keepWindowStart sizes by it); 0 when unknown.
 	PromptTokens int `toml:"prompt_tokens,omitempty"`
@@ -476,10 +478,12 @@ func (s *Session) foldSpan(from, to int, note string) bool {
 	return true
 }
 
-func (s *Session) AddAssistant(text string) {
+func (s *Session) AddAssistant(text string) { s.addReply(text, "") }
+
+func (s *Session) addReply(text, thinking string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.Messages = append(s.Messages, Message{Role: "assistant", Content: text, StartedAt: time.Now()})
+	s.Messages = append(s.Messages, Message{Role: "assistant", Content: text, Thinking: thinking, StartedAt: time.Now()})
 }
 
 func (s *Session) AppendToolUse(tu ToolUse) {
@@ -726,14 +730,16 @@ func (s *Session) stepSpan() (from, calls, first, last int) {
 	if from < 0 {
 		return -1, 0, 0, 0
 	}
+	thought := 0
 	for _, m := range s.Messages[from:] {
 		calls += len(m.ToolUses)
 		if m.Role == "assistant" && m.PromptTokens > 0 {
 			if first == 0 {
 				first = m.PromptTokens
 			}
-			last = m.PromptTokens
+			last = m.PromptTokens - thought
 		}
+		thought += len(m.Thinking) / 4
 	}
 	return from, calls, first, last
 }

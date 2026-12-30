@@ -48,6 +48,9 @@ type llmMessage struct {
 	Content    any        `json:"content"`
 	ToolCalls  []toolCall `json:"tool_calls,omitempty"`
 	ToolCallID string     `json:"tool_call_id,omitempty"`
+	// Thinking goes back as the model wrote it. The server holds it in its cache, so without it
+	// the cache ends where the reply began, and the model works out again what it had worked out.
+	Thinking string `json:"reasoning_content,omitempty"`
 }
 
 type toolCall struct {
@@ -154,11 +157,12 @@ func isContextFull(err error) bool {
 	return errors.Is(err, errContextCeiling)
 }
 
-// The partial output is unusable (truncated tool-call JSON cannot be resumed);
-// the tool loop retries once with a nudge that names Cap, then once on 2*Cap.
+// A truncated tool call cannot be resumed, but the text and the thinking before it can: the
+// tool loop sends both back with a nudge that names Cap, then once more on 2*Cap.
 type capHitError struct {
-	Cap int
-	msg string
+	Cap            int
+	Text, Thinking string
+	msg            string
 }
 
 func (e *capHitError) Error() string { return e.msg }
@@ -475,7 +479,7 @@ func (a *agent) streamOutcomeError(conn *LLMConnection, reqBody map[string]any, 
 			return fmt.Errorf("generation hit the context ceiling (prompt=%d gen=%d, n_ctx=%d): %w",
 				r.promptTokens, r.completionTokens, mst, errContextCeiling)
 		}
-		return &capHitError{Cap: reqMax, msg: fmt.Sprintf("LLM hit max_tokens cap (model=%s): response truncated (%d B content, %d B reasoning, %d tool calls). Likely the model is looping or its reasoning used the whole budget; raise max_tokens in params if the reply was cut mid-work",
+		return &capHitError{Cap: reqMax, Text: r.text.String(), Thinking: r.reasoning.String(), msg: fmt.Sprintf("LLM hit max_tokens cap (model=%s): response truncated (%d B content, %d B reasoning, %d tool calls). Likely the model is looping or its reasoning used the whole budget; raise max_tokens in params if the reply was cut mid-work",
 			conn.Model, r.text.Len(), r.reasoning.Len(), len(r.calls))}
 	default:
 		return nil
@@ -595,8 +599,26 @@ func (a *agent) llmHTTPErrorFrom(sid, connLabel string, resp *http.Response) err
 	return &llmHTTPError{Status: resp.StatusCode, Body: msg, Type: apiErr.Error.Type, URL: resp.Request.URL.String()}
 }
 
-// think gets reasoning apart from on; onArgs gets tool-call argument deltas.
+// think gets reasoning apart from on; onArgs gets tool-call argument deltas. A server that
+// refuses the thinking sent back is asked again without it, and from then on never gets it.
 func (a *agent) llmStream(ctx context.Context, sid string, conn *LLMConnection, messages []llmMessage, tools []map[string]any, on, think func(string), onArgs func(idx int, name, delta string)) (string, []toolCall, string, error) {
+	if !a.thinkingRefused.Load() {
+		text, calls, reasoning, err := a.llmStreamOnce(ctx, sid, conn, messages, tools, on, think, onArgs)
+		var he *llmHTTPError
+		if !errors.As(err, &he) || !strings.Contains(he.Body, "reasoning_content") || !slices.ContainsFunc(messages, func(m llmMessage) bool { return m.Thinking != "" }) {
+			return text, calls, reasoning, err
+		}
+		a.thinkingRefused.Store(true)
+		slog.Warn("the server refuses reasoning_content in a message: thinking is not sent back", "sid", sid, "server", conn.Server, "model", conn.Model)
+	}
+	messages = slices.Clone(messages)
+	for i := range messages {
+		messages[i].Thinking = ""
+	}
+	return a.llmStreamOnce(ctx, sid, conn, messages, tools, on, think, onArgs)
+}
+
+func (a *agent) llmStreamOnce(ctx context.Context, sid string, conn *LLMConnection, messages []llmMessage, tools []map[string]any, on, think func(string), onArgs func(idx int, name, delta string)) (string, []toolCall, string, error) {
 	reqBody := buildChatRequest(conn, messages, tools)
 	body, err := json.Marshal(reqBody)
 	if err != nil {
