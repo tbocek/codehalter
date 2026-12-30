@@ -67,6 +67,13 @@ func TestWebReadFromCache(t *testing.T) {
 	}
 }
 
+func TestFirefoxPathThatIsMissing(t *testing.T) {
+	t.Setenv("FIREFOX_PATH", "/nonexistent/firefox")
+	if p, err := findFirefox(); err == nil || !strings.Contains(err.Error(), "FIREFOX_PATH") {
+		t.Errorf("findFirefox = %q, %v; want an error that names FIREFOX_PATH", p, err)
+	}
+}
+
 // Neither Firefox of codehalter's leaves a file in the user's home.
 func TestFirefoxLeavesTheHomeAlone(t *testing.T) {
 	if _, err := findFirefox(); err != nil {

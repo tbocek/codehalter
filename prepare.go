@@ -631,9 +631,9 @@ func (a *agent) notifyCapabilities(ctx context.Context, sess *Session, sid strin
 		b.WriteString("🟡 Container: none (running on host: file edits and tasks hit your real filesystem)\n\n")
 	}
 	if _, err := findFirefox(); err == nil {
-		b.WriteString("✅ Firefox: found (web_search/web_read enabled)\n\n")
+		b.WriteString("✅ Firefox: found (web_search, web_read, screenshot)\n\n")
 	} else {
-		b.WriteString("🟡 Firefox: not found, web_search/web_read disabled. Install firefox or set FIREFOX_PATH.\n\n")
+		fmt.Fprintf(&b, "🟡 Firefox: not found, so web_search, web_read and screenshot fail: %v\n\n", err)
 	}
 	// Only reachable inside a container (ensureDevcontainer), where run_command is always registered.
 	if canConfine() {

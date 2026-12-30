@@ -259,7 +259,12 @@ func (b *Browser) waitReady(ctx context.Context) error {
 
 func findFirefox() (string, error) {
 	if p := os.Getenv("FIREFOX_PATH"); p != "" {
-		return p, nil
+		// LookPath also takes a bare name, and refuses what is missing or not executable.
+		found, err := exec.LookPath(p)
+		if err != nil {
+			return "", fmt.Errorf("FIREFOX_PATH: %w", err)
+		}
+		return found, nil
 	}
 	for _, name := range []string{"firefox", "firefox-esr", "firefox-bin"} {
 		if p, err := exec.LookPath(name); err == nil {
