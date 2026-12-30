@@ -1185,13 +1185,14 @@ func TestSpecFlakyTestSeenAgainStaysNoted(t *testing.T) {
 			t.Fatalf("done=%v err=%v reason=%q", done, err, r.reasons["F0.1"])
 		}
 	}
-	for _, body := range []string{"let _ = 1;", "let _ = 2;"} {
+	// Of different length: git takes a file of the same size, written within one clock tick, for unchanged.
+	for _, body := range []string{"let _ = 1;", "let _ = 22;"} {
 		if round(body); !strings.Contains(cfg.Flaky, "not settled") {
 			t.Errorf("after %q: flaky = %q, want the failure noted", body, cfg.Flaky)
 		}
 	}
 	cfg.TestCmd = "true"
-	if round("let _ = 3;"); cfg.Flaky != "" {
+	if round("let _ = 333;"); cfg.Flaky != "" {
 		t.Errorf("flaky = %q after the round that fixed it", cfg.Flaky)
 	}
 }
