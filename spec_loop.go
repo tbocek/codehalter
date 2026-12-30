@@ -265,7 +265,7 @@ func specDecide(cfg *specConfig, item string, r specRoundResult, prev string) (d
 	}
 	if len(r.Unreachable) > 0 {
 		add("unreachable", "the program does not call these functions the round added: "+strings.Join(r.Unreachable, "; ")+
-			". Call each from the path the spec describes (a UI handler, main, the flow that owns it) or delete it; a helper that exists only for tests says so in its name (`rows_for_test`)")
+			". Call each from the path the spec describes (a UI handler, main, the flow that owns it; for a library with no program, a small command-line one) or delete it; a helper that exists only for tests says so in its name (`rows_for_test`)")
 	}
 	if len(r.StandIns) > 0 {
 		add("standin", "the program stands in for the work instead of doing it: "+strings.Join(r.StandIns, "; ")+

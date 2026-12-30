@@ -304,3 +304,18 @@ func TestSpecRoundChangesSeesMovedLines(t *testing.T) {
 		t.Errorf("findings = %v, want only the new line's", findings)
 	}
 }
+
+// A test names its item wherever it lies: beside the code at the top of the output directory, as Go
+// tests do, or in a folder; not in a build or hidden folder.
+func TestSpecNamedInLooksAtTheTopFolder(t *testing.T) {
+	dir := t.TempDir()
+	const src = "package calc\n\nimport \"testing\"\n\nfunc TestF0_1_median(t *testing.T) {}\n"
+	files := map[string]string{}
+	for path, want := range map[string]bool{"calc_test.go": true, "stats/calc_test.go": true, "target/calc_test.go": false, ".cache/calc_test.go": false} {
+		files[path] = src
+		writeTree(t, dir, files)
+		if got := specNamedIn(dir, "F0.1", []string{path}); (got == path) != want {
+			t.Errorf("%s: %q, want found %v", path, got, want)
+		}
+	}
+}

@@ -12,7 +12,7 @@ The spec under `{{spec_dir}}/` is READ-ONLY. Read only its README or index and t
 
 ## Do
 
-1. Create the project skeleton in `{{out_dir}}/` for the target: build manifest, source layout, a library crate or module for the behaviour and a thin entry point for the UI.
+1. Create the project skeleton in `{{out_dir}}/` for the target: build manifest, source layout, a library crate or module for the behaviour and a thin entry point for the UI. A library whose spec describes no program gets ONE small command-line one as its entry point, named after the library (Go `cmd/<library>/main.go`, Rust `src/bin/<library>.rs`, Python `<package>/__main__.py`, not under `examples/`), with its work in a function tests can call: each later round adds its item as a command.
 2. Install the toolchain the target needs inside the container (compiler, the libraries' development packages, anything tests need at runtime) and persist every install in `.devcontainer/Dockerfile` (see SKILL-base.md).
 3. Make the tests runnable from `{{out_dir}}/`. codehalter runs a `test` recipe in `{{out_dir}}/justfile`, else `cargo test`, `npm test` or `go test ./...` when the matching manifest is there. If tests need something special (`xvfb-run -a cargo test`, an environment variable), write the recipe.
    - Compiled language: build tests with line tables only (Rust: `[profile.dev] debug = "line-tables-only"`; C and C++: `-gline-tables-only` with clang, `-g1` with GCC).

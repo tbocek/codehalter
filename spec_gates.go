@@ -239,7 +239,8 @@ func namesItem(text, id string) bool {
 // skipping what specCoverage skips, or a done item would reopen at the next scan.
 func specNamedIn(outAbs, id string, files []string) string {
 	for _, rel := range files {
-		if slices.ContainsFunc(strings.Split(filepath.Dir(rel), "/"), skipWalkDir) {
+		// The folders only: Dir gives "." for a file at the top, which reads as a hidden folder.
+		if dirs := strings.Split(rel, "/"); slices.ContainsFunc(dirs[:len(dirs)-1], skipWalkDir) {
 			continue
 		}
 		content, ok := readSource(filepath.Join(outAbs, rel))

@@ -27,7 +27,7 @@ Report a test, by its function name, when:
 3. It waits a guessed amount: a sleep, a fixed number of event-loop turns, "until nothing is pending", instead of waiting for the event itself (a file watcher, a channel, a process exit, or a condition through the shared wait helper with a deadline). A sleep between two file writes to order their modification times counts too: setting the modification time is the fix.
 4. It uses a fixed path (`/tmp/take.wav`, a file inside the project), a fixed port, or a fixed display number, instead of its own temporary directory, port 0 and the display it is given. Such a test collides with itself when test files run in parallel.
 
-A test that checks one fact of this item's text, waits for events and stays in its own temporary directory is fine: do not report it. Do not report style, naming or comments.
+A test that checks one fact of this item's text, waits for events and stays in its own temporary directory is fine: do not report it. In a library whose spec describes no program, neither report the one test that reaches the item through the small command-line program beside it (`cmd/<library>`, `src/bin`, `__main__.py`): /spec asks for that program and that test, though the text does not, and it may repeat a fact another test checks. Do not report style, naming or comments.
 
 ## Your answer
 
