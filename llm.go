@@ -203,7 +203,7 @@ func (a *agent) warmCall(ctx context.Context, sess *Session, conn *LLMConnection
 	warm := conn.withBody("max_tokens", 1)
 	warm.noTurnStats = true
 	start := time.Now()
-	_, _, _, err := a.llmStream(ctx, sess.ID, warm, messages, a.tools.defs(), nil, nil, nil)
+	_, _, _, err := a.llmStream(ctx, sess.ID, warm, messages, a.tools.defs(), nil, nil)
 	a.logSession(sess.ID, tag, "done in %s err=%v", time.Since(start).Round(time.Millisecond), err)
 	return err
 }
@@ -288,7 +288,7 @@ type streamResult struct {
 }
 
 // Never closes body. genChars is read concurrently by the status meter.
-func readSSEStream(body io.Reader, conn *LLMConnection, on, think func(string), onArgs func(idx int, name, delta string), genChars *int64) *streamResult {
+func readSSEStream(body io.Reader, conn *LLMConnection, on, think func(string), genChars *int64) *streamResult {
 	r := &streamResult{evaluatedTokens: -1, cachedTokens: -1}
 
 	scanner := bufio.NewScanner(body)
@@ -378,10 +378,6 @@ func readSSEStream(body io.Reader, conn *LLMConnection, on, think func(string), 
 			} else if len(r.calls) > 0 {
 				last := &r.calls[len(r.calls)-1]
 				last.Function.Arguments += tc.Function.Arguments
-			}
-			// The name rides only the first chunk, so read it off the accumulator.
-			if onArgs != nil && tc.Function.Arguments != "" && len(r.calls) > 0 {
-				onArgs(len(r.calls)-1, r.calls[len(r.calls)-1].Function.Name, tc.Function.Arguments)
 			}
 		}
 	}
@@ -599,11 +595,11 @@ func (a *agent) llmHTTPErrorFrom(sid, connLabel string, resp *http.Response) err
 	return &llmHTTPError{Status: resp.StatusCode, Body: msg, Type: apiErr.Error.Type, URL: resp.Request.URL.String()}
 }
 
-// think gets reasoning apart from on; onArgs gets tool-call argument deltas. A server that
+// think gets reasoning apart from on. A server that
 // refuses the thinking sent back is asked again without it, and from then on never gets it.
-func (a *agent) llmStream(ctx context.Context, sid string, conn *LLMConnection, messages []llmMessage, tools []map[string]any, on, think func(string), onArgs func(idx int, name, delta string)) (string, []toolCall, string, error) {
+func (a *agent) llmStream(ctx context.Context, sid string, conn *LLMConnection, messages []llmMessage, tools []map[string]any, on, think func(string)) (string, []toolCall, string, error) {
 	if !a.thinkingRefused.Load() {
-		text, calls, reasoning, err := a.llmStreamOnce(ctx, sid, conn, messages, tools, on, think, onArgs)
+		text, calls, reasoning, err := a.llmStreamOnce(ctx, sid, conn, messages, tools, on, think)
 		var he *llmHTTPError
 		if !errors.As(err, &he) || !strings.Contains(he.Body, "reasoning_content") || !slices.ContainsFunc(messages, func(m llmMessage) bool { return m.Thinking != "" }) {
 			return text, calls, reasoning, err
@@ -615,10 +611,10 @@ func (a *agent) llmStream(ctx context.Context, sid string, conn *LLMConnection, 
 	for i := range messages {
 		messages[i].Thinking = ""
 	}
-	return a.llmStreamOnce(ctx, sid, conn, messages, tools, on, think, onArgs)
+	return a.llmStreamOnce(ctx, sid, conn, messages, tools, on, think)
 }
 
-func (a *agent) llmStreamOnce(ctx context.Context, sid string, conn *LLMConnection, messages []llmMessage, tools []map[string]any, on, think func(string), onArgs func(idx int, name, delta string)) (string, []toolCall, string, error) {
+func (a *agent) llmStreamOnce(ctx context.Context, sid string, conn *LLMConnection, messages []llmMessage, tools []map[string]any, on, think func(string)) (string, []toolCall, string, error) {
 	reqBody := buildChatRequest(conn, messages, tools)
 	body, err := json.Marshal(reqBody)
 	if err != nil {
@@ -682,7 +678,7 @@ func (a *agent) llmStreamOnce(ctx context.Context, sid string, conn *LLMConnecti
 		return "", nil, "", a.llmHTTPErrorFrom(sid, connLabel, resp)
 	}
 
-	res := readSSEStream(resp.Body, conn, on, think, onArgs, &genChars)
+	res := readSSEStream(resp.Body, conn, on, think, &genChars)
 	a.recordStreamStats(sid, connLabel, conn, res)
 
 	err = a.streamOutcomeError(conn, reqBody, res)

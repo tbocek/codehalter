@@ -72,10 +72,6 @@ type ToolUse struct {
 }
 
 type Session struct {
-	// checkedAt: the prompt size at which checkLongStep last ran the check. Read and
-	// written by the tool loop only.
-	checkedAt int
-
 	ID        string    `toml:"id"`
 	Cwd       string    `toml:"cwd"`
 	CreatedAt time.Time `toml:"created_at"`
@@ -101,11 +97,10 @@ type Session struct {
 	// Under phaseMu: what the status shows besides the phase. meter is what runs now (a model
 	// call's progress, "queued"), meterFn its live source; pp and tg the last call's speeds;
 	// phaseTicking, that the one-second ticker runs.
-	meter          string
-	meterFn        func() string
-	pp, tg         float64
-	phaseTicking   bool
-	planTableShown bool
+	meter        string
+	meterFn      func() string
+	pp, tg       float64
+	phaseTicking bool
 	// mu guards the persisted fields so a parallel Save never encodes a torn slice.
 	mu sync.Mutex
 	// turnStartIdx is guarded by mu.
@@ -179,18 +174,8 @@ type sessionRuntime struct {
 	specAudit atomic.Bool
 	// specVerify: /spec verify is reporting, so a plan's subtasks do not run.
 	specVerify atomic.Bool
-	// stuckCalls: the calls a step repeated until the loop ended it, keyed like the
-	// repetition tracker, with their output. The turn's later steps get the output
-	// back instead of a run, until they write something (see runToolLoop).
-	stuckCalls map[string]string
-	// stuckOutputs: those calls' outputs as repeats are judged (repeatText): a changed
-	// command with the same answer is the same loop.
-	stuckOutputs map[uint64]bool
-	prevCall     toolCallBrief
 	// edits are the turn's writes to project files, for the short completion check.
 	edits []fileEdit
-	// Later calls of the same reply were batched already and get no batching note.
-	replyStart bool
 	// jobRuns are the background jobs that exited: a /spec gate that ran as one counts.
 	jobRuns []jobRun
 	// startupFixes are the fix cards startup handed to a prompt that was waiting on it.
@@ -211,17 +196,6 @@ func (s *Session) recordJobRun(j jobRun) {
 	if len(s.rt.jobRuns) > 20 {
 		s.rt.jobRuns = s.rt.jobRuns[1:]
 	}
-}
-
-func (s *Session) markReplyStart() {
-	s.rt.mu.Lock()
-	s.rt.replyStart = true
-	s.rt.mu.Unlock()
-}
-
-type toolCallBrief struct {
-	name, args string
-	failed     bool
 }
 
 // startTurn keeps the cache lineage on purpose, see cacheLineage.
@@ -648,31 +622,6 @@ func (s *Session) lastAssistantIndex() int {
 		}
 	}
 	return s.turnStartIdx
-}
-
-// stepSize is the prompt size of the unfinished step's first and latest model call, the latest
-// without the thinking since; 0 when there is none.
-func (s *Session) stepSize() (first, last int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	from := len(s.Messages) - 1
-	for from >= 0 && !(s.Messages[from].Role == "user" && strings.HasPrefix(s.Messages[from].Content, "EXECUTION phase:")) {
-		from--
-	}
-	if from < 0 {
-		return 0, 0
-	}
-	thought := 0
-	for _, m := range s.Messages[from:] {
-		if m.Role == "assistant" && m.PromptTokens > 0 {
-			if first == 0 {
-				first = m.PromptTokens
-			}
-			last = m.PromptTokens - thought
-		}
-		thought += len(m.Thinking) / 4
-	}
-	return first, last
 }
 
 func (s *Session) recordLastPromptTokens() {

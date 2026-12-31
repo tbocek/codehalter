@@ -2,12 +2,10 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -175,14 +173,6 @@ func runCmdExecute(ctx context.Context, a *agent, sid string, rawArgs string) (s
 	if job == nil {
 		return refusal, false
 	}
-	hint := func() string {
-		note, told := toolHints(job.cmdStr)
-		if told != "" {
-			a.say(ctx, sid, told+"\n")
-		}
-		return note
-	}
-
 	select {
 	case res := <-job.exited:
 		out, oerr := a.terminalOutput(ctx, sid, job.terminalId)
@@ -202,7 +192,7 @@ func runCmdExecute(ctx context.Context, a *agent, sid string, rawArgs string) (s
 		if canConfine() && !installsOnly(job.cmdStr) {
 			denied = deniedNote(out)
 		}
-		return fmt.Sprintf("exit %d\n\n%s", exitCode, boundedCapture(out)) + denied + hint(), false
+		return fmt.Sprintf("exit %d\n\n%s", exitCode, boundedCapture(out)) + denied, false
 	case <-ctx.Done():
 		out, oerr := a.terminalOutput(context.Background(), sid, job.terminalId)
 		if oerr != nil {
@@ -218,96 +208,5 @@ func runCmdExecute(ctx context.Context, a *agent, sid string, rawArgs string) (s
 	waited := humanDuration(cmdHandoverWait.Milliseconds())
 	notice := a.jobNotice(job, "still running after "+waited+", now")
 	a.retitleToolCall(ctx, sid, job.tcId, fmt.Sprintf("Run: %s (still running after %s, continues as job %d)", job.cmdStr, waited, job.id), "in_progress")
-	return hint() + "\n" + notice, false
-}
-
-// toolHints returns (note for the model, chat line for the user). There are
-// deliberately no notes after grep or sed reads: the executor ignored them.
-func toolHints(cmd string) (string, string) {
-	if note, told := bgSleepHint(cmd); note != "" {
-		return note, told
-	}
-	target, ok := scriptEditTarget(cmd)
-	if !ok {
-		return "", ""
-	}
-	return "\n[codehalter: that script edited " + target + ". " + scriptEditPreview(cmd, target) +
-			" edit_file checks that old_text (or start) matches exactly one place, applies the change, shows the user a diff, and answers `file written successfully` or says exactly why not; a script does none of that. Use edit_file for the next change.]",
-		"💡 told the model: edit_file instead of a script on " + target
-}
-
-var pyReplaceRe = regexp.MustCompile(`\.replace\(\s*(` + pyStr + `)\s*,\s*(` + pyStr + `)\s*[,)]`)
-
-const pyStr = `"""(?s:.*?)"""|'''(?s:.*?)'''|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'`
-
-func scriptEditPreview(cmd, target string) string {
-	ms := pyReplaceRe.FindAllStringSubmatch(cmd, -1)
-	if len(ms) == 0 {
-		return fmt.Sprintf("edit_file does the same as a block: {\"path\": %q, \"start\": \"<fragment of the block's first line>\", \"end\": \"<fragment of its last line>\", \"new_text\": \"<the new block>\"}, or several changes at once as {\"path\": %q, \"edits\": [...]}.", target, target)
-	}
-	// quote decodes a Python literal well enough for a preview, not exactly.
-	quote := func(lit string) string {
-		s := lit
-		switch {
-		case len(lit) >= 6 && (strings.HasPrefix(lit, `"""`) && strings.HasSuffix(lit, `"""`) || strings.HasPrefix(lit, `'''`) && strings.HasSuffix(lit, `'''`)):
-			s = lit[3 : len(lit)-3]
-		case len(lit) >= 2:
-			s = strings.NewReplacer(`\n`, "\n", `\t`, "\t", `\"`, `"`, `\'`, `'`, `\\`, `\`).Replace(lit[1 : len(lit)-1])
-		}
-		b, _ := json.Marshal(truncate(s, 160))
-		return string(b)
-	}
-	pair := fmt.Sprintf(`"old_text": %s, "new_text": %s`, quote(ms[0][1]), quote(ms[0][2]))
-	if len(ms) == 1 {
-		return fmt.Sprintf(`Its replace is exactly this edit_file call: {"path": %q, %s}.`, target, pair)
-	}
-	return fmt.Sprintf(`Its %d replaces are ONE edit_file call with an edits list: {"path": %q, "edits": [{%s}, ...the others likewise]}.`, len(ms), target, pair)
-}
-
-// A Python heredoc or -c that splices a file and writes it back. Scripts that
-// only compute or generate get no note.
-var (
-	scriptEditRe   = regexp.MustCompile(`python3?\s+(-\s*<<|-c\b)`)
-	scriptSpliceRe = regexp.MustCompile(`\.replace\(|\.index\(|\.find\(`)
-	scriptWriteRe  = regexp.MustCompile(`open\([^)]*['"][wa]\+?['"]|\.write_text\(`)
-	scriptPathRe   = regexp.MustCompile(`['"]([\w./-]+\.(rs|go|py|ts|tsx|js|jsx|c|cc|cpp|h|hpp|java|kt|swift|rb|vue|svelte|css|scss|html|toml|yaml|yml|md))['"]`)
-)
-
-func scriptEditTarget(cmd string) (string, bool) {
-	if !scriptEditRe.MatchString(cmd) || !scriptSpliceRe.MatchString(cmd) || !scriptWriteRe.MatchString(cmd) {
-		return "", false
-	}
-	if m := scriptPathRe.FindStringSubmatch(cmd); m != nil {
-		return m[1], true
-	}
-	return "", false
-}
-
-func wrongToolHint(args toolArgs) string {
-	switch {
-	case args.has("reads") || args.has("symbol") || (args.has("path") && (args.has("line") || args.has("limit"))):
-		return ": these arguments read a file, and run_command takes a `command`: {\"command\": \"sed -n '120,180p' src/cut.rs\"}."
-	case args.has("edits") || args.has("old_text") || args.has("start"):
-		return ": these arguments are edit_file's. Call edit_file with them, not run_command."
-	}
-	return ""
-}
-
-// bgSleepRe finds `cmd & sleep N` inside a longer line, which sleepCmdRe does
-// not see. Group 1 is a backgrounded (subshell), group 2 the seconds.
-var bgSleepRe = regexp.MustCompile(`(?:\(([^()]*)\)\s*&|(?:^|[^&])&)\s*(?:;\s*)?sleep\s+(\d+)`)
-
-func bgSleepHint(cmd string) (string, string) {
-	m := bgSleepRe.FindStringSubmatch(cmd)
-	if m == nil {
-		return "", ""
-	}
-	job := strings.TrimSpace(m[1])
-	if job == "" {
-		job = "<the command you put in the background>"
-	}
-	return "\n[codehalter: that line put a command in the background with `&` and slept " + m[2] + " s to wait for it, which is a guess, and what still ran when the line ended was stopped. " +
-			"run_background does it properly, and tells you the exit code and the last output the moment it finishes, with nothing to poll: {\"command\": " + strconv.Quote(job) + "}" +
-			" (add \"wake_after\": seconds only if you want a look before it finishes). Meanwhile do other work, or call `respond` saying you are waiting. A server goes to `run_server`.]",
-		"💡 told the model: run_background instead of `& sleep`"
+	return "\n" + notice, false
 }

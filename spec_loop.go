@@ -2173,7 +2173,7 @@ func (a *agent) suggestSpecTarget(ctx context.Context, sid, entry string) (outDi
 			"Write out_dir=unknown and target=unknown if the page does not say.\n\n---\n" +
 			clipBytes(entry, maxLLMInputBytes)
 		out, _, _, err := a.llmStream(askCtx, sid, conn,
-			[]llmMessage{{Role: "user", Content: prompt}}, nil, nil, nil, nil)
+			[]llmMessage{{Role: "user", Content: prompt}}, nil, nil, nil)
 		if err != nil {
 			slog.Debug("spec setup: the suggestion call failed", "err", err)
 		}

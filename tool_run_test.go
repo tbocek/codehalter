@@ -342,65 +342,6 @@ func TestBackgroundJobStoppedOnlyWhenStuck(t *testing.T) {
 	}
 }
 
-// Scripts that compute or generate, reads and builds get no note.
-func TestToolHints(t *testing.T) {
-	edit := "cd rust && python3 - <<'PY'\np='tests/zoom_widgets.rs'\ns=open(p).read()\nopen(p,'w').write(s.replace('a','b'))\nPY"
-	if target, ok := scriptEditTarget(edit); !ok || target != "tests/zoom_widgets.rs" {
-		t.Errorf("heredoc edit = %q %v", target, ok)
-	}
-	for _, cmd := range []string{
-		"python3 - <<'PY'\nprint(open('src/a.rs').read().count('fn '))\nPY",
-		"python3 - <<'PY'\nimport json\njson.dump({'a': 1}, open('fixtures/demo.toml','w'))\nPY",
-		"cargo test",
-		"cd rust && sed -n '1,5p' src/a.rs; grep -n 'fn a' -A 8 src/a.rs",
-	} {
-		if note, _ := toolHints(cmd); note != "" {
-			t.Errorf("%q got a note: %q", cmd, note)
-		}
-	}
-	first, told := toolHints(edit)
-	if !strings.Contains(first, `Its replace is exactly this edit_file call: {"path": "tests/zoom_widgets.rs", "old_text": "a", "new_text": "b"}`) || !strings.Contains(told, "edit_file instead of a script on tests/zoom_widgets.rs") {
-		t.Errorf("hint = %q / %q", first, told)
-	}
-	multi := "python3 - <<'PY'\np='src/ui/window.rs'\ns=open(p).read()\ns=s.replace(\"\"\"let zoom = 1.0;\"\"\", \"\"\"let zoom = ZOOM;\"\"\")\ns=s.replace('old()', 'new()')\nopen(p,'w').write(s)\nPY"
-	if got := scriptEditPreview(multi, "src/ui/window.rs"); !strings.Contains(got, "Its 2 replaces are ONE edit_file call with an edits list") {
-		t.Errorf("multi preview = %q", got)
-	}
-	splice := "python3 - <<'PY'\np='src/a.rs'\ns=open(p).read()\ni=s.index('fn a(')\nopen(p,'w').write(s[:i])\nPY"
-	if got := scriptEditPreview(splice, "src/a.rs"); !strings.Contains(got, `"start": "<fragment of the block's first line>"`) {
-		t.Errorf("splice preview = %q", got)
-	}
-}
-
-func TestRunCommandNamesTheToolItWasMeantFor(t *testing.T) {
-	h := newTerminalHarness(t)
-	res, _ := runCmdExecute(context.Background(), h.agent, h.sess.ID, `{"reads":[{"path":"a.rs","line":1,"limit":5}]}`)
-	if !strings.Contains(res, "run_command takes a `command`") {
-		t.Errorf("reads sent to run_command = %q", res)
-	}
-	res, _ = runCmdExecute(context.Background(), h.agent, h.sess.ID, `{"path":"a.rs","old_text":"x","new_text":"y"}`)
-	if !strings.Contains(res, "Call edit_file with them") {
-		t.Errorf("an edit sent to run_command = %q", res)
-	}
-}
-
-// A plain sleep, a plain background start and ordinary lines get nothing.
-func TestBgSleepHint(t *testing.T) {
-	cmd := `ps aux | grep -c x; cd rust && (xvfb-run -a cargo test --test deco > /tmp/d.log 2>&1; echo "exit=$?" >> /tmp/d.log) & sleep 45; tail -6 /tmp/d.log`
-	note, told := bgSleepHint(cmd)
-	if !strings.Contains(note, "slept 45 s") || !strings.Contains(note, `xvfb-run -a cargo test --test deco`) || !strings.Contains(told, "run_background") {
-		t.Errorf("note = %q / %q", note, told)
-	}
-	if note, _ := bgSleepHint("cargo build & sleep 10"); !strings.Contains(note, "<the command you put in the background>") {
-		t.Errorf("unparenthesised = %q", note)
-	}
-	for _, c := range []string{"sleep 3", "npm run dev &", "cargo test 2>&1 | tail", "echo a && sleep 1"} {
-		if note, _ := bgSleepHint(c); note != "" {
-			t.Errorf("%q got a note: %q", c, note)
-		}
-	}
-}
-
 // A read of files, a search or a print is served whole; anything that writes,
 // runs or hides a command is not.
 func TestOnlyReads(t *testing.T) {

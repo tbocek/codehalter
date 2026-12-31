@@ -174,8 +174,8 @@ func (a *agent) formatPending(ctx context.Context, sess *Session) {
 	}
 	// The same code still passes: the next turn need not run the check again to know.
 	if passed && wrote {
-		if _, err := a.saveGoodState(sess, cmd, "formatted"); err != nil {
-			slog.Warn("format: could not save the passing state", "sid", sess.ID, "err", err)
+		if err := sess.rememberPassed(cmd); err != nil {
+			slog.Warn("format: cannot read the project state", "sid", sess.ID, "err", err)
 		}
 	}
 }

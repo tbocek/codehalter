@@ -285,3 +285,11 @@ func collapseStackTraces(out string) string {
 	}
 	return strings.Join(kept, "\n")
 }
+
+// shellQuote leaves a plain path bare, as the model writes it.
+func shellQuote(s string) string {
+	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-+@") == "" {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}

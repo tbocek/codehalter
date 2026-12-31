@@ -284,7 +284,7 @@
         <div class="step">
           <div class="n">03 <span class="ln"></span></div>
           <h3>Verify</h3>
-          <p>Builds, runs tests, and checks its own output before moving on. A step whose test still passes with its code changes taken out has not shown the fault. A failed step goes back to planning.</p>
+          <p>Builds, runs tests, and checks its own output before moving on. A failed step goes back to planning.</p>
         </div>
         <div class="step">
           <div class="n">04 <span class="ln"></span></div>
@@ -382,7 +382,7 @@
         <div class="fcard">
           <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-6.2-8.5"/><path d="M21 4v6h-6"/></svg></div>
           <h3>Self-verify, then replan</h3>
-          <p>Each subtask carries its own verify recipe and runs it before declaring done, and a command that exits non-zero overrides the model saying it worked. <b>Red before green</b> (outside <code>/spec</code>): when a subtask changed tests and code and its last test run passed, codehalter takes the code changes out, keeps the tests, and runs them again; a test that still passes does not show the fault, so the subtask fails. The files are put back either way. A failure feeds a fresh plan with what the failed step spent its calls on and which commands failed, up to 20 attempts, bailing early when the model keeps rephrasing the same problem.</p>
+          <p>Each subtask carries its own verify recipe and runs it before declaring done, and a command that exits non-zero overrides the model saying it worked. A failure feeds a fresh plan with what the failed step spent its calls on and which commands failed, up to 5 attempts, bailing early when the model keeps rephrasing the same problem.</p>
         </div>
         <div class="fcard">
           <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 9 5-9 5-9-5 9-5z"/><path d="m3 12 9 5 9-5"/><path d="m3 17 9 5 9-5"/></svg></div>

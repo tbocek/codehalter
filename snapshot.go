@@ -10,9 +10,9 @@ import (
 	"time"
 )
 
-// Snapshots keep the last state of the project that passed the plan's check, in a git
-// store of codehalter's own under .codehalter: the project's own repository, when it
-// has one, is never touched. A run that ends with the check failing puts that state back.
+// A snapshot is the id of the project's files as they are, so codehalter knows whether anything
+// changed since the plan's check last ran. git computes it in a store of codehalter's own under
+// .codehalter: the project's own repository, when it has one, is never touched.
 
 const snapshotDir = "snapshots.git"
 
@@ -53,26 +53,4 @@ func snapTree(cwd string) (string, error) {
 		return "", err
 	}
 	return snapGit(cwd, "write-tree")
-}
-
-// snapCommit records tree under refs/heads/<ref> and returns the commit id.
-func snapCommit(cwd, ref, tree, label string) (string, error) {
-	args := []string{"commit-tree", tree, "-m", label}
-	if parent, err := snapGit(cwd, "rev-parse", "-q", "--verify", "refs/heads/"+ref); err == nil && parent != "" {
-		args = append(args, "-p", parent)
-	}
-	commit, err := snapGit(cwd, args...)
-	if err != nil {
-		return "", err
-	}
-	if _, err := snapGit(cwd, "update-ref", "refs/heads/"+ref, commit); err != nil {
-		return "", err
-	}
-	return commit, nil
-}
-
-// snapRestore writes every file of commit back. Files made since are left alone.
-func snapRestore(cwd, commit string) error {
-	_, err := snapGit(cwd, "checkout", "-q", "-f", commit, "--", ".")
-	return err
 }

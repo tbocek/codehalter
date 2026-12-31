@@ -707,7 +707,6 @@ func (a *agent) runTurn(ctx context.Context, sid string, typed bool) error {
 		sess.markTurnStart()
 	}
 	result, err := a.orchestrate(ctx, sid)
-	a.settleCheck(sid, ctx.Err() != nil)
 	if sess != nil && ctx.Err() == nil {
 		a.formatPending(ctx, sess)
 	}
@@ -778,7 +777,6 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 		return toolLoopResult{}, fmt.Errorf("no session found")
 	}
 	sess.rt.mu.Lock()
-	sess.rt.stuckCalls, sess.rt.stuckOutputs = nil, nil // a new request may need any call again
 	sess.rt.edits = nil
 	sess.rt.mu.Unlock()
 
@@ -822,7 +820,7 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 	// takeCheck adopts the check a plan names; a later plan may replace it.
 	takeCheck := func(p *planResult) {
 		if p != nil && sess.setCheck(p.Check) {
-			a.say(ctx, sid, fmt.Sprintf("🔒 Check: `%s`: codehalter runs it when a step says done, and keeps the last state that passed.\n", truncate(sess.checkCommand(), 200)))
+			a.say(ctx, sid, fmt.Sprintf("🔒 Check: `%s`: codehalter runs it when a step says done.\n", truncate(sess.checkCommand(), 200)))
 		}
 	}
 	takeCheck(p)
@@ -1125,18 +1123,6 @@ func failureDigest(uses []ToolUse) string {
 func (a *agent) renderPlan(ctx context.Context, sid, header string, subtasks []subtask) {
 	if len(subtasks) == 0 {
 		return
-	}
-	// Already streamed as a live table, which has no heading. Consumed: a mid-run
-	// revision never streamed and must render in full.
-	if sess := a.getSession(sid); sess != nil {
-		sess.phaseMu.Lock()
-		shown := sess.planTableShown
-		sess.planTableShown = false
-		sess.phaseMu.Unlock()
-		if shown {
-			a.say(ctx, sid, header+"\n")
-			return
-		}
 	}
 	var b strings.Builder
 	b.WriteString(header)

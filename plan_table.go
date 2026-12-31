@@ -1,14 +1,12 @@
 package main
 
 import (
-	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 )
 
 // repairJSON is deliberately not exhaustive: a prefix it can't rescue fails to parse, and
-// the caller re-parses on the next delta.
+// the caller says so.
 func repairJSON(s string) string {
 	var stack []byte
 	inStr, esc := false, false
@@ -59,38 +57,6 @@ func repairJSON(s string) string {
 	return b.String()
 }
 
-// planTable emits a row only once its subtask object has closed, since the transcript is
-// append-only. No title.
-type planTable struct {
-	buf     strings.Builder
-	emitted int
-	header  bool
-}
-
-func (p *planTable) feed(delta string, say func(string)) {
-	p.buf.WriteString(delta)
-	raw := p.buf.String()
-
-	var partial struct {
-		Subtasks []subtask `json:"subtasks"`
-	}
-	if json.Unmarshal([]byte(repairJSON(raw)), &partial) != nil {
-		return
-	}
-	// Unless raw parses unrepaired, the last subtask is still in flight.
-	ready := len(partial.Subtasks)
-	if !json.Valid([]byte(raw)) {
-		ready--
-	}
-	for ; p.emitted < ready; p.emitted++ {
-		if !p.header {
-			say(planTableHead)
-			p.header = true
-		}
-		say(planRow(partial.Subtasks[p.emitted]))
-	}
-}
-
 // Without the leading blank line a row after agent text is swallowed into that paragraph.
 // No number column: Zed gives every column an equal share.
 const planTableHead = "\n\n| Subtask | Verify |\n|---|---|\n"
@@ -124,34 +90,4 @@ func planCell(s string) string {
 		kept = kept[:len(kept)-1]
 	}
 	return strings.Join(kept, "<br>")
-}
-
-// planTableSink is display-only: say never touches the LLM message list, so a partial table
-// cannot perturb the prefix cache.
-func (a *agent) planTableSink(ctx context.Context, sid string) func(int, string, string) {
-	if sid == "" {
-		return nil
-	}
-	tbl := &planTable{}
-	call, flagged := -1, false
-	return func(idx int, name, delta string) {
-		if name != submitPlanToolName {
-			return
-		}
-		if idx != call {
-			call, tbl, flagged = idx, &planTable{}, false
-		}
-		tbl.feed(delta, func(s string) { a.say(ctx, sid, s) })
-		if flagged || tbl.emitted == 0 {
-			return
-		}
-		flagged = true
-		// phaseMu, not sess.mu: this runs inside the SSE read loop and session
-		// writers hold sess.mu across long operations.
-		if sess := a.getSession(sid); sess != nil {
-			sess.phaseMu.Lock()
-			sess.planTableShown = true
-			sess.phaseMu.Unlock()
-		}
-	}
 }

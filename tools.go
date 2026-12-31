@@ -457,16 +457,6 @@ func (a *agent) runToolCall(ctx context.Context, sid string, tc toolCall) (ToolU
 		}
 	}
 
-	if multimodal == nil {
-		if sess := a.getSession(sid); sess != nil {
-			note, told := sess.batchHint(tc.Function.Name, args, failed)
-			if told != "" {
-				result += note
-				a.say(ctx, sid, told+"\n")
-			}
-		}
-	}
-
 	tu := a.recordToolUse(sid, tc, ToolUse{
 		Output:      result,
 		Failed:      failed,

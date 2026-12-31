@@ -655,7 +655,7 @@ func TestSummarisePrefixIdentity(t *testing.T) {
 	s.AddUser("do the thing")
 	s.markTurnStart()
 	fgMsgs := a.buildLLMContext(s)
-	if _, _, _, err := a.llmStream(context.Background(), s.ID, a.settings.Conn(), fgMsgs, a.tools.defs(), nil, nil, nil); err != nil {
+	if _, _, _, err := a.llmStream(context.Background(), s.ID, a.settings.Conn(), fgMsgs, a.tools.defs(), nil, nil); err != nil {
 		t.Fatalf("foreground call: %v", err)
 	}
 	s.AddAssistant("did it")

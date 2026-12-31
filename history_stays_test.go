@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -50,32 +48,5 @@ func TestATurnNeverShortensTheHistory(t *testing.T) {
 				t.Fatalf("request %d changed message %d, so the cache is lost from there:\n was %s\n now %s", i, k, text(was[k]), text(now[k]))
 			}
 		}
-	}
-}
-
-func TestALongStepRunsItsCheckNowAndThen(t *testing.T) {
-	a, s, _ := planPhaseAgent(t)
-	s.Check = "echo run >> runs.txt"
-	runs := func() int {
-		b, _ := os.ReadFile(filepath.Join(s.Cwd, "runs.txt"))
-		return strings.Count(string(b), "run")
-	}
-	s.Messages = []Message{{Role: "user", Content: "EXECUTION phase: go"}, {Role: "assistant", PromptTokens: 50_000}}
-	for _, step := range []struct{ prompt, want int }{
-		{60_000, 0}, {91_000, 1}, {100_000, 1}, {132_000, 2},
-		{20_000, 2}, {50_000, 2}, {91_000, 3}, // a compaction in between
-	} {
-		s.Messages = append(s.Messages, Message{Role: "assistant", PromptTokens: step.prompt})
-		// An unchanged project that passed is not checked again.
-		if err := os.WriteFile(filepath.Join(s.Cwd, "work.txt"), fmt.Append(nil, step.prompt), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		a.checkLongStep(t.Context(), s)
-		if got := runs(); got != step.want {
-			t.Errorf("at %d tokens the check ran %d times, want %d", step.prompt, got, step.want)
-		}
-	}
-	if s.check.passes == 0 {
-		t.Error("no passing state was saved")
 	}
 }

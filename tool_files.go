@@ -234,7 +234,7 @@ var fileTools = []Tool{
 		if msg, failed := a.commitWrite(ctx, sid, tcId, path, oldContent, newContent, fileView{newContent, newContent}); msg != "" {
 			return msg, failed
 		}
-		return a.writtenNote(sid, path) + rewriteNote(oldContent, newContent), false
+		return a.writtenNote(sid, path), false
 	}},
 
 	{Def: define("edit_file",
@@ -698,77 +698,4 @@ func fsWrite(a *agent, ctx context.Context, sid string, path, content string) er
 		}{sid, path, content})
 	}
 	return err
-}
-
-// batchNoteLead starts every batching note; the repetition ladder compares
-// outputs without it.
-const batchNoteLead = "\n[codehalter: that was your second "
-
-// batchHint returns a note for the model and a chat line for the user when two
-// single calls in a row could have been one. Never after a failed call.
-func (s *Session) batchHint(name, args string, failed bool) (string, string) {
-	s.rt.mu.Lock()
-	defer s.rt.mu.Unlock()
-	prev := s.rt.prevCall
-	s.rt.prevCall = toolCallBrief{name: name, args: args, failed: failed}
-	first := s.rt.replyStart
-	s.rt.replyStart = false
-	// A second call in the SAME reply means the model batched, so only a reply's
-	// first call is compared with the call before it.
-	// Identical calls are a repeat, not a batch: leave them to the repetition ladder.
-	if !first || failed || prev.failed || prev.name != name || prev.args == args {
-		return "", ""
-	}
-	cur, before := parseArgs(args), parseArgs(prev.args)
-	keep := func(a toolArgs, keys ...string) string {
-		m := map[string]any{}
-		for _, k := range keys {
-			if v, ok := a[k]; ok && v != "" && v != nil {
-				if str, ok := v.(string); ok {
-					v = truncate(str, 80)
-				}
-				m[k] = v
-			}
-		}
-		b, _ := json.Marshal(m)
-		return string(b)
-	}
-	switch name {
-	case "edit_file":
-		if cur.has("edits") || before.has("edits") || cur.str("path") != before.str("path") || cur.str("path") == "" {
-			return "", ""
-		}
-		return fmt.Sprintf(batchNoteLead+"edit to %s in a row, and each is a model call. Several changes to one file go in ONE edit_file call, applied in order, all or none; these two as one: {\"path\": %q, \"edits\": [%s, %s]}.]",
-			cur.str("path"), cur.str("path"), keep(before, "old_text", "start", "end", "new_text"), keep(cur, "old_text", "start", "end", "new_text")), "💡 told the model: several edits to " + cur.str("path") + " go in one edit_file call"
-	}
-	return "", ""
-}
-
-// rewriteMinLines: below it a rewrite costs about what an edit does.
-const rewriteMinLines = 40
-
-// rewriteNote tells a model that wrote a whole file again what share of it was already
-// there. In three long runs of one task, 28 to 36% of all generated tokens were
-// write_file content, and 63% of the rewritten text was unchanged lines: one rewrite
-// sent 458 lines to change 1. Generation is where the time of a turn goes.
-func rewriteNote(old, new string) string {
-	lines := strings.Split(strings.TrimSuffix(new, "\n"), "\n")
-	if old == "" || len(lines) < rewriteMinLines {
-		return ""
-	}
-	had := map[string]int{}
-	for _, l := range strings.Split(strings.TrimSuffix(old, "\n"), "\n") {
-		had[l]++
-	}
-	same := 0
-	for _, l := range lines {
-		if had[l] > 0 {
-			had[l]--
-			same++
-		}
-	}
-	if 2*same < len(lines) {
-		return ""
-	}
-	return fmt.Sprintf(" Note: %d of its %d lines are the same as before, and you wrote them all again. Next time change this file with edit_file (`edits` takes several places in one call): it sends only the lines that change, so it is many times faster.", same, len(lines))
 }

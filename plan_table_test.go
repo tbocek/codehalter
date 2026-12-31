@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -12,35 +13,15 @@ const planArgs = `{"clear":true,"subtasks":[` +
 	`{"description":"Wrap up\nsecond line","verify":[]}` +
 	`],"report_only":false}`
 
-func feedAll(t *testing.T, args string, chunk int) string {
-	t.Helper()
-	var out strings.Builder
-	tbl := &planTable{}
-	for i := 0; i < len(args); i += chunk {
-		end := i + chunk
-		if end > len(args) {
-			end = len(args)
-		}
-		tbl.feed(args[i:end], func(s string) { out.WriteString(s) })
-	}
-	return out.String()
-}
-
-func TestPlanTableStreamsSameRowsAtAnyChunkSize(t *testing.T) {
-	// llama.cpp streams a few chars a chunk, vLLM nearly everything at once.
-	want := feedAll(t, planArgs, len(planArgs))
-	for _, chunk := range []int{1, 3, 17, 64} {
-		if got := feedAll(t, planArgs, chunk); got != want {
-			t.Errorf("chunk=%d:\n got %q\nwant %q", chunk, got, want)
-		}
-	}
-	if n := strings.Count(want, "\n|"); n != 5 { // header + separator + 3 rows
-		t.Errorf("row count: got %d lines, want 5\n%s", n, want)
-	}
-}
-
 func TestPlanTableEscapesCellsSoRowsCannotSplit(t *testing.T) {
-	got := feedAll(t, planArgs, 1)
+	var p planResult
+	if err := json.Unmarshal([]byte(planArgs), &p); err != nil {
+		t.Fatal(err)
+	}
+	got := planTableHead
+	for _, st := range p.Subtasks {
+		got += planRow(st)
+	}
 	if !strings.Contains(got, `grep -c x \| wc -l`) {
 		t.Errorf("pipe not escaped, row would split into phantom columns:\n%s", got)
 	}
@@ -57,23 +38,6 @@ func TestPlanTableEscapesCellsSoRowsCannotSplit(t *testing.T) {
 		if n := strings.Count(line, "|") - strings.Count(line, `\|`); n != 3 {
 			t.Errorf("line has %d structural pipes, want 3: %q", n, line)
 		}
-	}
-}
-
-func TestPlanTableHoldsTheTailUntilItsObjectCloses(t *testing.T) {
-	cut := strings.Index(planArgs, `{"description":"Wrap up`) + 15
-	got := feedAll(t, planArgs[:cut], 1)
-	if strings.Contains(got, "Wrap up") {
-		t.Errorf("emitted a row whose object never closed:\n%s", got)
-	}
-	if !strings.Contains(got, "humanBytes") || !strings.Contains(got, "grep -c x") {
-		t.Errorf("dropped rows that had closed:\n%s", got)
-	}
-}
-
-func TestPlanTableEmitsNothingWithoutSubtasks(t *testing.T) {
-	if got := feedAll(t, `{"clear":false,"question":"which one?","subtasks":[],"report_only":false}`, 1); got != "" {
-		t.Errorf("want no output, got %q", got)
 	}
 }
 

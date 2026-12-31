@@ -143,7 +143,7 @@ func TestFinishLengthClassification(t *testing.T) {
 		if conn == nil {
 			t.Fatalf("connFor returned nil")
 		}
-		_, _, _, err := a.llmStream(context.Background(), "", conn, []llmMessage{{Role: "user", Content: "go"}}, nil, nil, nil, nil)
+		_, _, _, err := a.llmStream(context.Background(), "", conn, []llmMessage{{Role: "user", Content: "go"}}, nil, nil, nil)
 		return err
 	}
 
@@ -188,7 +188,7 @@ func TestReasoningArrivesUnderEitherSpelling(t *testing.T) {
 		var streamed strings.Builder
 		_, _, reasoning, err := a.llmStream(context.Background(), "", conn,
 			[]llmMessage{{Role: "user", Content: "go"}}, nil, nil,
-			func(s string) { streamed.WriteString(s) }, nil)
+			func(s string) { streamed.WriteString(s) })
 		mock.Close()
 		if err != nil {
 			t.Fatalf("%s: %v", field, err)
@@ -266,7 +266,7 @@ func TestLLMStreamRecordsTurnStats(t *testing.T) {
 			s.startTurn(time.Now())
 			conn := mock.conn()
 			conn.noTurnStats = c.warm
-			if _, _, _, err := a.llmStream(context.Background(), s.ID, conn, []llmMessage{{Role: "user", Content: "hi"}}, nil, nil, nil, nil); err != nil {
+			if _, _, _, err := a.llmStream(context.Background(), s.ID, conn, []llmMessage{{Role: "user", Content: "hi"}}, nil, nil, nil); err != nil {
 				t.Fatalf("llmStream: %v", err)
 			}
 			r := s.turnStats()
@@ -292,7 +292,7 @@ func TestRejectedChatTemplateKwargsNamesTheSetting(t *testing.T) {
 		t.Fatal("connFor returned nil")
 	}
 	_, _, _, err := a.llmStream(context.Background(), s.ID, conn,
-		[]llmMessage{{Role: "user", Content: "go"}}, nil, nil, nil, nil)
+		[]llmMessage{{Role: "user", Content: "go"}}, nil, nil, nil)
 	if err == nil {
 		t.Fatal("a 400 should be an error")
 	}
@@ -353,7 +353,6 @@ func TestLLMStreamParsesTextAndTools(t *testing.T) {
 		nil,
 		func(tok string) { collected.WriteString(tok) },
 		nil,
-		nil,
 	)
 	if err != nil {
 		t.Fatalf("llmStream: %v", err)
@@ -401,7 +400,7 @@ func TestLLMStreamSurfacesInStreamError(t *testing.T) {
 			a := &agent{}
 			_, _, _, err := a.llmStream(
 				context.Background(), "", mock.conn(),
-				[]llmMessage{{Role: "user", Content: "hi"}}, nil, nil, nil, nil,
+				[]llmMessage{{Role: "user", Content: "hi"}}, nil, nil, nil,
 			)
 			if err == nil {
 				t.Fatal("llmStream: got nil error, want the in-stream error surfaced")

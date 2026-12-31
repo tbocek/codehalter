@@ -87,7 +87,7 @@ func (a *agent) launchJob(ctx context.Context, sid, rawArgs string, kind jobKind
 	args := parseArgs(rawArgs)
 	cmdStr := args.str("command")
 	if strings.Trim(cmdStr, " \t\n;&|") == "" {
-		return nil, "error: command is required" + wrongToolHint(args)
+		return nil, "error: command is required"
 	}
 	sess := a.getSession(sid)
 	if sess == nil {

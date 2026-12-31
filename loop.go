@@ -10,7 +10,6 @@ import (
 	"hash/fnv"
 	"io"
 	"log/slog"
-	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -280,11 +279,6 @@ func (a *agent) runPlanPhase(ctx context.Context, sid string, replanContext stri
 	for asked := 0; ; asked++ {
 		sess.AddUser(marker)
 		sess.saveOrLog()
-		// A plan phase that errored after streaming a row never reaches renderPlan.
-		sess.phaseMu.Lock()
-		sess.planTableShown = false
-		sess.phaseMu.Unlock()
-
 		// stream=false: planning output is machinery; orchestrate renders the result.
 		planRes, err := a.runToolLoop(ctx, sid, conn, policy, "plan", false, 0)
 		if err != nil {
@@ -294,17 +288,9 @@ func (a *agent) runPlanPhase(ctx context.Context, sid string, replanContext stri
 		audit, verify := sess.rt.specAudit.Load(), sess.rt.specVerify.Load()
 		// Prose was already nudged in the loop; this retry covers what the loop cannot see.
 		if wrong, corrective := planProblem(planRes, plan, parseErr, audit, verify); wrong != "" {
-			// Rows already on screen must be named as not final.
-			salvaged := ""
-			var partial struct {
-				Subtasks []subtask `json:"subtasks"`
-			}
-			if json.Unmarshal([]byte(repairJSON(planRes.Text)), &partial) == nil && len(partial.Subtasks) > 0 {
-				salvaged = fmt.Sprintf(" %d subtask(s) already reached the table and are not final.", len(partial.Subtasks))
-			}
 			slog.Info("planner submission missed its contract; retrying with corrective",
 				"sid", sid, "calledSubmitPlan", planRes.Terminal != "", "err", parseErr, "snippet", truncate(planRes.Text, 200))
-			if plan, err = retry(fmt.Sprintf("\n⚠ Planning went wrong! %s.%s Asking the planner to try again.\n", wrong, salvaged), corrective); err != nil {
+			if plan, err = retry(fmt.Sprintf("\n⚠ Planning went wrong! %s. Asking the planner to try again.\n", wrong), corrective); err != nil {
 				return nil, err
 			}
 		}
@@ -404,14 +390,6 @@ var errToolLoopLimit = errors.New("tool loop exceeded")
 
 func (a *agent) runExecutePhase(ctx context.Context, sid string, st subtask, idx, total int) subtaskOutcome {
 	sess := a.getSession(sid)
-	// The red-first check compares against the files as they are now. /spec rounds have
-	// their own gates, and the check would run a round's tests twice.
-	var root string
-	var before map[string]*fileState
-	if sess != nil && sess.specFence() == "" {
-		root, before = dirtyFiles(sess.Cwd)
-	}
-
 	// EXECUTE.md lives in the system prompt; repeating it would stack a copy per subtask.
 	var prompt strings.Builder
 	if st.request {
@@ -504,10 +482,6 @@ func (a *agent) runExecutePhase(ctx context.Context, sid string, st subtask, idx
 			break
 		}
 	}
-	if reason := a.testShowsFault(ctx, sid, root, before, res.ToolUses); reason != "" {
-		out.Reason = reason
-		return out
-	}
 	out.Success = true
 	return out
 }
@@ -541,9 +515,6 @@ func (a *agent) runDocumentPhase(ctx context.Context, sid string, exec toolLoopR
 	exec.ToolUses = append(exec.ToolUses, docRes.ToolUses...)
 	return exec
 }
-
-// Above the median plan, below the runaways; the executor reads what is left cheaply.
-const planRoundNudge = 20
 
 // A planner past this many generated tokens without a plan is thinking in circles: on an
 // impossible request it hunted workarounds for 13k tokens, and a JDK upgrade plan took 13 minutes.
@@ -591,13 +562,6 @@ func abandonCorrective(jobs []stoppedJob) string {
 		"or stop running it and find the answer another way, by reading the code involved.",
 		describeStopped(jobs), out, abandonBailAt, humanDuration(cmdHandoverWait.Milliseconds()))
 }
-
-// An execute subtask that only reads for this long is lost: in the logs, no
-// successful one read more than about 32 calls in a row, and most capped ones did.
-const (
-	readStreakEscalate = 20
-	readStreakBail     = 40
-)
 
 // The completed small turns 400 recovery keeps verbatim (see Session.keepWindowStart).
 const keepSmallTurnTokens = 10_000
@@ -709,8 +673,6 @@ type repetitionTracker struct {
 	// A change to the project makes a command's answer new again (a re-check), but
 	// not a read's: re-reading a file the edit did not touch still says nothing new.
 	reads, runs repeatMemory
-	// stuck: outputs that ended an earlier step of this turn by repeating.
-	stuck map[uint64]bool
 	// cwd and sig: the project and its fingerprint after the last observed call;
 	// exact: git gave it, so it sees every change by content.
 	cwd, sig string
@@ -718,9 +680,7 @@ type repetitionTracker struct {
 	// byState: runs memory per project state left this step. A step that flips a file
 	// back and forth (sed -i to try a variant, sed -i to undo it) changes the project on
 	// every call, yet it is back where it was, and the same call answers the same.
-	byState  map[string]repeatMemory
-	changes  int  // calls that changed the project in this step
-	hitStuck bool // the last sawAgain returned an output that ended an earlier step
+	byState map[string]repeatMemory
 }
 
 // repeatMemory: the outputs the model got, from any call, and per exact call its
@@ -756,8 +716,8 @@ func isReadCall(name, args string) bool {
 	return false
 }
 
-func newRepetitionTracker(cwd string, stuck map[uint64]bool) *repetitionTracker {
-	rt := &repetitionTracker{reads: newRepeatMemory(), runs: newRepeatMemory(), stuck: maps.Clone(stuck), cwd: cwd,
+func newRepetitionTracker(cwd string) *repetitionTracker {
+	rt := &repetitionTracker{reads: newRepeatMemory(), runs: newRepeatMemory(), cwd: cwd,
 		byState: map[string]repeatMemory{}}
 	if cwd != "" {
 		rt.sig, rt.exact = projectSig(cwd)
@@ -786,10 +746,9 @@ func answerRepeats(name string) bool {
 	return name != "edit_file" && name != "write_file" && name != "run_background" && name != "run_server"
 }
 
-// repeatText is an output as compared across calls: no batching note, no lines the
+// repeatText is an output as compared across calls: no lines the
 // call spelled out itself (an echo label), clock times and dates folded.
 func repeatText(args, output string) string {
-	out, _, _ := strings.Cut(output, batchNoteLead)
 	var own strings.Builder
 	var walk func(v any)
 	walk = func(v any) {
@@ -812,7 +771,7 @@ func repeatText(args, output string) string {
 		walk(v)
 	}
 	spelled := own.String()
-	lines := strings.Split(out, "\n")
+	lines := strings.Split(output, "\n")
 	lines = slices.DeleteFunc(lines, func(l string) bool {
 		t := strings.TrimSpace(l)
 		return len(t) >= 3 && strings.Contains(spelled, t)
@@ -837,16 +796,12 @@ func (rt *repetitionTracker) changedBy(tc toolCall, tu ToolUse) bool {
 		rt.byState[rt.sig] = rt.runs
 	}
 	rt.sig, rt.exact = sig, exact
-	if changed {
-		rt.changes++
-	}
 	return changed
 }
 
 // sawAgain: the call brought nothing new, since the model already got this output
 // with the project as it is.
 func (rt *repetitionTracker) sawAgain(tc toolCall, tu ToolUse, changed bool) bool {
-	rt.hitStuck = false
 	// A change makes every command's answer new (a re-run is a re-check), unless it put
 	// the project back in a state this step already left: what was answered there holds.
 	// The changing call's own answer is remembered either way, so the next flip to the
@@ -857,7 +812,6 @@ func (rt *repetitionTracker) sawAgain(tc toolCall, tu ToolUse, changed bool) boo
 			rt.runs = mem
 		} else {
 			rt.runs = newRepeatMemory()
-			clear(rt.stuck)
 			fresh = true
 		}
 	}
@@ -879,9 +833,6 @@ func (rt *repetitionTracker) sawAgain(tc toolCall, tu ToolUse, changed bool) boo
 	answer := strings.TrimSpace(strings.TrimPrefix(folded, "exit #"))
 	if len(answer) >= repeatMinOutput && answerRepeats(tc.Function.Name) {
 		repeated = repeated || mem.seen[h]
-		if rt.stuck[h] {
-			repeated, rt.hitStuck = true, true
-		}
 		mem.seen[h] = true
 	}
 	mem.last[key] = fnvHash(folded)
@@ -1041,7 +992,7 @@ func (a *agent) callModelRecovering(ctx context.Context, sid string, sess *Sessi
 	var downFor time.Duration
 	for {
 		// Fresh sink per attempt: an aborted attempt's partial arguments must not carry over.
-		text, calls, thinking, err := a.llmStream(ctx, sid, &callConn, messages, tools, streams.text, streams.think, a.planTableSink(ctx, sid))
+		text, calls, thinking, err := a.llmStream(ctx, sid, &callConn, messages, tools, streams.text, streams.think)
 		streams.flush()
 		if err == nil {
 			return text, thinking, calls, messages, nil
@@ -1155,28 +1106,6 @@ func repeatCorrective(repeats []repeatedCall) string {
 // repeatedCall is a call of a stuck round, keyed like the repetition tracker.
 type repeatedCall struct {
 	key, output string
-	hash        uint64
-}
-
-// stuckSnapshot: the calls that ended an earlier step of this turn by repeating,
-// with their outputs, and those outputs as repeats are judged (repeatText hashes).
-func (s *Session) stuckSnapshot() (map[string]string, map[uint64]bool) {
-	s.rt.mu.Lock()
-	defer s.rt.mu.Unlock()
-	return maps.Clone(s.rt.stuckCalls), maps.Clone(s.rt.stuckOutputs)
-}
-
-// recordStuck hands the calls that ended this step on to the turn's later steps.
-func (s *Session) recordStuck(calls []repeatedCall) {
-	s.rt.mu.Lock()
-	defer s.rt.mu.Unlock()
-	if s.rt.stuckCalls == nil {
-		s.rt.stuckCalls, s.rt.stuckOutputs = map[string]string{}, map[uint64]bool{}
-	}
-	for _, c := range calls {
-		s.rt.stuckCalls[c.key] = c.output
-		s.rt.stuckOutputs[c.hash] = true
-	}
 }
 
 func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConnection, messages []llmMessage, policy phasePolicy, phase string, stream bool, failSoftCap int) (toolLoopResult, error) {
@@ -1199,21 +1128,17 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 	}
 
 	// Stuck rounds climb one ladder (nudge, warm the sampler, bail); a productive
-	// round resets it. Calls that ended an earlier step of this turn are not run
-	// again: successors copied them from the history, five steps in a row.
-	stuckBefore, stuckOutputs := sess.stuckSnapshot()
-	repeats := newRepetitionTracker(sess.Cwd, stuckOutputs)
+	// round resets it.
+	repeats := newRepetitionTracker(sess.Cwd)
 	var stuckRounds int
 	var stuckCalls []repeatedCall // distinct repeated calls of the current stuck run, oldest first
 	var nudgedUI bool             // the "repeating" UI warning fires only once
 	var failedRounds int
 	var checkRefusals int      // "done" answers sent back because the plan's check failed
 	var refusedTree string     // the files at the last of them
-	var readStreak int         // execute calls since the last edit, test or build
 	var abandoned []stoppedJob // this step's jobs the model stopped before they finished
 	abandonWarned := false
 	limit, extended := maxToolLoopIterations, false
-	readNudged := false
 	nextStepBack := stepBackCalls
 	for iter := 0; ; iter++ {
 		if iter >= limit {
@@ -1251,15 +1176,6 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 				a.say(ctx, sid, fmt.Sprintf("\n⏱ Planning at %d tokens without a plan: asked to name the blocker and change course.\n", spent))
 			}
 		}
-		// Planning rounds are the most expensive thing codehalter does.
-		if phase == "plan" && iter == planRoundNudge {
-			messages = a.addCorrective(sid, messages, fmt.Sprintf("You have gathered for %d rounds. Call `submit_plan` NOW with what you have: name the files and the approach, and say in each subtask what you did not verify; the executor reads and checks cheaply.", iter))
-			a.say(ctx, sid, "\n⏱ Planning past "+fmt.Sprint(planRoundNudge)+" rounds: asked to submit with what it has.\n")
-		}
-
-		if phase == "execute" {
-			a.checkLongStep(ctx, sess)
-		}
 		text, thinking, calls, rewritten, err := a.callModelRecovering(ctx, sid, sess, conn, messages, tools, phase, streams)
 		messages = rewritten
 		if err != nil {
@@ -1295,18 +1211,6 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 		}
 		nudged = false
 
-		// Before the calls enter history, so the transcript shows the read as it is done here.
-		_, hasShell, _ := a.tools.lookup("run_command")
-		for i, tc := range calls {
-			if _, ok, _ := a.tools.lookup(tc.Function.Name); ok || !hasShell || policy.terminals[tc.Function.Name] {
-				continue
-			}
-			if c, ok := canonicalCall(tc); ok {
-				slog.Info("tool alias", "from", tc.Function.Name, "args", tc.Function.Arguments, "to", c.Function.Arguments)
-				calls[i] = c
-			}
-		}
-
 		messages = append(messages, llmMessage{
 			Role:      "assistant",
 			Content:   text,
@@ -1322,10 +1226,8 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 		}
 		var failedThisRound bool
 		var roundRepeats []repeatedCall // this round's calls that repeated
-		hitStuck := false               // one of them was an output that ended an earlier step
 		roundStuck := true              // only if EVERY call this round reproduced known output
 
-		sess.markReplyStart()
 		for _, tc := range calls {
 			// Terminal payloads are already rendered: submit_plan's table, respond's text.
 			if !policy.terminals[tc.Function.Name] {
@@ -1336,19 +1238,11 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 			var content any
 			denied := policy.deny[tc.Function.Name]
 			key := callKey(tc)
-			before, wasStuck := stuckBefore[key]
 			switch {
 			case denied:
 				var msg string
 				tu, msg = a.denyToolCall(ctx, sid, phase, tc)
 				content = msg
-			// Once the step wrote something, the same call may answer differently: a re-check.
-			case wasStuck && repeats.changes == 0:
-				msg := "not run: an earlier attempt at this task ran exactly this call again and again until codehalter ended it, so it answers nothing new. Its output, which you already have:\n\n" +
-					before + "\n\nDo what the task asks with a different call; if the task asks you to look at a picture, call `screenshot` on it."
-				tcId := a.StartToolCall(withToolName(ctx, tc.Function.Name), sid, tc.Function.Name+" (repeated from an ended attempt)", "tool", nil)
-				a.FailToolCall(ctx, sid, tcId, "not run: this call ended an earlier attempt by repeating")
-				tu, content = a.recordToolUse(sid, tc, ToolUse{Output: msg, Failed: true, StartedAt: time.Now()}), msg
 			default:
 				if name := tc.Function.Name; phase == "execute" && (name == "run_command" || name == "run_background") {
 					for _, j := range a.jobsStoppedBy(sid, parseArgs(tc.Function.Arguments).str("command"), loopStart) {
@@ -1369,16 +1263,7 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 			if !repeats.sawAgain(tc, tu, changed) {
 				roundStuck = false
 			} else {
-				roundRepeats = append(roundRepeats, repeatedCall{key, tu.Output, fnvHash(repeatText(tc.Function.Arguments, tu.Output))})
-				hitStuck = hitStuck || repeats.hitStuck
-			}
-			if phase == "execute" && !denied {
-				switch name := tc.Function.Name; {
-				case isReadCall(name, tc.Function.Arguments):
-					readStreak++
-				case name == "edit_file", name == "write_file", name == "run_command", name == "run_background", name == "run_server":
-					readStreak, readNudged = 0, false
-				}
+				roundRepeats = append(roundRepeats, repeatedCall{key, tu.Output})
 			}
 			if policy.terminals[tc.Function.Name] && terminalName == "" {
 				terminalName, terminalMessage = tc.Function.Name, tu.Output
@@ -1462,17 +1347,6 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 			a.say(ctx, sid, "⚠ Stopping its own jobs before they finish: nudged the model to let one finish.\n")
 		}
 
-		// The nudge always comes first, even when one reply of parallel reads jumps past both marks.
-		if readStreak >= readStreakBail && readNudged {
-			return finish(fmt.Errorf("read %d calls in a row without an edit, a test or a build", readStreak))
-		}
-		if readStreak >= readStreakEscalate && !readNudged {
-			readNudged = true
-			messages = a.addCorrective(sid, messages, fmt.Sprintf(
-				"You have read for %d calls in a row without changing a file or running a test. Stop gathering: make the edit, run the test, or call `respond` with what blocks you. At %d reads in a row this subtask ends and is planned again.", readStreak, readStreakBail))
-			a.say(ctx, sid, "⚠ Reading without acting: nudged the model to act.\n")
-		}
-
 		if n := len(res.ToolUses); phase == "execute" && n >= nextStepBack {
 			nextStepBack = n + stepBackCalls
 			messages = a.addCorrective(sid, messages, fmt.Sprintf(stepBackText, n))
@@ -1490,19 +1364,12 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 			stuckCalls = append(stuckCalls, r)
 		}
 		if stuckRounds >= stuckBailRounds {
-			sess.recordStuck(roundRepeats)
 			// No error: the normal failure paths (replan, plan salvage) beat a hard error.
 			return finish(nil)
 		}
 		if !nudgedUI {
 			nudgedUI = true
 			a.say(ctx, sid, "⚠ Repeating with no new information: nudging the model to change course.\n")
-		}
-		if hitStuck {
-			// The call differs from the one that ended the earlier attempt; its answer does not.
-			messages = a.addCorrective(sid, messages,
-				"That output is the one an earlier attempt at this task got again and again until codehalter ended it. Changing the command does not change the answer. Do what the task asks with a different call; if it asks you to look at a picture, call `screenshot` on it.")
-			continue
 		}
 		messages = a.addCorrective(sid, messages, repeatCorrective(stuckCalls[max(0, len(stuckCalls)-3):]))
 	}
@@ -1515,42 +1382,8 @@ type fileState struct {
 	mode   os.FileMode // 0 when not known
 }
 
-// Files above this are not kept for the red-first check; a step that changed one is not checked.
-const redFirstMaxBytes = 4 << 20
-
-// redFirstTimeout bounds the run without the fix, or five times what the run with it took if
-// that is more. Without a fix for speed a test ran on for ten minutes, and a codehalter killed
-// meanwhile left the project without the fix. A run that does not end shows the difference too.
-var redFirstTimeout = time.Minute // a var so tests can lower it
-
-// dirtyFiles reads every file git reports as changed or new, by absolute path. Empty
-// outside a git work tree; a file too large to keep is there with a nil state.
-func dirtyFiles(cwd string) (root string, files map[string]*fileState) {
-	top, err := exec.Command("git", "-C", cwd, "rev-parse", "--show-toplevel").Output()
-	if err != nil {
-		return "", nil
-	}
-	root = strings.TrimSpace(string(top))
-	out, err := exec.Command("git", "-C", root, "status", "--porcelain=v1", "-z", "--untracked-files=all").Output()
-	if err != nil {
-		slog.Debug("red-first: git status", "err", err)
-		return "", nil
-	}
-	files = map[string]*fileState{}
-	entries := strings.Split(string(out), "\x00")
-	for i := 0; i < len(entries); i++ {
-		entry := entries[i]
-		if len(entry) < 4 || entry[2] != ' ' {
-			continue
-		}
-		if entry[0] == 'R' || entry[0] == 'C' {
-			i++ // the old path follows as a field of its own
-		}
-		path := filepath.Join(root, entry[3:])
-		files[path] = readState(path)
-	}
-	return root, files
-}
+// Files above this are not taken out for a check.
+const takeOutMaxBytes = 4 << 20
 
 // readState is nil for a file too large to keep or unreadable.
 func readState(path string) *fileState {
@@ -1558,7 +1391,7 @@ func readState(path string) *fileState {
 	if errors.Is(err, os.ErrNotExist) {
 		return &fileState{}
 	}
-	if err != nil || info.IsDir() || info.Size() > redFirstMaxBytes {
+	if err != nil || info.IsDir() || info.Size() > takeOutMaxBytes {
 		return nil
 	}
 	data, err := os.ReadFile(path)
@@ -1568,139 +1401,8 @@ func readState(path string) *fileState {
 	return &fileState{data: data, exists: true, mode: info.Mode().Perm()}
 }
 
-// headState is a clean file's content: the committed one, or none for a file git does not track.
-func headState(root, path string) *fileState {
-	rel, err := filepath.Rel(root, path)
-	if err != nil {
-		return nil
-	}
-	out, err := exec.Command("git", "-C", root, "show", "HEAD:"+filepath.ToSlash(rel)).Output()
-	var exit *exec.ExitError
-	if errors.As(err, &exit) {
-		return &fileState{}
-	}
-	if err != nil {
-		return nil
-	}
-	return &fileState{data: out, exists: true}
-}
-
 // testRunRe: a command line that runs tests, in the common runners.
 var testRunRe = regexp.MustCompile(`(?i)\b(?:test|tests|pytest|jest|vitest|rspec|ctest|phpunit|mocha|unittest)\b`)
-
-// trailingEchoRe: a test run followed by echo exit=$? always exits 0; without the echo it tells.
-var trailingEchoRe = regexp.MustCompile("\\s*;\\s*echo\\b[^;|&]*$")
-
-// docExts are not part of a fix: taking them out changes no test.
-var docExts = map[string]bool{".md": true, ".txt": true, ".rst": true, ".adoc": true}
-
-// testShowsFault is red before green. A step that changed tests and code and ended with a
-// green test run is run once more with its code changes taken out (its test changes stay).
-// A test that still passes then does not show what the step fixed or added: the cause can be
-// elsewhere, as when a model rebuilt the release packaging for tab icons that the code never
-// set, and wrote a test that passed before and after. It returns the failure reason, or "".
-// The files are put back whatever happens.
-func (a *agent) testShowsFault(ctx context.Context, sid, root string, before map[string]*fileState, uses []ToolUse) string {
-	sess := a.getSession(sid)
-	if sess == nil || root == "" {
-		return ""
-	}
-	cmd, limit := "", redFirstTimeout
-	for i := len(uses) - 1; i >= 0 && cmd == ""; i-- {
-		if u := uses[i]; u.Name == "run_command" {
-			c := parseArgs(u.Input).str("command")
-			// A look at the log of an earlier run names "test" too, and is no run.
-			if !testRunRe.MatchString(c) || onlyReads(c) {
-				continue
-			}
-			// A pipeline or a sequence reports its last command's exit, so it cannot tell red
-			// from green: all 3 firings in a 36-run replay were a go test followed by ; echo
-			// and more, each costing a replan for nothing.
-			c = trailingEchoRe.ReplaceAllString(c, "")
-			if strings.ContainsAny(c, "|;") {
-				return ""
-			}
-			cmd, limit = c, max(limit, 5*time.Duration(u.DurationMs)*time.Millisecond)
-		}
-	}
-	if cmd == "" {
-		return ""
-	}
-	_, after := dirtyFiles(sess.Cwd)
-	var code, tests []string
-	was := map[string]*fileState{}
-	for _, path := range slices.Sorted(maps.Keys(mergeKeys(before, after))) {
-		old, ok := before[path]
-		if !ok {
-			old = headState(root, path)
-		}
-		now := readState(path)
-		if old == nil || now == nil {
-			if old == nil && now == nil {
-				continue // too large to compare, and too large to take out
-			}
-			return "" // one side unknown: no clean way to take the step's change out
-		}
-		if old.exists == now.exists && bytes.Equal(old.data, now.data) {
-			continue
-		}
-		rel, _ := filepath.Rel(root, path)
-		switch {
-		case strings.HasPrefix(path, filepath.Join(sess.Cwd, ".codehalter")+string(filepath.Separator)):
-			// codehalter's own session files, written all through the step
-		case isTestPath(rel):
-			tests = append(tests, rel)
-		case !docExts[strings.ToLower(filepath.Ext(rel))]:
-			code = append(code, rel)
-			was[path] = old
-		}
-	}
-	if len(tests) == 0 || len(code) == 0 {
-		return ""
-	}
-	now := map[string]*fileState{}
-	for path := range was {
-		now[path] = readState(path)
-	}
-	putBack, err := takeOut(sess.Cwd, limit, now, was)
-	if err != nil {
-		slog.Warn("red-first: could not take the change out", "err", err)
-		return ""
-	}
-	defer func() {
-		if err := putBack(); err != nil {
-			slog.Error("red-first: could not put a file back", "err", err)
-			a.say(context.Background(), sid, fmt.Sprintf("⚠️ could not put back this step's changes after the red-first check: %v\n", err))
-		}
-	}()
-	a.say(ctx, sid, fmt.Sprintf("🧪 Does the test show the fault? Running `%s` with this step's changes to %s taken out, its tests kept\n", cmd, strings.Join(code, ", ")))
-	cctx, cancel := context.WithTimeout(ctx, limit)
-	defer cancel()
-	passed, _, took := a.runCheckCommand(cctx, sid, sess.Cwd, "Checking without the fix: "+cmd, cmd)
-	slog.Info("red-first check", "cmd", cmd, "code", code, "tests", tests, "passed_without", passed, "took", took)
-	if ctx.Err() != nil || !passed {
-		switch {
-		case ctx.Err() != nil:
-		case cctx.Err() != nil:
-			a.say(ctx, sid, fmt.Sprintf("🧪 it does not end without the change (stopped after %s): that shows the difference too\n", took))
-		default:
-			a.say(ctx, sid, fmt.Sprintf("🧪 it fails without the change (%s), as it should\n", took))
-		}
-		return ""
-	}
-	a.say(ctx, sid, fmt.Sprintf("🧪 it passes without the change too (%s): the test does not show the fault\n", took))
-	return fmt.Sprintf("red before green failed: `%s` passes with this step's changes to %s taken out (its test changes to %s kept), so those tests do not show what the step fixed. Either they do not check the reported fault, or the fault is elsewhere and the change does not touch it. Reproduce the fault first: a test or check that FAILS on the code as it was, then the fix that turns it green",
-		cmd, strings.Join(code, ", "), strings.Join(tests, ", "))
-}
-
-func mergeKeys(a, b map[string]*fileState) map[string]*fileState {
-	out := maps.Clone(a)
-	if out == nil {
-		out = map[string]*fileState{}
-	}
-	maps.Copy(out, b)
-	return out
-}
 
 // putState writes st back, or removes the file when st says it was not there.
 func putState(path string, st *fileState) error {

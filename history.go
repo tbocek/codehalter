@@ -103,7 +103,7 @@ func (a *agent) scheduleSummaryFold(sess *Session, summary string) {
 		defer cancel()
 		out, _, _, err := a.llmStream(ctx, sess.ID, conn, []llmMessage{{
 			Role: "user", Content: prompt + "\n\n" + clipBytes(summary, maxLLMInputBytes),
-		}}, nil, nil, nil, nil)
+		}}, nil, nil, nil)
 		out = strings.TrimSpace(out)
 		// On failure the next compaction concatenates: growing beats losing the record.
 		if err != nil || out == "" || len(out) >= len(summary) {
@@ -255,7 +255,7 @@ func (a *agent) askForNotes(ctx context.Context, sess *Session, conn *LLMConnect
 	ask := conn.withBody("tool_choice", nil) // a copy; the key is removed below
 	delete(ask.Params, "tool_choice")
 	ask.cacheLineage = false
-	notes, calls, _, err := a.llmStream(ctx, sess.ID, ask, append(slices.Clone(messages), llmMessage{Role: "user", Content: instruction}), tools, nil, nil, nil)
+	notes, calls, _, err := a.llmStream(ctx, sess.ID, ask, append(slices.Clone(messages), llmMessage{Role: "user", Content: instruction}), tools, nil, nil)
 	if err != nil {
 		return "", err
 	}
@@ -304,7 +304,7 @@ func (a *agent) summariseSlice(ctx context.Context, sess *Session, conn *LLMConn
 			"Do NOT repeat any of it: summarise ONLY the exchange below."
 	}
 	full := prompt + "\n" + clipBytes(turnBuf.String(), maxLLMInputBytes)
-	out, _, _, err := a.llmStream(ctx, sess.ID, conn, []llmMessage{{Role: "user", Content: full}}, nil, nil, nil, nil)
+	out, _, _, err := a.llmStream(ctx, sess.ID, conn, []llmMessage{{Role: "user", Content: full}}, nil, nil, nil)
 	if err != nil || strings.TrimSpace(out) == "" {
 		// Warn, not Debug: a compaction without notes silently degrades every later one.
 		slog.Warn("summarise: llm call failed", "sid", sess.ID, "server", conn.Server, "err", err)
@@ -456,24 +456,4 @@ func (a *agent) contextBefore(sess *Session, to int, pictures bool) []llmMessage
 	}
 
 	return messages
-}
-
-// longStepTokens: each time a step has grown by this much, its check runs and a passing state is
-// saved. A var so tests can lower it.
-var longStepTokens = 40_000
-
-// checkLongStep keeps a passing state from the middle of a long step. The history stays as it is:
-// only a full context or an idle session shortens it. It used to be cut here, after every long or
-// failed step too; the server then read up to 30k tokens again, because it resumes only at a few
-// saved points, and a long history cost no time (125 to 140 tokens/s up to 140k tokens).
-func (a *agent) checkLongStep(ctx context.Context, sess *Session) {
-	first, last := sess.stepSize()
-	if last < sess.checkedAt {
-		sess.checkedAt = last // compacted
-	}
-	if first == 0 || last-max(first, sess.checkedAt) < longStepTokens {
-		return
-	}
-	sess.checkedAt = last
-	a.runPlanCheck(ctx, sess, "long step")
 }

@@ -206,7 +206,7 @@ func (r *specRun) lookAtPicture(ctx context.Context, conn *LLMConnection, pic, r
 	}}}
 	tctx, cancel := context.WithTimeout(ctx, specPictureTimeout)
 	defer cancel()
-	out, _, _, err := r.a.llmStream(tctx, r.sid, conn, msgs, nil, nil, nil, nil)
+	out, _, _, err := r.a.llmStream(tctx, r.sid, conn, msgs, nil, nil, nil)
 	if err != nil {
 		return v, err
 	}

@@ -260,42 +260,6 @@ func TestEditFileSeveralEdits(t *testing.T) {
 	}
 }
 
-// Calls batched in one reply, a tool in between, another file, a failed call or
-// an existing list get no note.
-func TestBatchHints(t *testing.T) {
-	_, s := newTestAgent(t)
-	call := func(name, args string, failed bool) (string, string) {
-		s.markReplyStart() // one call per reply, the unbatched case
-		return s.batchHint(name, args, failed)
-	}
-	s.markReplyStart()
-	s.batchHint("edit_file", `{"path":"x.rs","old_text":"p","new_text":"q"}`, false)
-	if got, _ := s.batchHint("edit_file", `{"path":"x.rs","old_text":"r","new_text":"s"}`, false); got != "" {
-		t.Errorf("a batched second edit got a note: %q", got)
-	}
-	s.batchHint("run_command", `{"command":"ls"}`, false)
-	call("edit_file", `{"path":"y.rs","old_text":"a","new_text":"b"}`, false)
-	if got, _ := call("edit_file", `{"path":"y.rs","old_text":"a","new_text":"b"}`, false); got != "" {
-		t.Errorf("an identical repeat got a batching note, which hides the repeat: %q", got)
-	}
-
-	call("run_command", `{"command":"ls"}`, false)
-	if got, _ := call("edit_file", `{"path":"w.rs","old_text":"a","new_text":"b"}`, false); got != "" {
-		t.Errorf("first edit got a hint: %q", got)
-	}
-	if got, _ := call("edit_file", `{"path":"other.rs","old_text":"c","new_text":"d"}`, false); got != "" {
-		t.Errorf("edits to two files got a hint: %q", got)
-	}
-	if got, _ := call("edit_file", `{"path":"other.rs","old_text":"x","new_text":"y"}`, true); got != "" {
-		t.Errorf("a failed edit got a hint: %q", got)
-	}
-	call("edit_file", `{"path":"w.rs","old_text":"a","new_text":"b"}`, false)
-	got, told := call("edit_file", `{"path":"w.rs","start":"fn z(","end":"} // z","new_text":"fn z() {}"}`, false)
-	if !strings.Contains(got, `{"path": "w.rs", "edits": [{"new_text":"b","old_text":"a"}, {"end":"} // z","new_text":"fn z() {}","start":"fn z("}]}`) || !strings.Contains(told, "several edits to w.rs") {
-		t.Errorf("edit hint = %q / %q", got, told)
-	}
-}
-
 // edit_file strips the `N|` numbers from a snippet copied with them.
 func TestEditFileStripsLineNumbers(t *testing.T) {
 	a, s := newTestAgent(t)
@@ -607,25 +571,6 @@ func TestEditBlockWithBracketInMultiLineString(t *testing.T) {
 	got, err := os.ReadFile(path)
 	if want := "function page() {\n  return 2;\n}" + rest; err != nil || string(got) != want {
 		t.Errorf("%s (%v)\ngot  %q\nwant %q", tu.Output, err, got, want)
-	}
-}
-
-func TestRewriteNoteCountsUnchangedLines(t *testing.T) {
-	var old strings.Builder
-	for i := range 100 {
-		fmt.Fprintf(&old, "line %d\n", i)
-	}
-	if got := rewriteNote(old.String(), strings.Replace(old.String(), "line 7\n", "line seven\n", 1)); !strings.Contains(got, "99 of its 100 lines") {
-		t.Errorf("one changed line of 100: %q", got)
-	}
-	if got := rewriteNote(old.String(), strings.Repeat("all new\n", 100)); got != "" {
-		t.Errorf("a real rewrite got a note: %q", got)
-	}
-	if got := rewriteNote("", old.String()); got != "" {
-		t.Errorf("a new file got a note: %q", got)
-	}
-	if got := rewriteNote("a\nb\n", "a\nb\nc\n"); got != "" {
-		t.Errorf("a small file got a note: %q", got)
 	}
 }
 

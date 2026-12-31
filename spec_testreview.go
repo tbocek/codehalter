@@ -81,7 +81,7 @@ func (r *specRun) reviewTests(ctx context.Context, item, base string, ch specCha
 	})
 	tctx, cancel := context.WithTimeout(ctx, specTestReviewTimeout)
 	defer cancel()
-	reply, _, _, err := r.a.llmStream(tctx, r.sid, conn, []llmMessage{{Role: "user", Content: prompt}}, nil, nil, nil, nil)
+	reply, _, _, err := r.a.llmStream(tctx, r.sid, conn, []llmMessage{{Role: "user", Content: prompt}}, nil, nil, nil)
 	var v struct {
 		Findings []specTestFinding `json:"findings"`
 	}

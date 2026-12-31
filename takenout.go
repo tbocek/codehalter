@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-// takenOutFile notes the files a check has taken a change out of (red before green, the /spec
+// takenOutFile notes the files a check has taken a change out of (the /spec
 // mutants), so that a codehalter killed meanwhile does not leave the project without the change:
 // the next prompt puts it back.
 const takenOutFile = "taken-out.json"

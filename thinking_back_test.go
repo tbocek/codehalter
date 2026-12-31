@@ -89,18 +89,6 @@ func TestCutOffThinkingGoesBack(t *testing.T) {
 	}
 }
 
-// Thinking that is kept makes the prompt longer, but says nothing about how much a step has done.
-func TestStepSizeLeavesThinkingOut(t *testing.T) {
-	s := &Session{Messages: []Message{
-		{Role: "user", Content: "EXECUTION phase: go"},
-		{Role: "assistant", Thinking: strings.Repeat("abcd", 30_000), PromptTokens: 1_000, ToolUses: []ToolUse{{Name: "x"}}},
-		{Role: "assistant", Thinking: "short", PromptTokens: 33_000, ToolUses: []ToolUse{{Name: "x"}}},
-	}}
-	if first, last := s.stepSize(); first != 1_000 || last != 3_000 {
-		t.Errorf("stepSize = %d, %d; want 1000, 3000", first, last)
-	}
-}
-
 // A server that does not know the field must not end the turn: it is asked again without it.
 func TestThinkingRefusedByTheServer(t *testing.T) {
 	var bodies []string
@@ -123,7 +111,7 @@ func TestThinkingRefusedByTheServer(t *testing.T) {
 	conn := &LLMConnection{Server: ts.URL, Model: "m"}
 	msgs := []llmMessage{{Role: "user", Content: "go"}, {Role: "assistant", Content: "hm", Thinking: "a design"}, {Role: "user", Content: "on"}}
 	for range 2 {
-		text, _, _, err := a.llmStream(context.Background(), s.ID, conn, msgs, nil, nil, nil, nil)
+		text, _, _, err := a.llmStream(context.Background(), s.ID, conn, msgs, nil, nil, nil)
 		if err != nil || text != "done" {
 			t.Fatalf("text %q, err %v; want the reply to the request without thinking", text, err)
 		}

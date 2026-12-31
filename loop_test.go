@@ -202,59 +202,6 @@ func TestStuckLadderFuzzyOutput(t *testing.T) {
 	}
 }
 
-// A step ended for repeating one call hands it on: the turn's next step gets
-// that call's output back instead of a run, until it writes something. On one
-// /spec item five replanned steps each opened with the grep that ended the one before.
-func TestStuckCallIsNotRunAgainInTheSameTurn(t *testing.T) {
-	const toolName = "same_probe_test_tool"
-	runs := 0
-	a, s := newTestAgent(t)
-	a.tools.add(fakeTool(toolName, func(string) (string, bool) {
-		runs++
-		return "13:![The Cut page](img/05-cut.png)", false
-	}))
-	a.mainSlotTokens.Store(85248)
-	call := sseToolCall("c1", toolName, `{}`)
-	var step1 []string
-	for range 1 + stuckBailRounds {
-		step1 = append(step1, call)
-	}
-	write, _ := json.Marshal(map[string]string{"path": "note.txt", "content": "changed\n"})
-	mock := newMockLLM(t, append(step1,
-		sseToolCall("v1", toolName, `{"log":"snap73"}`), // varied: runs, and its answer is the stuck one
-		call, // the same call again: not run
-		sseToolCall("w1", "write_file", string(write)),
-		call, // after a write it is a re-check: runs
-		sseToolCall("r1", respondToolName, `{"message":"done"}`),
-	)...)
-	defer mock.Close()
-	step := func() toolLoopResult {
-		t.Helper()
-		res, err := a.runToolLoopSeeded(context.Background(), s.ID, mock.conn(),
-			[]llmMessage{{Role: "user", Content: "look at the picture"}}, phasePolicy{terminals: map[string]bool{respondToolName: true}}, "execute", false, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return res
-	}
-	if res := step(); res.Terminal != "" || runs != 1+stuckBailRounds {
-		t.Fatalf("step 1: terminal=%q runs=%d, want ended after %d runs", res.Terminal, runs, 1+stuckBailRounds)
-	}
-	if res := step(); res.Terminal != respondToolName {
-		t.Fatalf("step 2 did not finish: %+v", res)
-	}
-	if runs != 3+stuckBailRounds {
-		t.Errorf("runs = %d, want %d: the varied call ran, the same one was refused once, then ran after the write", runs, 3+stuckBailRounds)
-	}
-	if got := mock.request(len(step1) + 1); !strings.Contains(fmt.Sprint(got["messages"]), "Changing the command does not change the answer") {
-		t.Errorf("the varied call with the stuck answer got no note:\n%v", got["messages"])
-	}
-	if got := mock.request(len(step1) + 2); !strings.Contains(fmt.Sprint(got["messages"]), "not run: an earlier attempt at this task ran exactly this call") ||
-		!strings.Contains(fmt.Sprint(got["messages"]), "img/05-cut.png") {
-		t.Errorf("the refused call did not carry the note and the earlier output:\n%v", got["messages"])
-	}
-}
-
 // A wire-only corrective would drop out of the MIDDLE of history on the next rebuild.
 func TestAddCorrectiveSurvivesRebuild(t *testing.T) {
 	a, s := newTestAgent(t)
@@ -570,36 +517,6 @@ func TestPlanSubmitPlanSeparatesAnswer(t *testing.T) {
 	}
 	if !strings.Contains(res.Content, "Active servers: gopls.") {
 		t.Errorf("res.Content should carry the prose answer separately: got %q", res.Content)
-	}
-}
-
-// An execute loop that only reads is nudged and moved to the thinking sampler at
-// readStreakEscalate, and ends at readStreakBail with a reason the replan sees.
-func TestToolLoopEndsAReadOnlyStreak(t *testing.T) {
-	a, s := newTestAgent(t)
-	withTools(a, fakeTool("read_file", func(args string) (string, bool) {
-		return "the text of " + parseArgs(args).str("path"), false
-	}))
-	var resp []string
-	for i := range readStreakBail + 5 {
-		resp = append(resp, sseToolCall(fmt.Sprintf("c%d", i), "read_file", fmt.Sprintf(`{"path":"file%c%c.rs"}`, 'a'+i/26, 'a'+i%26)))
-	}
-	mock := newMockLLM(t, resp...)
-	defer mock.Close()
-	a.settings = Settings{LLM: []LLMConnection{{Server: mock.ts.URL, Model: "m",
-		Params: map[string]any{"temperature": 1.0}}}}
-
-	_, err := a.runToolLoopSeeded(context.Background(), s.ID, a.llmConn(),
-		[]llmMessage{{Role: "user", Content: "go"}}, phasePolicy{terminals: map[string]bool{respondToolName: true}}, "execute", true, 0)
-	if err == nil || !strings.Contains(err.Error(), "in a row without an edit") {
-		t.Fatalf("err = %v, want the read-streak bail", err)
-	}
-	if got := mock.callCount(); got != readStreakBail {
-		t.Errorf("model calls = %d, want %d", got, readStreakBail)
-	}
-	next := mock.request(readStreakEscalate)
-	if fmt.Sprint(next["messages"]) == "" || !strings.Contains(fmt.Sprint(next["messages"]), "You have read for 20 calls") {
-		t.Error("the call after the escalate threshold carries no nudge")
 	}
 }
 
@@ -951,39 +868,6 @@ func TestSteerAndNoteShareOneMessage(t *testing.T) {
 	}
 }
 
-// Once, as a user message; the execute phase never sees it.
-func TestPlanRoundNudgeAsksToSubmit(t *testing.T) {
-	a, s := newTestAgent(t)
-	withTools(a, fakeTool("read_file", func(string) (string, bool) { return "hit", false }))
-	var resp []string
-	for i := 0; i <= planRoundNudge+1; i++ {
-		resp = append(resp, sseToolCall(fmt.Sprintf("c%d", i), "read_file", fmt.Sprintf(`{"path":"f%d.rs"}`, i)))
-	}
-	resp = append(resp, sseText("done"))
-	mock := newMockLLM(t, resp...)
-	defer mock.Close()
-	a.settings = Settings{LLM: []LLMConnection{{Server: mock.ts.URL, Model: "test-model"}}}
-
-	if _, err := a.runToolLoopSeeded(context.Background(), s.ID, a.llmConn(),
-		[]llmMessage{{Role: "user", Content: "plan"}}, phasePolicy{}, "plan", false, 0); err != nil {
-		t.Fatalf("runToolLoop: %v", err)
-	}
-	nudges := 0
-	for i := 0; i < mock.callCount(); i++ {
-		msgs, _ := mock.request(i)["messages"].([]any)
-		last, _ := msgs[len(msgs)-1].(map[string]any)
-		if c, _ := last["content"].(string); last["role"] == "user" && strings.Contains(c, "Call `submit_plan` NOW") {
-			nudges++
-			if i != planRoundNudge {
-				t.Errorf("nudge arrived before call %d, want before call %d", i, planRoundNudge)
-			}
-		}
-	}
-	if nudges != 1 {
-		t.Errorf("nudges = %d, want exactly 1", nudges)
-	}
-}
-
 // User input resumes the parked loop, which may park again; only after the job
 // exits does a respond end the turn.
 func TestToolLoopParksOnRespondWhileJobRuns(t *testing.T) {
@@ -1221,36 +1105,11 @@ func TestPlanRedoIsAPlan(t *testing.T) {
 	}
 }
 
-// read A, read B, read B: the first B carries a batching note the second does
-// not, and the second must still count as a repeat.
-func TestStuckLadderSeesRepeatPastBatchNote(t *testing.T) {
-	a, s := newTestAgent(t)
-	rt := newRepetitionTracker("", nil)
-	for _, name := range []string{"a.toml", "b.toml"} {
-		if err := os.WriteFile(filepath.Join(s.Cwd, name), []byte("k = 1\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	read := func(path string) bool {
-		s.markReplyStart()
-		var tc toolCall
-		tc.Function.Name = "read_file"
-		tc.Function.Arguments = fmt.Sprintf(`{"path":%q}`, path)
-		tu, _ := a.runToolCall(context.Background(), s.ID, tc)
-		return rt.sawAgain(tc, tu, false)
-	}
-	read("a.toml")
-	read("b.toml")
-	if !read("b.toml") {
-		t.Error("the first identical re-read after a batching note did not count as a repeat")
-	}
-}
-
 // Repeats are judged by what came back, so a varied call with the same answer is
 // caught with no parsing of the command: a new echo label, a counter or a letter in
 // a log name (renders of one screen ran 98, 135 and 93 times that way).
 func TestStuckLadderJudgesByTheAnswer(t *testing.T) {
-	rt := newRepetitionTracker("", nil)
+	rt := newRepetitionTracker("")
 	run := func(cmd, out string) bool {
 		var tc toolCall
 		tc.Function.Name = "run_command"
@@ -1288,7 +1147,7 @@ func TestStuckLadderJudgesByTheAnswer(t *testing.T) {
 
 // A change to the project makes a command's answer new (a re-check), not a read's.
 func TestStuckLadderResetsOnAChange(t *testing.T) {
-	rt := newRepetitionTracker("", nil)
+	rt := newRepetitionTracker("")
 	mk := func(name, args string) toolCall {
 		var tc toolCall
 		tc.Function.Name, tc.Function.Arguments = name, args
@@ -1398,7 +1257,7 @@ func TestStuckLadderSeesAFlipFlop(t *testing.T) {
 			}
 		}
 		write("if (n == 0) store();\n")
-		rt := newRepetitionTracker(dir, nil)
+		rt := newRepetitionTracker(dir)
 		call := func(cmd, body, out string) bool {
 			write(body)
 			var tc toolCall
@@ -1691,62 +1550,6 @@ func TestToolLoopFoldsOnContextFull(t *testing.T) {
 	}
 }
 
-// Red before green: a step that changed a test and code, and ended green, runs its test
-// once more without the code change. A test that fails then shows the fault; one that
-// still passes fails the step, with the reason the planner gets. The code change is put
-// back either way, and a file the user had changed before the step is taken back to the
-// user's version, not to git's.
-func TestExecutorTestMustFailWithoutTheFix(t *testing.T) {
-	for _, tc := range []struct {
-		name, test string // the test file the step writes; "" writes none
-		reason     string
-	}{
-		{"the test shows the fault", `test "$(cat src/value.dat)" = 2`, ""},
-		{"the test passes without the fix", "true", "red before green failed: `sh tests/check.sh` passes with this step's changes to src/value.dat taken out (its test changes to tests/check.sh kept)"},
-		{"no test changed", "", ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			seen := filepath.Join(t.TempDir(), "seen.log")
-			writes := map[string]string{"src/value.dat": "2\n"}
-			if tc.test != "" {
-				writes["tests/check.sh"] = fmt.Sprintf("cat src/value.dat >> %q\n%s\n", seen, tc.test)
-			}
-			var resp []string
-			for path, body := range writes {
-				args, _ := json.Marshal(map[string]string{"path": path, "content": body})
-				resp = append(resp, sseToolCall("w"+path, "write_file", string(args)))
-			}
-			resp = append(resp, sseToolCall("t", "run_command", `{"command":"sh tests/check.sh"}`), sseToolCall("r", respondToolName, `{"message":"fixed"}`))
-			a, s, _ := planPhaseAgent(t, resp...)
-			writeTree(t, s.Cwd, map[string]string{"src/value.dat": "0\n", "tests/check.sh": "true\n", "notes.txt": "mine\n"})
-			gitInit(t, s.Cwd)
-			writeTree(t, s.Cwd, map[string]string{"src/value.dat": "1\n", "notes.txt": "mine, edited\n"}) // the user's, before the step
-			a.tools.add(
-				fakeTool("write_file", func(args string) (string, bool) {
-					p := parseArgs(args)
-					writeTree(t, s.Cwd, map[string]string{p.str("path"): p.str("content")})
-					return "written", false
-				}),
-				fakeTool("run_command", func(string) (string, bool) { return "exit 0\n\nok", false }),
-			)
-
-			out := a.runExecutePhase(context.Background(), s.ID, subtask{Description: "make value 2"}, 0, 1)
-			if out.Success != (tc.reason == "") || !strings.HasPrefix(out.Reason, tc.reason) {
-				t.Errorf("success=%v reason=%q, want reason %q", out.Success, out.Reason, tc.reason)
-			}
-			for path, want := range map[string]string{"src/value.dat": "2\n", "notes.txt": "mine, edited\n"} {
-				if got, _ := os.ReadFile(filepath.Join(s.Cwd, path)); string(got) != want {
-					t.Errorf("%s after the step = %q, want %q", path, got, want)
-				}
-			}
-			got, _ := os.ReadFile(seen)
-			if want := map[bool]string{true: "1\n", false: ""}[tc.test != ""]; string(got) != want {
-				t.Errorf("the check ran the test on value %q, want %q (the user's 1, not git's 0)", got, want)
-			}
-		})
-	}
-}
-
 // Only the user starts /spec: a `redo` from an ordinary turn is sent back, and the
 // fields that wrote a new spec are gone from the tool.
 func TestPlanRedoOutsideTheAuditRetries(t *testing.T) {
@@ -1856,72 +1659,6 @@ func TestRespondFailedFailsTheSubtask(t *testing.T) {
 		if out.Reason != tc.reason || out.Success != (tc.reason == "") {
 			t.Errorf("%s: success %v, reason %q", tc.name, out.Success, out.Reason)
 		}
-	}
-}
-
-func TestTrailingEchoComesOffTheTestRun(t *testing.T) {
-	for in, want := range map[string]string{
-		`just test > /tmp/t.log 2>&1; echo "exit=$?"`: "just test > /tmp/t.log 2>&1",
-		"just test":                     "just test",
-		"just test; echo a; just build": "just test; echo a; just build",
-	} {
-		if got := trailingEchoRe.ReplaceAllString(in, ""); got != want {
-			t.Errorf("%q -> %q, want %q", in, got, want)
-		}
-	}
-}
-
-// Red-first judges a run by its exit: the recommended echo form is run without the echo, a
-// look at the log is no run, and a pipeline cannot tell.
-func TestRedFirstReadsTheRealRun(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		cmds []string
-		want string // part of the reason, "" for a pass
-	}{
-		{"echo form, red without the fix", []string{`sh tests/red.sh; echo "exit=$?"`}, ""},
-		{"last look at a log is skipped", []string{"sh tests/ok.sh", "tail -5 /tmp/test.log"}, "red before green failed"},
-		{"a sequence is not judged", []string{`sh tests/ok.sh; echo "exit=$?"; git diff --stat`}, ""},
-		{"a pipeline is not judged", []string{"sh tests/ok.sh | tail -3"}, ""},
-	} {
-		dir := gitRepo(t, map[string]string{"src/a.dat": "old\n", "tests/a_test.txt": "old\n", "tests/ok.sh": "true\n", "tests/red.sh": "grep -q fixed src/a.dat\n"})
-		a, s := newTestAgent(t)
-		s.Cwd = dir
-		_, before := dirtyFiles(dir)
-		for _, f := range []string{"src/a.dat", "tests/a_test.txt"} {
-			if err := os.WriteFile(filepath.Join(dir, f), []byte("fixed\n"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}
-		var uses []ToolUse
-		for _, c := range tc.cmds {
-			in, _ := json.Marshal(map[string]string{"command": c})
-			uses = append(uses, ToolUse{Name: "run_command", Input: string(in)})
-		}
-		got := a.testShowsFault(context.Background(), s.ID, dir, before, uses)
-		if (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) {
-			t.Errorf("%s: reason %q, want %q", tc.name, got, tc.want)
-		}
-	}
-}
-
-// A fix for speed: its test hardly ends without it, and was given ten minutes.
-func TestRedFirstStopsARunThatDoesNotEnd(t *testing.T) {
-	old := redFirstTimeout
-	redFirstTimeout = 300 * time.Millisecond
-	defer func() { redFirstTimeout = old }()
-	dir := gitRepo(t, map[string]string{"src/a.dat": "old\n", "tests/a_test.txt": "old\n", "tests/slow.sh": "grep -q fixed src/a.dat || sleep 60\n"})
-	a, s := newTestAgent(t)
-	s.Cwd = dir
-	_, before := dirtyFiles(dir)
-	writeTree(t, dir, map[string]string{"src/a.dat": "fixed\n", "tests/a_test.txt": "fixed\n"})
-	start := time.Now()
-	got := a.testShowsFault(context.Background(), s.ID, dir, before, []ToolUse{{Name: "run_command", Input: `{"command":"sh tests/slow.sh"}`, DurationMs: 20}})
-	if took := time.Since(start); got != "" || took > 20*time.Second {
-		t.Errorf("reason %q after %s, want none soon", got, took)
-	}
-	if now, _ := os.ReadFile(filepath.Join(dir, "src/a.dat")); string(now) != "fixed\n" {
-		t.Errorf("the fix was not put back: %q", now)
 	}
 }
 
