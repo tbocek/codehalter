@@ -786,8 +786,8 @@ func TestSaysDone(t *testing.T) {
 }
 
 // No count ends the asking. What ends it: the planner names the work an earlier check
-// already named, names work with no words of the request behind it, or the last round
-// of remaining work changed no file.
+// already named, names work with no words of the request behind it, or the last maxIdleRounds
+// rounds of remaining work changed no file.
 func TestCompletionCheckEndsOnRepeatsPolishAndIdleRounds(t *testing.T) {
 	first := sseToolCall("p", submitPlanToolName, `{"subtasks":[{"description":"write the baseline copy program"}]}`)
 	write := sseToolCall("w", "write_file", `{"path":"a.txt","content":"x"}`)
@@ -822,9 +822,10 @@ func TestCompletionCheckEndsOnRepeatsPolishAndIdleRounds(t *testing.T) {
 			more("add an order-2 context model", "compresses as well as possible"), write, ok,
 			sseToolCall("d", submitPlanToolName, `{"answer":"done"}`), doc},
 			""},
-		{"one round that changed no file goes on, two in a row end it", []string{first, write, ok,
+		{"two rounds in a row that changed no file go on, the third ends it", []string{first, write, ok,
 			more("measure against gzip and xz", "as well as possible"), ok,
-			more("try a four-byte hash in a scratch copy", "as well as possible"), ok, doc},
+			more("try a four-byte hash in a scratch copy", "as well as possible"), ok,
+			more("sort the blocks before the entropy coder", "as well as possible"), ok, doc},
 			"changed no file"},
 	}
 	for _, c := range cases {
@@ -846,6 +847,24 @@ func TestCompletionCheckEndsOnRepeatsPolishAndIdleRounds(t *testing.T) {
 				t.Errorf("the check does not quote the request")
 			}
 		})
+	}
+}
+
+// A model has no clock: every check says how long the work has gone on. The rule for a request
+// without an end puts "until the session ends" above a round without a gain.
+func TestCompletionCheckTellsTheTimeAndLetsTheUserSetTheEnd(t *testing.T) {
+	_, s, _ := planPhaseAgent(t)
+	const request = "Keep improving it for 2 hours."
+	s.AddUser(request)
+	first := s.completionCheckText(request, 16*time.Minute+40*time.Second)
+	for _, want := range []string{"for 16 minutes", "until the session ends", "never answer \"done\" before that", "three different ideas"} {
+		if !strings.Contains(first, want) {
+			t.Errorf("the first check lacks %q", want)
+		}
+	}
+	s.AddUser(first)
+	if later := s.completionCheckText(request, 31*time.Minute); !strings.Contains(later, "every subtask of this round passed") || !strings.Contains(later, "for 31 minutes") {
+		t.Errorf("a later check does not tell the time: %s", later)
 	}
 }
 

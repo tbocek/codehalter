@@ -32,8 +32,13 @@ const (
 // (not yet done)", and an executor that wrote "Task 3 was not completed" without `failed`
 // ended another. No count ends the asking: an open-ended request ("as well as possible")
 // is worked on while the planner can tie more work to the request's own words, the work
-// is not what an earlier check already named, and one of the last two rounds changed something.
+// is not what an earlier check already named, and one of the last maxIdleRounds rounds changed
+// something.
 const completionCheckMark = "COMPLETION CHECK"
+
+// maxIdleRounds is how many rounds of remaining work in a row may change no file. It is the
+// number of ideas the completion check asks for: with fewer the last one is never tried.
+const maxIdleRounds = 3
 
 // The first check quotes the request and its rules in full, and so does one after a compaction
 // took them out of the history. Later ones point there: in a turn of 26 rounds the copies were
@@ -42,19 +47,25 @@ const completionCheckMark = "COMPLETION CHECK"
 // It asks for a try of its own because the executor's tests share the executor's mistake:
 // asked only to read the request again, the planner said "done" over 12 of 17 unfinished
 // results, and over none with this wording. "Name the proof for each part" reran the known tests.
-func (s *Session) completionCheckText(request string) string {
+//
+// The rule for a request without an end puts the user's words first. It said that one round
+// without a gain is enough, and runs told to "keep improving until the session ends" quoted that
+// sentence and stopped after a third of their time, once after a round of tests only. worked is
+// there because a model has no clock: "for 2 hours" means nothing without it.
+func (s *Session) completionCheckText(request string, worked time.Duration) string {
+	clock := fmt.Sprintf("You have worked on it for %d minutes.", int(worked.Minutes()))
 	quote := "<request>\n" + request + "\n</request>"
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, m := range s.Messages[min(s.turnStartIdx, len(s.Messages)):] {
 		if m.Role == "user" && strings.Contains(m.Content, quote) {
-			return completionCheckMark + ": every subtask of this round passed. Decide again by the <request> and the rules of the first " + completionCheckMark + " above: `submit_plan` with the `subtasks` still needed and their `request_quote`, or no subtasks and `answer` set to \"done\"."
+			return completionCheckMark + ": every subtask of this round passed. Decide again by the <request> and the rules of the first " + completionCheckMark + " above: `submit_plan` with the `subtasks` still needed and their `request_quote`, or no subtasks and `answer` set to \"done\". " + clock
 		}
 	}
 	return completionCheckMark + ": every subtask passed and the turn is about to end. The user's request, word for word:\n\n" + quote + "\n\n" +
 		"Read it once more. Before you decide, use the result once yourself with `run_command` (a page: with `screenshot`), the way the user will, on something no test or earlier command has tried: the case most likely to be wrong. What the executor says is no proof.\n" +
 		"- Something the request asks for is not done, or the executor named work as not done, not completed or a next step: call `submit_plan` with the `subtasks` for exactly that, without redoing what is done, and with `request_quote`: the words of the request this work serves, copied exactly. codehalter checks that they are there. Name all that is missing now, in one plan: a round for each part costs far more than the part.\n" +
-		"- The request sets no end (\"keep improving\", \"as small as possible\"): it is fulfilled only when the last round of work brought no gain. Until then plan the next improvement, a different one than before.\n" +
+		"- The request sets no end. " + clock + " If it says to go on until it is stopped or for a time (\"until the session ends\", \"for 2 hours\"), never answer \"done\" before that: plan the next improvement. If it asks for the best result (\"as small as possible\"), it is fulfilled only when three different ideas in a row brought no gain, each measured on the user's real data; tests and clean-up are not ideas. When small changes stop helping, plan a different approach, not another small change.\n" +
 		"- The request is fulfilled, and your own try shows it: call `submit_plan` with no subtasks and `answer` set to \"done\".\n" +
 		"Plan nothing the request does not ask for: work with no words of the request behind it is not run."
 }
@@ -831,7 +842,7 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 	replans := 0
 	upserts := 0
 	checks := 0 // completion checks that added work
-	roundChanged, idleRounds := false, 0
+	roundChanged, idleRounds, started := false, 0, time.Now()
 	var followBags []map[string]bool // what earlier checks named as remaining
 	changed, named := false, false   // named: the request names a file that a step edited
 
@@ -909,14 +920,14 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 				break
 			}
 			// One try without a gain is no end: "the 4-byte hash was larger, not installed" was
-			// followed by better ideas. Two in a row are.
+			// followed by better ideas.
 			if roundChanged {
 				idleRounds = 0
 			} else if checks > 0 {
 				idleRounds++
 			}
-			if idleRounds >= 2 {
-				a.say(ctx, sid, "ℹ The last two rounds of remaining work changed no file: ending the turn here.\n")
+			if idleRounds >= maxIdleRounds {
+				a.say(ctx, sid, fmt.Sprintf("ℹ The last %d rounds of remaining work changed no file: ending the turn here.\n", maxIdleRounds))
 				break
 			}
 			a.sendPhase(ctx, sid, 0, false)
@@ -925,7 +936,7 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 				checkText = sess.shortCheckText(request, uses)
 			}
 			if checkText == "" {
-				checkText = sess.completionCheckText(request)
+				checkText = sess.completionCheckText(request, time.Since(started))
 				if status := sess.checkStatusLine(); status != "" {
 					checkText += "\n\n" + status
 				}
