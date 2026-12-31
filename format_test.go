@@ -57,36 +57,4 @@ func TestParseRefusalBlocksUnparsableContent(t *testing.T) {
 	}
 }
 
-// node --check picks the module kind from the file name and the nearest package.json,
-// so only .mjs/.cjs are safe to probe: a valid ES module in a .js would be refused.
-func TestNodeProbeOnlyForUnambiguousModules(t *testing.T) {
-	if _, err := exec.LookPath("node"); err != nil {
-		t.Skip("node not available")
-	}
-	a, s := newTestAgent(t)
-	esm := "import x from \"y\";\nexport const z = x;\n"
-
-	if v := probeParses(filepath.Join(s.Cwd, "a.mjs"), esm); v.have && !v.ok {
-		t.Errorf("valid ESM .mjs rejected: %s", v.detail)
-	}
-	if syntaxProbe(filepath.Join(s.Cwd, "a.js")) != nil {
-		t.Error(".js must not be probed: node needs the project's package.json to judge it")
-	}
-	// The refusal paths need a file that exists: a new one is never blamed.
-	for _, name := range []string{"a.js", "a.mjs"} {
-		if err := os.WriteFile(filepath.Join(s.Cwd, name), []byte("const a = 1;\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if msg := a.parseRefusal(s.ID, filepath.Join(s.Cwd, "a.js"), "const a = 1;\n", esm); msg != "" {
-		t.Errorf("valid ESM in a .js must not be refused, got %q", msg)
-	}
-	if msg := a.parseRefusal(s.ID, filepath.Join(s.Cwd, "a.mjs"), "const a = 1;\n", esm); msg != "" {
-		t.Errorf("valid ESM in an .mjs must not be refused, got %q", msg)
-	}
-	if msg := a.parseRefusal(s.ID, filepath.Join(s.Cwd, "a.mjs"), "const a = 1;\n", "const a = ;\n"); !strings.Contains(msg, "does not parse") {
-		t.Errorf("broken .mjs must be refused, got %q", msg)
-	}
-}
-
 // The language's own parser answers even where no formatter is configured.

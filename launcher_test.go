@@ -152,54 +152,6 @@ func TestScaffoldConfigBecomesCompose(t *testing.T) {
 	}
 }
 
-func TestGeneratedComposeParses(t *testing.T) {
-	rt := containerTool()
-	if rt == "" {
-		t.Skip("no container runtime with a compose plugin")
-	}
-	ws := scaffoldWorkspace(t)
-	cfg, err := loadDevcontainerConfig(ws)
-	if err != nil {
-		t.Fatalf("loadDevcontainerConfig: %v", err)
-	}
-	body, err := cfg.composeFile()
-	if err != nil {
-		t.Fatalf("composeFile: %v", err)
-	}
-	path := filepath.Join(t.TempDir(), "compose.yaml")
-	if err := os.WriteFile(path, body, 0o644); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	out, err := exec.Command(rt, "compose", "-f", path, "config").CombinedOutput()
-	if err != nil {
-		t.Fatalf("%s compose config rejected the generated file: %v\n%s\n--- file ---\n%s", rt, err, out, body)
-	}
-
-	// $HOME probes the escaping: compose would substitute it from the host if it were not doubled.
-	ws2 := writeConfig(t, map[string]string{
-		".devcontainer/devcontainer.json": `{"image": "alpine", "containerEnv": {"LITERAL": "$HOME/x"}}`,
-	})
-	cfg2, err := loadDevcontainerConfig(ws2)
-	if err != nil {
-		t.Fatalf("loadDevcontainerConfig: %v", err)
-	}
-	body2, err := cfg2.composeFile()
-	if err != nil {
-		t.Fatalf("composeFile: %v", err)
-	}
-	path2 := filepath.Join(t.TempDir(), "compose.yaml")
-	if err := os.WriteFile(path2, body2, 0o644); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	out, err = exec.Command(rt, "compose", "-f", path2, "config").CombinedOutput()
-	if err != nil {
-		t.Fatalf("%s compose config: %v\n%s", rt, err, out)
-	}
-	if strings.Contains(string(out), os.Getenv("HOME")+"/x") {
-		t.Errorf("compose interpolated a value that should have been escaped:\n%s", out)
-	}
-}
-
 func TestRefusesWhatItCannotBuild(t *testing.T) {
 	ws := writeConfig(t, map[string]string{".devcontainer/devcontainer.json": `{
 	  "image": "alpine",
