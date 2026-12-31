@@ -62,6 +62,7 @@ func (a *agent) foldHistory(ctx context.Context, sess *Session, keepFrom int) bo
 	sess.turnStartIdx, sess.Shadow, sess.Noted = 0, nil, 0
 	// The fold rewrote the front, so the next full re-read is not a cache fault.
 	sess.resetCacheLineage()
+	sess.forgetViews()
 	// Only compaction may change the prefix, so refresh the system prompt here.
 	if sysPrompt, err := a.systemPrompt(sess.ID); err == nil {
 		sess.SystemPrompt = sysPrompt
@@ -457,50 +458,22 @@ func (a *agent) contextBefore(sess *Session, to int, pictures bool) []llmMessage
 	return messages
 }
 
-// Every request sends the whole history again, and a long step is mostly its own
-// transcript: in six 25M to 50M token runs of one task, 99% of the tokens were
-// prompt, at 70k to 150k per call, and a step ran 150 to 190 calls before anything
-// left the context. So a step whose transcript has grown by checkpointTokens is cut
-// back to notes the model writes itself. Only the tail goes: the bytes before the
-// step stay, so a caching server reads the notes and nothing else again.
-var checkpointTokens = 40_000 // a var so tests can lower it
+// longStepTokens: each time a step has grown by this much, its check runs and a passing state is
+// saved. A var so tests can lower it.
+var longStepTokens = 40_000
 
-const checkpointPrompt = `[codehalter] This step's transcript is long. It is replaced by your notes now, and you continue the step from the notes alone, so write down what you need. Call respond with the notes as its message; the step goes on after it, nothing ends:
-
-Goal: the step and its check, one line each.
-State: each file that matters and the state it is in (works, or broken and how); the exact commands that build and test.
-Confirmed: what works, with the numbers that matter.
-Failed: each approach you tried that did not work, and why, so you do not try it again.
-Next: the one thing you were about to do.
-
-Exact paths, names and numbers. No code listings: the files hold the code.`
-
-// checkpointStep reports whether it cut the step's transcript; the caller then
-// rebuilds its messages. A reply that is another tool call or empty leaves all as it is.
-func (a *agent) checkpointStep(ctx context.Context, sess *Session, conn *LLMConnection, messages []llmMessage, tools []map[string]any) bool {
-	from, calls, first, last := sess.stepSpan()
-	if from < 0 || first == 0 || last-first < checkpointTokens || last < sess.checkpointNotBefore {
-		return false
+// checkLongStep keeps a passing state from the middle of a long step. The history stays as it is:
+// only a full context or an idle session shortens it. It used to be cut here, after every long or
+// failed step too; the server then read up to 30k tokens again, because it resumes only at a few
+// saved points, and a long history cost no time (125 to 140 tokens/s up to 140k tokens).
+func (a *agent) checkLongStep(ctx context.Context, sess *Session) {
+	first, last := sess.stepSize()
+	if last < sess.checkedAt {
+		sess.checkedAt = last // compacted
 	}
-	// A refused checkpoint is asked again only after the step has grown some more.
-	sess.checkpointNotBefore = last + checkpointTokens/4
-	notes, err := a.askForNotes(ctx, sess, conn, messages, tools, checkpointPrompt)
-	if err != nil {
-		a.logSession(sess.ID, "CHECKPOINT", "%v: transcript kept", err)
-		return false
+	if first == 0 || last-max(first, sess.checkedAt) < longStepTokens {
+		return
 	}
-	note := fmt.Sprintf("[codehalter] This step is long, so its first %d tool calls are left out from here on. Your own notes from that point:\n\n%s\n\nContinue the step from these notes. Read a file again when you need its content.", calls, notes)
-	// The notes are the model's word; the check is what the project does right now.
-	if ran, passed, tail := a.runPlanCheck(ctx, sess, "long step"); ran && passed {
-		note += fmt.Sprintf("\n\ncodehalter ran the plan's check `%s` at this point: it PASSES, and this state is saved.", sess.checkCommand())
-	} else if ran {
-		note += fmt.Sprintf("\n\ncodehalter ran the plan's check `%s` at this point: it FAILS. Its output ended:\n%s", sess.checkCommand(), truncate(strings.TrimSpace(tail), 1200))
-	}
-	if !sess.foldSpan(from, sess.messageCount(), note) {
-		return false
-	}
-	sess.checkpointNotBefore = 0
-	slog.Info("checkpointed a long step", "sid", sess.ID, "calls", calls, "prompt", last, "grown", last-first)
-	a.say(ctx, sess.ID, fmt.Sprintf("\n🗜 Step at %d calls: its transcript is replaced by the model's own notes.\n", calls))
-	return true
+	sess.checkedAt = last
+	a.runPlanCheck(ctx, sess, "long step")
 }

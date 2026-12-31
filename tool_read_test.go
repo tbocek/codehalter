@@ -120,3 +120,15 @@ func TestReadServesShippedSkill(t *testing.T) {
 		t.Errorf("the project's override was not served: %s", truncate(out, 200))
 	}
 }
+
+func TestReadRangeTakesASmallerToAsLines(t *testing.T) {
+	content := strings.Repeat("x\n", 500)
+	for _, tc := range []struct {
+		from, to int
+		want     string
+	}{{120, 180, "lines 120-180 of 500"}, {250, 200, "lines 250-449 of 500"}, {450, 200, "lines 450-500 of 500"}, {100, 0, "lines 100-500 of 500"}, {7, 7, "lines 7-7 of 500"}, {0, 20, "lines 1-20 of 500"}} {
+		if got := readRange("a", content, tc.from, tc.to); !strings.Contains(got, tc.want) {
+			t.Errorf("%d to %d: %q, want %q", tc.from, tc.to, firstLine(got), tc.want)
+		}
+	}
+}

@@ -394,6 +394,7 @@ func TestAgentsFileTakesTheUsersRuleDuringSpec(t *testing.T) {
 		} else if err := os.WriteFile(brief, []byte(body), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		s.forgetViews() // the file is reset for each case
 		out := write(c.content)
 		if !strings.Contains(out, c.want) {
 			t.Errorf("%s: %q, want %q", c.name, out, c.want)
@@ -446,11 +447,11 @@ func TestWriteFile(t *testing.T) {
 	if err := os.WriteFile(path, []byte("changed outside\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if tu := callTool(t, a, s.ID, "write_file", `{"path":"a.txt","content":"v2\n"}`); !strings.Contains(tu.Output, "changed on disk") || read(path) != "v2\n" {
-		t.Errorf("after an outside change: %q, file %q; want written with the drift note", tu.Output, read(path))
+	if tu := callTool(t, a, s.ID, "write_file", `{"path":"a.txt","content":"v2\n"}`); !tu.Failed || !strings.Contains(tu.Output, "changed outside") || read(path) != "changed outside\n" {
+		t.Errorf("after an outside change: %q, file %q; want refused with the lines shown", tu.Output, read(path))
 	}
-	if tu := callTool(t, a, s.ID, "write_file", `{"path":"a.txt","content":"v3\n"}`); strings.Contains(tu.Output, "changed on disk") {
-		t.Error("the drift note came again for a change already reported")
+	if tu := callTool(t, a, s.ID, "write_file", `{"path":"a.txt","content":"v3\n"}`); tu.Failed || read(path) != "v3\n" {
+		t.Errorf("refused again for a change already shown: %q", tu.Output)
 	}
 }
 
@@ -483,6 +484,7 @@ func TestEditFileBlockEndsWhereItCloses(t *testing.T) {
 			t.Fatal(err)
 		}
 		var tc toolCall
+		s.forgetViews() // the file is reset for each case
 		tc.Function.Name = "edit_file"
 		tc.Function.Arguments = fmt.Sprintf(`{"path":%q,`, path) + args
 		tu, _ := a.runToolCall(context.Background(), s.ID, tc)

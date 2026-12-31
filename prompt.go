@@ -59,6 +59,90 @@ func (s *Session) completionCheckText(request string) string {
 		"Plan nothing the request does not ask for: work with no words of the request behind it is not run."
 }
 
+// smallChange is how many changed lines the short completion check stands for.
+const smallChange = 4
+
+// shellTestRe is the shell's own `test`, and a file a command writes to: neither runs a test.
+var shellTestRe = regexp.MustCompile(`(?:^|[;&|(!\n]|\b(?:if|then|do|while|until)\b)\s*test\s|>+\s*\S+`)
+
+// brokenRe and passedRe read a test run whose exit status another command hides (`; echo`, a pipe).
+var (
+	brokenRe = regexp.MustCompile(`(?i)fail|error|panic|exit[ =:]*[1-9]|status[ =:]*[1-9]`)
+	passedRe = regexp.MustCompile(`(?im)^ok\b|\bpass(?:ed)?\b|\bexit[ =:]*0\b|\bstatus[ =:]*0\b`)
+)
+
+// passedTest is the last test run after the last edit, "" when there was none or it cannot be told
+// to have passed, and when a command changed the project, since only edits are known line by line.
+func passedTest(uses []ToolUse) string {
+	cmd := ""
+	for _, u := range uses {
+		switch {
+		case wroteFile(u.Name, u.Output):
+			cmd = ""
+		case u.Changed:
+			return ""
+		case u.Name == "run_command":
+			c := parseArgs(u.Input).str("command")
+			if !testRunRe.MatchString(shellTestRe.ReplaceAllString(c, " ")) || onlyReads(c) {
+				continue
+			}
+			cmd = ""
+			out, ok := strings.CutPrefix(u.Output, "exit 0")
+			if ok && (!strings.ContainsAny(c, "|;\n") || passedRe.MatchString(out) && !brokenRe.MatchString(out)) {
+				cmd = c
+			}
+		}
+	}
+	return cmd
+}
+
+// changedLines cuts what two versions of a file share at both ends.
+func changedLines(before, after string) (was, now []string) {
+	was, now = strings.Split(before, "\n"), strings.Split(after, "\n")
+	for len(was) > 0 && len(now) > 0 && was[0] == now[0] {
+		was, now = was[1:], now[1:]
+	}
+	for len(was) > 0 && len(now) > 0 && was[len(was)-1] == now[len(now)-1] {
+		was, now = was[:len(was)-1], now[:len(now)-1]
+	}
+	return was, now
+}
+
+// shortCheckText is the completion check for a small change that a test run followed: it holds the
+// request and all that changed, and asks only whether something is missing. "" when the full one is
+// due. In 17 small tasks the full check was 40% of all that was written, and for changes this small
+// it found something to do in 1 run of 25.
+func (s *Session) shortCheckText(request string, uses []ToolUse) string {
+	test := passedTest(uses)
+	if test == "" {
+		return ""
+	}
+	s.rt.mu.Lock()
+	edits := slices.Clone(s.rt.edits)
+	s.rt.mu.Unlock()
+	var b strings.Builder
+	n := 0
+	for _, e := range edits {
+		was, now := changedLines(e.before, e.after)
+		if n += max(len(was), len(now)); e.before == "" || n > smallChange {
+			return ""
+		}
+		fmt.Fprintf(&b, "\n%s\n", e.path)
+		for _, l := range was {
+			b.WriteString("- " + l + "\n")
+		}
+		for _, l := range now {
+			b.WriteString("+ " + l + "\n")
+		}
+	}
+	if n == 0 {
+		return ""
+	}
+	return completionCheckMark + ": the change is small, and `" + truncate(test, 200) + "` passed after it. Decide from what stands here, with `submit_plan` as your only call. The user's request, word for word:\n\n" + request + "\n\nAll that changed:\n" + b.String() + "\n" +
+		"- Nothing the request asks for is missing: `submit_plan` with no subtasks and `answer` set to \"done\".\n" +
+		"- Something it asks for is missing or wrong: `submit_plan` with the `subtasks` for exactly that, and with `request_quote`: the words of the request this work serves, copied exactly."
+}
+
 const completionQuoteCorrective = completionCheckMark + ": your `request_quote` is not in the user's request, so the subtasks were not run. Call `submit_plan` again: the same subtasks with `request_quote` copied exactly from the request (at least three words in a row), or no subtasks and `answer` set to \"done\" if the request does not ask for this work."
 
 const completionVerdictCorrective = completionCheckMark + ": your `submit_plan` had no subtasks and its `answer` was not \"done\", so it decided nothing; `answer` is not a place for notes or for what you will do next. Look first with your tools if you need to, then call `submit_plan` once more: the `subtasks` for what the request still asks for, with `request_quote`, or no subtasks and `answer` set to exactly \"done\"."
@@ -624,6 +708,9 @@ func (a *agent) runTurn(ctx context.Context, sid string, typed bool) error {
 	}
 	result, err := a.orchestrate(ctx, sid)
 	a.settleCheck(sid, ctx.Err() != nil)
+	if sess != nil && ctx.Err() == nil {
+		a.formatPending(ctx, sess)
+	}
 
 	if err != nil {
 		return err
@@ -692,6 +779,7 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 	}
 	sess.rt.mu.Lock()
 	sess.rt.stuckCalls, sess.rt.stuckOutputs = nil, nil // a new request may need any call again
+	sess.rt.edits = nil
 	sess.rt.mu.Unlock()
 
 	request := sess.lastUserText() // before planning adds its own user messages
@@ -740,6 +828,7 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 	takeCheck(p)
 
 	var lastResult toolLoopResult
+	var uses []ToolUse // of all steps so far
 	var failureBags []map[string]bool
 	replans := 0
 	upserts := 0
@@ -757,7 +846,6 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 		var failedAt int
 		var failedReason string
 		var failedOutOfCalls bool
-		failedFrom := -1 // index of the failed subtask's EXECUTION message
 
 		for i, st := range plan.Subtasks {
 			if err := ctx.Err(); err != nil {
@@ -768,9 +856,9 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 				a.say(ctx, sid, fmt.Sprintf("\n=== Task %d/%d: %s ===\n\n", i+1, len(plan.Subtasks), st.Description))
 			}
 
-			execFrom := sess.messageCount()
 			outcome := a.runExecutePhase(ctx, sid, st, i, len(plan.Subtasks))
 			lastResult = outcome.Result
+			uses = append(uses, outcome.Result.ToolUses...)
 			if outcome.Cancelled != nil {
 				return lastResult, outcome.Cancelled
 			}
@@ -779,23 +867,6 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 				named = named || namesEditedFile(request, outcome.Result.ToolUses)
 			}
 
-			if outcome.Upsert != nil || outcome.Success {
-				// The next step works from the result and the files, not from how this one
-				// got there: the transcript is the tail, so cutting it keeps the cached prefix.
-				// A short step goes too once the context is large: 26 small rounds grew it to 190k tokens.
-				result := outcome.Result.Text
-				if outcome.Upsert != nil {
-					result = sess.lastAssistantText() + "\n\nThe plan from here on: " + result
-				}
-				_, _, _, size := sess.stepSpan()
-				if n := len(outcome.Result.ToolUses); (n >= foldFailedMinCalls || n > 1 && size >= checkpointTokens) && strings.TrimSpace(result) != "" {
-					note := fmt.Sprintf("[codehalter] This step is done; it took %d tool calls. Its transcript is left out from here on: read a file again when you need its content. Its result:\n\n%s",
-						n, result)
-					if sess.foldSpan(execFrom+1, sess.messageCount(), note) {
-						slog.Info("folded a finished step", "sid", sid, "calls", n, "from", execFrom+1)
-					}
-				}
-			}
 			if outcome.Upsert != nil {
 				first := st.request
 				plan = outcome.Upsert
@@ -827,7 +898,6 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 			failedAt = i
 			failedReason = outcome.Reason
 			failedOutOfCalls = outcome.OutOfCalls
-			failedFrom = execFrom
 			break
 		}
 
@@ -852,9 +922,15 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 				break
 			}
 			a.sendPhase(ctx, sid, 0, false)
-			checkText := sess.completionCheckText(request)
-			if status := sess.checkStatusLine(); status != "" {
-				checkText += "\n\n" + status
+			checkText := ""
+			if checks == 0 && replans == 0 {
+				checkText = sess.shortCheckText(request, uses)
+			}
+			if checkText == "" {
+				checkText = sess.completionCheckText(request)
+				if status := sess.checkStatusLine(); status != "" {
+					checkText += "\n\n" + status
+				}
 			}
 			more, err := a.runPlanPhase(ctx, sid, checkText)
 			switch {
@@ -942,7 +1018,6 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 			replanCtx += "\n\n" + sess.checkStatusLine()
 		}
 
-		replanFrom := sess.messageCount()
 		a.sendPhase(ctx, sid, 0, false)
 		newPlan, err := a.runPlanPhase(ctx, sid, replanCtx)
 		if err != nil {
@@ -954,16 +1029,6 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 			a.say(ctx, sid, lastResult.Text+"\n")
 			return lastResult, nil
 		}
-		// The planner has read the failed attempt; the next executor gets the new plan
-		// without it, since an executor copies what it is shown.
-		if n := len(lastResult.ToolUses); failedFrom >= 0 && n >= foldFailedMinCalls {
-			note := fmt.Sprintf("[codehalter] This attempt made %d tool calls and failed: %s. %s Its transcript is left out from here on; what it found is in the replan below.",
-				n, failedReason, failureDigest(lastResult.ToolUses))
-			if sess.foldSpan(failedFrom+1, replanFrom, note) {
-				slog.Info("folded a failed attempt", "sid", sid, "calls", n, "from", failedFrom+1, "to", replanFrom)
-			}
-		}
-
 		a.renderPlan(ctx, sid, "Replan:", newPlan.Subtasks)
 		plan = newPlan
 		takeCheck(plan)
@@ -990,14 +1055,6 @@ func namesEditedFile(request string, uses []ToolUse) bool {
 		return regexp.MustCompile(`(^|[^\w.-])` + regexp.QuoteMeta(filepath.Base(path)) + `($|\W)`).MatchString(request)
 	})
 }
-
-// foldFailedMinCalls: a failed attempt this long is folded out of the next executor's
-// view. Replayed for real from the start of a third attempt at a step that had failed
-// at 150 and 100 calls, 3 runs of 40 calls each: with both transcripts in view the
-// executor went back to the `sed -i` toggle they ended on by call 10 to 13 and toggled
-// 11, 28 and 25 times; with them folded it read the file afresh and debugged in
-// scratch copies, 1 toggle in all 3 runs, on a prompt of about 70k tokens, not 200k.
-var foldFailedMinCalls = 25 // a var so tests can lower it
 
 // failureDigest is what a failed subtask spent its calls on: "see history" alone
 // let replans repeat the same hunt.

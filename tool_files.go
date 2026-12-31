@@ -224,21 +224,22 @@ var fileTools = []Tool{
 		if rerr != nil {
 			slog.Debug("write_file: pre-edit read returned an error; treating as new file", "path", path, "err", rerr)
 		}
-		// Before the write: fsWrite resets the path's drift state, and the model
-		// must still learn its remembered copy went stale.
-		drift := ""
-		if sess := a.getSession(sid); sess != nil {
-			drift = sess.takeDriftNote(path)
+		if sess := a.getSession(sid); sess != nil && rerr == nil {
+			if v := a.view(sess, path, oldContent); v.seen != oldContent {
+				msg := a.changedRefusal(sess, path, oldContent, v)
+				a.FailToolCall(ctx, sid, tcId, firstLine(msg))
+				return msg, true
+			}
 		}
-		if msg, failed := a.commitWrite(ctx, sid, tcId, path, oldContent, newContent, drift); msg != "" {
+		if msg, failed := a.commitWrite(ctx, sid, tcId, path, oldContent, newContent, fileView{newContent, newContent}); msg != "" {
 			return msg, failed
 		}
-		return a.writtenNote(sid, path) + rewriteNote(oldContent, newContent) + drift, false
+		return a.writtenNote(sid, path) + rewriteNote(oldContent, newContent), false
 	}},
 
 	{Def: define("edit_file",
-		`Change an EXISTING file, always with this and not with a script. One form per call:
-(1) {"path": "src/cut.rs", "old_text": "let zoom = 1.0;", "new_text": "let zoom = params::ZOOM;"}: exact text, unique in the file, copied from a fresh read. An empty new_text deletes.
+		`Change an EXISTING file, always with this and not with a script. Do not align, format or run a formatter: codehalter does it when you are done. One form per call:
+(1) {"path": "src/cut.rs", "old_text": "let zoom = 1.0;", "new_text": "let zoom = params::ZOOM;"}: exact text, unique in the file, as you last read or wrote it: if those lines changed since, the answer says so and shows them. An empty new_text deletes.
 (2) {"path": "src/ui/window.rs", "start": "fn wire_zoom(", "end": "}", "new_text": "..."}: replaces whole lines, from the one line containing `+"`start` through the next line containing `end`. An `end` of only a closing bracket means the block's own closing line. Without `end`"+`: the start line alone.
 (3) {"path": "src/ui/window.rs", "edits": [{"old_text": "...", "new_text": "..."}, {"start": "fn wire_zoom(", "end": "}", "new_text": "..."}]}: several changes in order, all or none.`,
 		[]string{"path"}, map[string]any{
@@ -265,7 +266,6 @@ var fileTools = []Tool{
 		if refusal := a.specFenceRefusal(sid, path); refusal != "" {
 			return refusal, true
 		}
-		type editSpec struct{ oldText, start, end, newText string }
 		var edits []editSpec
 		// A whole list sent as a string is decoded before the tool runs (fitArgs): one still a string
 		// here was cut off, and a list of edits is all or none.
@@ -307,54 +307,60 @@ var fileTools = []Tool{
 			a.FailToolCall(ctx, sid, tcId, err.Error())
 			return "error reading file: " + err.Error(), false
 		}
-		// Taken before the write, which resets drift state. On a failed match it
-		// explains why old_text no longer matches.
-		drift := ""
-		if sess := a.getSession(sid); sess != nil {
-			drift = sess.takeDriftNote(path)
+		sess := a.getSession(sid)
+		if sess == nil {
+			return "error: no session", false
 		}
-
-		cur := content
-		var notes []string
-		for i, e := range edits {
-			next, note, msg := applyEdit(path, cur, e.oldText, e.start, e.end, e.newText)
-			if msg != "" {
-				a.FailToolCall(ctx, sid, tcId, firstLine(msg))
-				if len(edits) > 1 {
-					msg = fmt.Sprintf("error: edit %d of %d failed, so NOTHING was written (the %d before it are not applied either): %s", i+1, len(edits), i, strings.TrimPrefix(msg, "error: "))
-				}
-				return msg + drift, true
+		next, view, notes, failedAt, msg := a.editAll(sess, path, content, a.view(sess, path, content), edits)
+		if msg != "" {
+			a.FailToolCall(ctx, sid, tcId, firstLine(msg))
+			if len(edits) > 1 {
+				msg = fmt.Sprintf("error: edit %d of %d failed, so NOTHING was written (the %d before it are not applied either): %s", failedAt, len(edits), failedAt-1, strings.TrimPrefix(msg, "error: "))
 			}
-			cur = next
-			notes = append(notes, note)
+			return msg, true
 		}
-		if msg, failed := a.commitWrite(ctx, sid, tcId, path, content, cur, drift); msg != "" {
+		if msg, failed := a.commitWrite(ctx, sid, tcId, path, content, next, view); msg != "" {
 			return msg, failed
 		}
 		if len(edits) == 1 {
-			return a.writtenNote(sid, path) + notes[0] + drift, false
+			return a.writtenNote(sid, path) + notes[0], false
 		}
-		return a.writtenNote(sid, path) + fmt.Sprintf(": all %d edits applied in order%s", len(edits), strings.Join(notes, "")) + drift, false
+		return a.writtenNote(sid, path) + fmt.Sprintf(": all %d edits applied in order%s", len(edits), strings.Join(notes, "")), false
 	}},
 }
 
-// commitWrite is the end write_file and edit_file share: format, the brief's
-// guard, the write, the diff card. A non-empty msg is what the tool returns.
-func (a *agent) commitWrite(ctx context.Context, sid, tcId, path, old, next, drift string) (msg string, failed bool) {
-	next = a.formatGuarded(sid, path, old, next)
+// commitWrite is the end write_file and edit_file share: the brief's guard, the syntax
+// check, the write, the diff card. A non-empty msg is what the tool returns.
+func (a *agent) commitWrite(ctx context.Context, sid, tcId, path, old, next string, view fileView) (msg string, failed bool) {
 	if refusal := a.agentsFileRefusal(sid, path, old, next); refusal != "" {
 		a.FailToolCall(ctx, sid, tcId, firstLine(refusal))
-		return refusal + drift, true
+		return refusal, true
 	}
 	if refusal := a.parseRefusal(sid, path, old, next); refusal != "" {
 		a.FailToolCall(ctx, sid, tcId, firstLine(refusal))
-		return refusal + drift, true
+		return refusal, true
+	}
+	sess := a.getSession(sid)
+	if sess != nil {
+		a.formatLater(sess, path, old)
 	}
 	if err := fsWrite(a, ctx, sid, path, next); err != nil {
 		a.FailToolCall(ctx, sid, tcId, err.Error())
 		return "error writing file: " + err.Error(), true
 	}
 	a.CompleteToolCall(ctx, sid, tcId, []ToolCallContent{DiffContent(path, &old, next)})
+	if sess != nil {
+		sess.setView(path, view)
+	}
+	if sess != nil && !a.scratch(sid, path) {
+		name := path
+		if rel, err := filepath.Rel(sess.Cwd, path); err == nil {
+			name = rel
+		}
+		sess.rt.mu.Lock()
+		sess.rt.edits = append(sess.rt.edits, fileEdit{name, old, next})
+		sess.rt.mu.Unlock()
+	}
 	return "", false
 }
 
@@ -482,7 +488,7 @@ func applyEdit(path, content, oldText, start, end, newText string) (string, stri
 	}
 	switch count := strings.Count(content, oldText); {
 	case count > 1:
-		return "", "", fmt.Sprintf("error: old_text matches %d places; it must be unique. Add a few more exact lines of surrounding context (copied from a fresh read of the file) so it pins exactly one spot; don't split the edit in a way that loses uniqueness.", count)
+		return "", "", fmt.Sprintf("error: old_text matches %d places; it must be unique. Add a few more exact lines of surrounding context so it pins exactly one spot; don't split the edit in a way that loses uniqueness.", count)
 	case count == 1:
 		return strings.Replace(content, oldText, newText, 1), "", ""
 	}
@@ -491,7 +497,7 @@ func applyEdit(path, content, oldText, start, end, newText string) (string, stri
 	case n == 1:
 		return tol, " (old_text matched ignoring whitespace/indentation)", ""
 	case n > 1:
-		return "", "", fmt.Sprintf("error: old_text isn't a byte-for-byte match, and ignoring whitespace it matches %d places; add a couple more lines of surrounding context (from a fresh read of the file) to pin exactly one spot.", n)
+		return "", "", fmt.Sprintf("error: old_text isn't a byte-for-byte match, and ignoring whitespace it matches %d places; add a couple more lines of surrounding context to pin exactly one spot.", n)
 	}
 	// A snippet copied from a numbered read still carries its `N|` prefixes.
 	if stripped, ok := stripLineNumbers(oldText); ok {
@@ -547,10 +553,23 @@ func stripLineNumbers(s string) (string, bool) {
 	return strings.Join(lines, "\n"), true
 }
 
-// replaceBlock returns (content, replaced span, error message). end matches the
-// first line at or after start; an empty end replaces start's line alone.
+// replaceBlock returns (content, replaced span, error message).
 func replaceBlock(path, content, start, end, newText string) (string, string, string) {
 	lines := strings.Split(content, "\n")
+	s, e, how, msg := findBlock(path, lines, start, end)
+	if msg != "" {
+		return "", "", msg
+	}
+	repl := strings.Split(strings.TrimSuffix(newText, "\n"), "\n")
+	if newText == "" {
+		repl = nil
+	}
+	return strings.Join(slices.Concat(lines[:s], repl, lines[e+1:]), "\n"), fmt.Sprintf("%d-%d replaced%s", s+1, e+1, how), ""
+}
+
+// findBlock returns the first and last line `start` and `end` name, how the last was found, and an
+// error message. end matches the first line at or after start; an empty end is start's line alone.
+func findBlock(path string, lines []string, start, end string) (s, e int, how, msg string) {
 	var hits []int
 	for i, ln := range lines {
 		if strings.Contains(ln, start) {
@@ -559,15 +578,15 @@ func replaceBlock(path, content, start, end, newText string) (string, string, st
 	}
 	switch {
 	case len(hits) == 0:
-		return "", "", fmt.Sprintf("`start` %q is on no line of the file. Copy a fragment of the block's first line from a fresh read of the file.", start)
+		return 0, 0, "", fmt.Sprintf("`start` %q is on no line of the file. Copy a fragment of the block's first line as it stands in the file.", start)
 	case len(hits) > 1:
 		var at []int
 		for _, h := range hits {
 			at = append(at, h+1)
 		}
-		return "", "", fmt.Sprintf("`start` %q is on %d lines (%s); make it longer so it is on exactly one.", start, len(hits), joinInts(at))
+		return 0, 0, "", fmt.Sprintf("`start` %q is on %d lines (%s); make it longer so it is on exactly one.", start, len(hits), joinInts(at))
 	}
-	s, e, how := hits[0], hits[0], ""
+	s, e = hits[0], hits[0]
 	if end != "" {
 		e = -1
 		// A bare word matches as a word: `end` is no part of `append`.
@@ -600,21 +619,17 @@ func replaceBlock(path, content, start, end, newText string) (string, string, st
 		// start line. Drop the guess once the model follows the description.
 		if e < 0 {
 			// A statement on the start line is no block to extend to.
-			if b, by, ok := blockEnd(codeLines(path, content), lines, s); ok && by != "its semicolon" {
+			if b, by, ok := blockEnd(codeLines(path, strings.Join(lines, "\n")), lines, s); ok && by != "its semicolon" {
 				e, how = b, ", its end found by "+by
 			} else if closer {
 				search() // from a line inside a block, `}` is the next line closing one
 			}
 		}
 		if e < 0 {
-			return "", "", fmt.Sprintf("`end` %q is on no line at or after line %d, where `start` is, and no block opens there.", end, s+1)
+			return 0, 0, "", fmt.Sprintf("`end` %q is on no line at or after line %d, where `start` is, and no block opens there.", end, s+1)
 		}
 	}
-	repl := strings.Split(strings.TrimSuffix(newText, "\n"), "\n")
-	if newText == "" {
-		repl = nil
-	}
-	return strings.Join(slices.Concat(lines[:s], repl, lines[e+1:]), "\n"), fmt.Sprintf("%d-%d replaced%s", s+1, e+1, how), ""
+	return s, e, how, ""
 }
 
 // closingOnlyRe is an `end` that only closes (`}`, `end`, `fi`): it fits every inner block
@@ -652,9 +667,6 @@ func fsRead(a *agent, ctx context.Context, sid string, path string) (string, err
 			return "", err
 		}
 	}
-	if sess := a.getSession(sid); sess != nil {
-		sess.checkExternalChange(path, resp.Content)
-	}
 	return resp.Content, nil
 }
 
@@ -684,11 +696,6 @@ func fsWrite(a *agent, ctx context.Context, sid string, path, content string) er
 			Path      string `json:"path"`
 			Content   string `json:"content"`
 		}{sid, path, content})
-	}
-	// Recorded so a later whole read can tell a misremembering model from an
-	// external rewrite.
-	if sess := a.getSession(sid); err == nil && sess != nil {
-		sess.recordWrite(path, content)
 	}
 	return err
 }

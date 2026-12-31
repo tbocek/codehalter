@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"log/slog"
@@ -73,9 +72,9 @@ type ToolUse struct {
 }
 
 type Session struct {
-	// checkpointNotBefore: the prompt size below which checkpointStep does not ask
-	// again. Read and written by the tool loop only.
-	checkpointNotBefore int
+	// checkedAt: the prompt size at which checkLongStep last ran the check. Read and
+	// written by the tool loop only.
+	checkedAt int
 
 	ID        string    `toml:"id"`
 	Cwd       string    `toml:"cwd"`
@@ -154,15 +153,19 @@ type cacheLineage struct {
 }
 
 // sessionRuntime is never persisted. mu is a leaf.
+type fileEdit struct{ path, before, after string }
+
 type sessionRuntime struct {
 	mu        sync.Mutex
 	webBodies map[string]string
-	// drifted marks paths rewritten from outside after our write (format-on-save).
-	// Not per turn: that drift routinely spans turns.
-	wroteHash map[string]string
-	drifted   map[string]bool
-	pending   []pendingInput
-	specStop  atomic.Bool
+	// views is what the model knows of each file it read or wrote (fileview.go).
+	views map[string]fileView
+	// toFormat holds the files changed since the formatter last ran, true for those it may lay out
+	// (formatLater); laidOut what it did to them.
+	toFormat map[string]bool
+	laidOut  map[string]layoutOnly
+	pending  []pendingInput
+	specStop atomic.Bool
 	// specAbort cancels the running /spec loop at once (`/spec abort`).
 	specAbort context.CancelFunc
 	// specFenceDir is read-only for the file tools while a /spec loop runs.
@@ -184,6 +187,8 @@ type sessionRuntime struct {
 	// command with the same answer is the same loop.
 	stuckOutputs map[uint64]bool
 	prevCall     toolCallBrief
+	// edits are the turn's writes to project files, for the short completion check.
+	edits []fileEdit
 	// Later calls of the same reply were batched already and get no batching note.
 	replyStart bool
 	// jobRuns are the background jobs that exited: a /spec gate that ran as one counts.
@@ -448,36 +453,6 @@ func (s *Session) messageCount() int {
 	return len(s.Messages)
 }
 
-// foldSpan replaces Messages[from:to] with one user note, after archiving the whole
-// history as rotate does. It refuses unless the span still sits where the caller
-// recorded it: right after an EXECUTION message and up to a replan's PLANNING
-// message or the end (a compaction in between moves both). Everything before the
-// span keeps its bytes, so a caching server only reads the note.
-func (s *Session) foldSpan(from, to int, note string) bool {
-	s.waitSummarise()
-	s.mu.Lock()
-	// to == len: the step passed, so its transcript is the tail and nothing follows it.
-	ok := from >= 1 && from < to && to <= len(s.Messages) &&
-		s.Messages[from-1].Role == "user" && strings.HasPrefix(s.Messages[from-1].Content, "EXECUTION phase:") &&
-		(to == len(s.Messages) || s.Messages[to].Role == "user" && strings.HasPrefix(s.Messages[to].Content, "Begin the PLANNING phase again"))
-	if !ok {
-		s.mu.Unlock()
-		return false
-	}
-	if _, err := s.archive(); err != nil {
-		s.mu.Unlock()
-		slog.Warn("foldSpan: archive failed, not folding", "id", s.ID, "err", err)
-		return false
-	}
-	kept := append(append(slices.Clone(s.Messages[:from]), Message{Role: "user", Content: note, StartedAt: time.Now()}), s.Messages[to:]...)
-	s.Messages = kept
-	s.turnStartIdx, s.Noted = min(s.turnStartIdx, from), min(s.Noted, from)
-	s.mu.Unlock()
-	s.resetCacheLineage()
-	s.saveOrLog()
-	return true
-}
-
 func (s *Session) AddAssistant(text string) { s.addReply(text, "") }
 
 func (s *Session) addReply(text, thinking string) {
@@ -528,46 +503,6 @@ func (s *Session) toolUsesSince(mark int) []ToolUse {
 		return nil
 	}
 	return slices.Clone(s.toolLog[i:])
-}
-
-// recordWrite drops any pending drift note: we just overwrote the other writer's change.
-func (s *Session) recordWrite(path, content string) {
-	sum := sha256.Sum256([]byte(content))
-	s.rt.mu.Lock()
-	if s.rt.wroteHash == nil {
-		s.rt.wroteHash = map[string]string{}
-	}
-	s.rt.wroteHash[path] = string(sum[:])
-	delete(s.rt.drifted, path)
-	s.rt.mu.Unlock()
-}
-
-// The hash advances to the content read, so each drift is reported once. Paths we
-// never wrote are not tracked.
-func (s *Session) checkExternalChange(path, content string) {
-	sum := sha256.Sum256([]byte(content))
-	s.rt.mu.Lock()
-	defer s.rt.mu.Unlock()
-	prev, ok := s.rt.wroteHash[path]
-	if !ok || prev == string(sum[:]) {
-		return
-	}
-	s.rt.wroteHash[path] = string(sum[:])
-	if s.rt.drifted == nil {
-		s.rt.drifted = map[string]bool{}
-	}
-	s.rt.drifted[path] = true
-}
-
-func (s *Session) takeDriftNote(path string) string {
-	s.rt.mu.Lock()
-	defer s.rt.mu.Unlock()
-	if !s.rt.drifted[path] {
-		return ""
-	}
-	delete(s.rt.drifted, path)
-	// Names the likely cause because the model cannot see the editor.
-	return "\n\n[NOTE: this file changed on disk after codehalter wrote it: something outside this session rewrote it, and an editor's format-on-save is the usual cause. Any old_text you remember from before that write may no longer match; copy it from THIS read.]"
 }
 
 // line is for the user; full (exit code, log path, tail) is for the model.
@@ -715,24 +650,20 @@ func (s *Session) lastAssistantIndex() int {
 	return s.turnStartIdx
 }
 
-// stepSpan is the unfinished execution step: the index after its EXECUTION message, the
-// tool calls made since, and the prompt size of its first and its latest model call.
-func (s *Session) stepSpan() (from, calls, first, last int) {
+// stepSize is the prompt size of the unfinished step's first and latest model call, the latest
+// without the thinking since; 0 when there is none.
+func (s *Session) stepSize() (first, last int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	from = -1
-	for i := len(s.Messages) - 1; i >= 0; i-- {
-		if m := s.Messages[i]; m.Role == "user" && strings.HasPrefix(m.Content, "EXECUTION phase:") {
-			from = i + 1
-			break
-		}
+	from := len(s.Messages) - 1
+	for from >= 0 && !(s.Messages[from].Role == "user" && strings.HasPrefix(s.Messages[from].Content, "EXECUTION phase:")) {
+		from--
 	}
 	if from < 0 {
-		return -1, 0, 0, 0
+		return 0, 0
 	}
 	thought := 0
 	for _, m := range s.Messages[from:] {
-		calls += len(m.ToolUses)
 		if m.Role == "assistant" && m.PromptTokens > 0 {
 			if first == 0 {
 				first = m.PromptTokens
@@ -741,7 +672,7 @@ func (s *Session) stepSpan() (from, calls, first, last int) {
 		}
 		thought += len(m.Thinking) / 4
 	}
-	return from, calls, first, last
+	return first, last
 }
 
 func (s *Session) recordLastPromptTokens() {

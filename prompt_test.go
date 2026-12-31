@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -742,127 +741,6 @@ func TestDocumenterRunsOnlyAfterAChange(t *testing.T) {
 	}
 }
 
-// After a long failed attempt, the replan sees it, and the next executor does not:
-// it gets a note in its place, and the original stays in an archive.
-func TestOrchestrateFoldsALongFailedAttempt(t *testing.T) {
-	defer func(n int) { foldFailedMinCalls = n }(foldFailedMinCalls)
-	foldFailedMinCalls = 2
-	plan := sseToolCall("p", submitPlanToolName, `{"clear":true,"subtasks":[{"description":"change a.rs"}]}`)
-	a, s, mock := planPhaseAgent(t,
-		plan,
-		sseToolCall("x1", "probe", `{"n":1}`), sseToolCall("x2", "probe", `{"n":2}`),
-		sseToolCall("f", respondToolName, `{"message":"toggled the flag back and forth","failed":true}`),
-		plan,
-		sseToolCall("ok", respondToolName, `{"message":"done"}`))
-	a.tools.add(fakeTool("probe", func(args string) (string, bool) { return "probe output " + args, false }))
-	s.AddUser("change a.rs")
-	if _, err := a.orchestrate(context.Background(), s.ID); err != nil {
-		t.Fatal(err)
-	}
-	if got := mock.callCount(); got != 6 {
-		t.Fatalf("%d model calls, want 6", got)
-	}
-	wire := func(i int) string { b, _ := json.Marshal(mock.request(i)["messages"]); return string(b) }
-	if replan := wire(4); !strings.Contains(replan, `probe output {\"n\":2}`) {
-		t.Errorf("the replan did not see the failed attempt:\n%s", replan)
-	}
-	exec := wire(5)
-	if strings.Contains(exec, "probe output") || !strings.Contains(exec, "This attempt made 3 tool calls and failed") {
-		t.Errorf("the next executor still sees the failed attempt, or lacks the note:\n%s", exec)
-	}
-	if archives, _ := filepath.Glob(filepath.Join(s.Cwd, sessionDir, "session_archive_*")); len(archives) == 0 {
-		if archives, _ = filepath.Glob(filepath.Join(s.Cwd, sessionDir, "*archive*")); len(archives) == 0 {
-			t.Errorf("no archive of the folded history")
-		}
-	}
-}
-
-// A long step that passed leaves its result for the next step, not its transcript. Only
-// the tail goes: every byte before the step stays as it was sent, so the prefix cache holds.
-func TestOrchestrateFoldsALongFinishedStep(t *testing.T) {
-	defer func(n int) { foldFailedMinCalls = n }(foldFailedMinCalls)
-	foldFailedMinCalls = 2
-	a, s, mock := planPhaseAgent(t,
-		sseToolCall("p", submitPlanToolName, `{"clear":true,"check":"none","subtasks":[{"description":"write the coder"},{"description":"tune it"}]}`),
-		sseToolCall("x1", "probe", `{"n":1}`), sseToolCall("x2", "probe", `{"n":2}`),
-		sseToolCall("r1", respondToolName, `{"message":"coder written, round trip passes"}`),
-		sseToolCall("r2", respondToolName, `{"message":"tuned"}`))
-	a.tools.add(fakeTool("probe", func(args string) (string, bool) { return "probe output " + args, false }))
-	s.AddUser("write and tune the coder")
-	if _, err := a.orchestrate(context.Background(), s.ID); err != nil {
-		t.Fatal(err)
-	}
-	if got := mock.callCount(); got != 5 {
-		t.Fatalf("%d model calls, want 5", got)
-	}
-	wire := func(i int) []any { return mock.request(i)["messages"].([]any) }
-	text := func(m any) string { b, _ := json.Marshal(m); return string(b) }
-	first, next := wire(1), wire(4)
-	if got := text(next); strings.Contains(got, "probe output") || !strings.Contains(got, "it took 3 tool calls") || !strings.Contains(got, "coder written, round trip passes") {
-		t.Errorf("the next step still sees the transcript, or lacks the result:\n%s", got)
-	}
-	if len(next) < len(first) {
-		t.Fatalf("the next step's context has %d messages, the first step started with %d", len(next), len(first))
-	}
-	for i := range first {
-		if text(first[i]) != text(next[i]) {
-			t.Errorf("message %d changed, so the cached prefix is lost from there:\n was %s\n now %s", i, text(first[i]), text(next[i]))
-		}
-	}
-}
-
-// A step whose transcript has grown long continues from notes the model writes itself.
-// The request for the notes is the step's own prompt plus one message, and what follows
-// keeps every byte before the step: a caching server reads only what is new.
-func TestLongStepContinuesFromItsOwnNotes(t *testing.T) {
-	const notes = "Goal: write the coder. Failed: order-3 hashing. Next: run the round trip."
-	t.Run("through respond", func(t *testing.T) { longStepContinues(t, sseToolCall("n", respondToolName, `{"message":"`+notes+`"}`)) })
-	t.Run("as text", func(t *testing.T) { longStepContinues(t, sseText(notes)) })
-}
-
-func longStepContinues(t *testing.T, notes string) {
-	defer func(n int) { checkpointTokens = n }(checkpointTokens)
-	checkpointTokens = 0
-	a, s, mock := planPhaseAgent(t,
-		sseToolCall("p", submitPlanToolName, `{"clear":true,"subtasks":[{"description":"write the coder"}]}`),
-		sseToolCallUsing("x1", "probe", `{"n":1}`, 10),
-		notes,
-		sseToolCall("r", respondToolName, `{"message":"coder written"}`))
-	a.tools.add(fakeTool("probe", func(args string) (string, bool) { return "probe output " + args, false }))
-	s.AddUser("write the coder")
-	if _, err := a.orchestrate(context.Background(), s.ID); err != nil {
-		t.Fatal(err)
-	}
-	if got := mock.callCount(); got != 4 {
-		t.Fatalf("%d model calls, want 4", got)
-	}
-	wire := func(i int) []any { return mock.request(i)["messages"].([]any) }
-	text := func(m any) string { b, _ := json.Marshal(m); return string(b) }
-	step, ask, next := wire(1), wire(2), wire(3)
-	samePrefix := func(name string, got []any) {
-		t.Helper()
-		if len(got) <= len(step) {
-			t.Fatalf("%s has %d messages, the step started with %d", name, len(got), len(step))
-		}
-		for i := range step {
-			if text(step[i]) != text(got[i]) {
-				t.Errorf("%s: message %d changed, so the cached prefix is lost from there:\n was %s\n now %s", name, i, text(step[i]), text(got[i]))
-			}
-		}
-	}
-	samePrefix("the request for notes", ask)
-	if got := text(ask); !strings.Contains(got, "probe output") || !strings.Contains(got, "replaced by your notes") {
-		t.Errorf("the request for notes lacks the transcript or the question:\n%s", got)
-	}
-	if !reflect.DeepEqual(mock.request(1)["tools"], mock.request(2)["tools"]) {
-		t.Error("the request for notes sent other tools: the prompt starts with them, so nothing of it is cached")
-	}
-	samePrefix("the call after the notes", next)
-	if got := text(next); strings.Contains(got, "probe output") || !strings.Contains(got, "Failed: order-3 hashing") {
-		t.Errorf("the step did not continue from its notes alone:\n%s", got)
-	}
-}
-
 // "Done" used to follow the last passed subtask, whatever the request: a plan that arrived
 // with one of its five subtasks ended a turn on "Next step (not yet done)". The planner is
 // now asked first, and what it names as missing runs.
@@ -971,11 +849,8 @@ func TestCompletionCheckEndsOnRepeatsPolishAndIdleRounds(t *testing.T) {
 	}
 }
 
-// A turn of many small rounds stays small: the request is quoted once, and in a large
-// context a finished step leaves its result, however short it was.
-func TestManyRoundsDoNotGrowTheContext(t *testing.T) {
-	defer func(n int) { checkpointTokens = n }(checkpointTokens)
-	checkpointTokens = 0
+// In a turn of many small rounds the request is quoted once: the copies were a third of the context.
+func TestManyRoundsQuoteTheRequestOnce(t *testing.T) {
 	round := func(desc string) []string {
 		args, _ := json.Marshal(map[string]any{"subtasks": []map[string]string{{"description": desc}}, "request_quote": "as small as possible"})
 		return []string{sseToolCall("p", submitPlanToolName, string(args)), sseToolCall("w", "write_file", `{"path":"a.txt","content":"x"}`),
@@ -1000,33 +875,6 @@ func TestManyRoundsDoNotGrowTheContext(t *testing.T) {
 		if !strings.Contains(last, want) {
 			t.Errorf("the last check lacks %q", want)
 		}
-	}
-	if strings.Contains(last, "file written successfully") {
-		t.Errorf("a finished step's transcript is still in the context")
-	}
-}
-
-// A step that ends by revising the plan is finished too: what it said and the new plan
-// stay, its transcript goes.
-func TestARevisedPlanFoldsItsStep(t *testing.T) {
-	defer func(n int) { checkpointTokens = n }(checkpointTokens)
-	checkpointTokens = 0
-	a, s, mock := planPhaseAgent(t,
-		sseToolCall("p", submitPlanToolName, `{"check":"none","subtasks":[{"description":"try a delta filter"}]}`),
-		sseToolCall("x", "probe", `{"n":1}`),
-		sseToolCall("u", submitPlanToolName, `{"subtasks":[{"description":"store the delta distance in the header"}]}`),
-		sseToolCall("r", respondToolName, `{"message":"stored"}`))
-	a.tools.add(fakeTool("probe", func(args string) (string, bool) { return "probe output " + args, false }))
-	s.AddUser("try a delta filter")
-	if _, err := a.orchestrate(context.Background(), s.ID); err != nil {
-		t.Fatal(err)
-	}
-	if got := mock.callCount(); got != 4 {
-		t.Fatalf("%d model calls, want 4", got)
-	}
-	next := fmt.Sprint(mock.request(3)["messages"])
-	if strings.Contains(next, "probe output") || !strings.Contains(next, "The plan from here on: ") || !strings.Contains(next, "store the delta distance in the header") {
-		t.Errorf("the next step still sees the transcript, or lacks the plan:\n%s", next)
 	}
 }
 

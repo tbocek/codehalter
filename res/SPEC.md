@@ -43,7 +43,7 @@ Put the list from 2 and the facts from 5 into the plan's first subtask.
 - Keep behaviour in plain, testable code and the UI layer thin. Give every interactive widget a stable name (`set_widget_name`, from the spec's label, such as `add-source`).
 - Where the spec is silent, decide in its spirit and record the decision in a code comment. Where it contradicts itself or the target, ask. A layout, label or order stated elsewhere in the spec is not a question: follow it. Code that does not match the spec yet is work, not a contradiction. To ask, call `submit_plan` without subtasks, with `question` (one sentence naming the decision, understandable without the code), `spec_quote` and `options`.
 - If you changed a UI source file, render the screen with the `snapshot` recipe and look at it with `screenshot`; a UI change without a look does not count. Every widget the text names is there, in order, with nothing empty, overlapping, cut off or unlabeled. If the item shows a screen (see "Screens" at the end), widgets, order, labels and tooltips match the spec's image; exact pixels, colours and spacing need not. Everything runs headless: never ask for a display.
-- Format only the files you changed (`rustfmt <file>`, `gofmt -w <file>`).
+- Run no formatter: codehalter formats the files you changed when the round ends.
 - Run the suite once, last, after your final edit, as its own command: `cd {{out_dir}} && {{test_cmd}}` (a redirection to a file is fine, a subshell does not count). A green run then counts as the check.
 
 Tests (codehalter reviews them and sends back what breaks these rules):

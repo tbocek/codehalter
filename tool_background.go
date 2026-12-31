@@ -32,14 +32,12 @@ type backgroundJob struct {
 	pid        int
 	logPath    string
 	pidPath    string
-	cpuPath    string // the CPU time it took, written when it ends
 	terminalId string
 	started    time.Time
 	wakeAfter  time.Duration
 	announced  bool // under bgMu
 	kind       jobKind
 	redirects  []string // growth counts as progress
-	idleTold   bool     // the model was told of the free processors
 	// Under bgMu, written by stuckWatch: stuck is why it stopped the job, "" while it runs;
 	// still is when its processes last moved.
 	stuck  string
@@ -138,6 +136,9 @@ func (a *agent) launchJob(ctx context.Context, sid, rawArgs string, kind jobKind
 	if refusal := sudoRefusal(cmdStr); refusal != "" {
 		return nil, refusal
 	}
+	if gitRecordRe.MatchString(cmdStr) {
+		a.formatPending(ctx, sess)
+	}
 	tcId := a.StartToolCall(ctx, sid, jobVerb[kind]+": "+cmdStr, "execute", nil)
 
 	a.bgMu.Lock()
@@ -149,7 +150,6 @@ func (a *agent) launchJob(ctx context.Context, sid, rawArgs string, kind jobKind
 		// Our pid in the name: ids restart at 1 in every codehalter process.
 		logPath:   filepath.Join(os.TempDir(), fmt.Sprintf("codehalter-%d-job-%d.log", os.Getpid(), id)),
 		pidPath:   filepath.Join(os.TempDir(), fmt.Sprintf("codehalter-%d-job-%d.pid", os.Getpid(), id)),
-		cpuPath:   filepath.Join(os.TempDir(), fmt.Sprintf("codehalter-%d-job-%d.cpu", os.Getpid(), id)),
 		wakeAfter: time.Duration(secs) * time.Second,
 		kind:      kind,
 		redirects: redirectTargets(cmdStr, sess.Cwd),
@@ -178,7 +178,6 @@ cmd=$!
 exec 3>&-
 wait $cmd
 rc=$?
-times > %s
 trap '' TERM
 if sweep TERM; then
   for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do sweep 0 || break; sleep 0.2; done
@@ -186,7 +185,7 @@ if sweep TERM; then
 fi
 for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 $tee 2>/dev/null || break; sleep 0.2; done
 exit $rc`,
-		job.pidPath, jobSweepFn, job.logPath, oomVictim, strings.Join(argv, " "), job.cpuPath)
+		job.pidPath, jobSweepFn, job.logPath, oomVictim, strings.Join(argv, " "))
 	tid, err := a.terminalCreate(ctx, sid, "bash", []string{"-c", script}, sess.Cwd)
 	if err != nil {
 		a.FailToolCall(ctx, sid, tcId, err.Error())
@@ -438,7 +437,7 @@ func (a *agent) endJob(job *backgroundJob) {
 	a.bgMu.Lock()
 	delete(a.bgJobs, job.id)
 	a.bgMu.Unlock()
-	removeJobFiles(job.logPath, job.pidPath, job.cpuPath)
+	removeJobFiles(job.logPath, job.pidPath)
 }
 
 func removeJobFiles(files ...string) {
@@ -734,8 +733,7 @@ func (a *agent) watchBgJob(job *backgroundJob, stop chan struct{}) {
 		a.bgMu.Unlock()
 	}
 	a.terminalRelease(job.sid, job.terminalId)
-	idle := a.idleProcessors(job, false)
-	removeJobFiles(job.pidPath, job.cpuPath) // the log stays: the note points the model at it
+	removeJobFiles(job.pidPath) // the log stays: the note points the model at it
 	sess := a.getSession(job.sid)
 	if sess == nil {
 		forget()
@@ -757,7 +755,7 @@ func (a *agent) watchBgJob(job *backgroundJob, stop chan struct{}) {
 		job:  job.id,
 		line: fmt.Sprintf("background job %d `%s` %s after %s", job.id, truncate(job.cmdStr, 80), outcome, took),
 		full: fmt.Sprintf("[codehalter, not the user: background job %d `%s` %s after %s. Full log: %s. Last output:]\n\n%s",
-			job.id, job.cmdStr, outcome, took, job.logPath, outputSoFar(job, bgNoteTailCap, false)) + idle,
+			job.id, job.cmdStr, outcome, took, job.logPath, outputSoFar(job, bgNoteTailCap, false)),
 	})
 	forget()
 	a.deliverBgNotesWhenIdle(sess)

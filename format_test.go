@@ -20,33 +20,6 @@ func TestFormatterCmdByExtension(t *testing.T) {
 	}
 }
 
-func TestFormatGuardedOnlyFormatsAlreadyCleanFiles(t *testing.T) {
-	if _, err := exec.LookPath("gofmt"); err != nil {
-		t.Skip("gofmt not available")
-	}
-	a, s := newTestAgent(t)
-	path := filepath.Join(s.Cwd, "main.go")
-	messyNew := "package main\n\nfunc main() {\n        x := 1\n        _ = x\n}\n"
-
-	cleanOld := "package main\n\nfunc main() {}\n"
-	if got := a.formatGuarded(s.ID, path, cleanOld, messyNew); !strings.Contains(got, "\tx := 1") {
-		t.Errorf("clean old: new should be gofmt'd (tabs), got:\n%q", got)
-	}
-
-	if got := a.formatGuarded(s.ID, path, "", messyNew); !strings.Contains(got, "\tx := 1") {
-		t.Errorf("new file: should be formatted, got:\n%q", got)
-	}
-
-	dirtyOld := "package main\nfunc main(){}\n"
-	if got := a.formatGuarded(s.ID, path, dirtyOld, messyNew); got != messyNew {
-		t.Errorf("dirty old: new must be left unformatted, got:\n%q", got)
-	}
-
-	if got := a.formatGuarded(s.ID, filepath.Join(s.Cwd, "f.unknownext"), "", "x"); got != "x" {
-		t.Errorf("no formatter: passthrough, got %q", got)
-	}
-}
-
 // An edit that leaves the file unparsable is refused instead of written: the last run
 // put a scrambled test file on disk and only `go test` noticed.
 func TestParseRefusalBlocksUnparsableContent(t *testing.T) {

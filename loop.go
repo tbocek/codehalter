@@ -1257,8 +1257,8 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 			a.say(ctx, sid, "\n⏱ Planning past "+fmt.Sprint(planRoundNudge)+" rounds: asked to submit with what it has.\n")
 		}
 
-		if phase == "execute" && a.checkpointStep(ctx, sess, conn, messages, tools) {
-			messages = a.buildLLMContext(sess)
+		if phase == "execute" {
+			a.checkLongStep(ctx, sess)
 		}
 		text, thinking, calls, rewritten, err := a.callModelRecovering(ctx, sid, sess, conn, messages, tools, phase, streams)
 		messages = rewritten

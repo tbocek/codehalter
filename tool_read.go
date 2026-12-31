@@ -91,6 +91,7 @@ A long answer says where to go on.`,
 		default:
 			out = readWhole(given, content)
 		}
+		a.showed(sid, path, content, out)
 	}
 	a.CompleteToolCall(ctx, sid, tcId, []ToolCallContent{TextContent(out)})
 	return out, false
@@ -155,8 +156,11 @@ func readRange(name, content string, from, to int) string {
 	if from > len(lines) {
 		return fmt.Sprintf("%s has only %d lines.", name, len(lines))
 	}
-	if to < from {
+	switch {
+	case to <= 0:
 		to = len(lines)
+	case to < from: // `from` 250, `to` 200 means 200 lines: 110 of 485 ranges in six recorded runs
+		to += from - 1
 	}
 	to = min(to, len(lines))
 	more := ""

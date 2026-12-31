@@ -29,7 +29,6 @@ type checkState struct {
 	lastPassed bool   // the latest run's verdict
 	lastTail   string // and the end of its output
 	ran        bool
-	idle       string // set when the latest run was slow and kept one processor busy (idleProcessorsNote)
 }
 
 func (s *Session) setCheck(cmd string) bool {
@@ -66,7 +65,7 @@ func (a *agent) runPlanCheck(ctx context.Context, sess *Session, why string) (ra
 		return false, false, ""
 	}
 	// The same check on the same files gives the same answer: a step that says done
-	// right after a checkpoint, or again after a refusal changed nothing, need not wait.
+	// right after a long step's check, or again after a refusal changed nothing, need not wait.
 	sess.mu.Lock()
 	known := sess.check.goodTree != "" && sess.check.goodCmd == cmd && sess.check.lastPassed
 	goodTree, n, lastTail := sess.check.goodTree, sess.check.passes, sess.check.lastTail
@@ -80,8 +79,7 @@ func (a *agent) runPlanCheck(ctx context.Context, sess *Session, why string) (ra
 	}
 	cctx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
-	passed, tail, wall, cpu := a.runCheckTimed(cctx, sess.ID, sess.Cwd, "Check ("+why+"): "+cmd, cmd)
-	took := humanDuration(wall.Milliseconds())
+	passed, tail, took := a.runCheckCommand(cctx, sess.ID, sess.Cwd, "Check ("+why+"): "+cmd, cmd)
 	if ctx.Err() != nil {
 		return false, false, ""
 	}
@@ -90,7 +88,6 @@ func (a *agent) runPlanCheck(ctx context.Context, sess *Session, why string) (ra
 	}
 	sess.mu.Lock()
 	sess.check.ran, sess.check.lastPassed, sess.check.lastTail = true, passed, tail
-	sess.check.idle = idleProcessorsNote(cpu, wall, false)
 	sess.mu.Unlock()
 	slog.Info("plan check", "sid", sess.ID, "why", why, "passed", passed, "took", took)
 	if !passed {
@@ -169,11 +166,7 @@ func (s *Session) checkStatusLine() string {
 			humanDuration(time.Since(s.check.goodAt).Milliseconds()))
 	}
 	if s.check.lastPassed {
-		line := fmt.Sprintf("The check `%s` PASSED when codehalter last ran it.", s.Check)
-		if s.check.idle != "" {
-			line += s.check.idle + " If you plan more work, name a `check` that does so."
-		}
-		return line
+		return fmt.Sprintf("The check `%s` PASSED when codehalter last ran it.", s.Check)
 	}
 	return fmt.Sprintf("The check `%s` FAILED when codehalter last ran it. %s Its output ended:\n%s", s.Check, saved, truncate(strings.TrimSpace(s.check.lastTail), 1200))
 }

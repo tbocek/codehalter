@@ -89,16 +89,15 @@ func TestCutOffThinkingGoesBack(t *testing.T) {
 	}
 }
 
-// Thinking that is kept makes the prompt longer, but a step is folded into notes for its
-// transcript: counted with it, one long thought would be thrown away right after it was had.
-func TestStepSpanLeavesThinkingOut(t *testing.T) {
+// Thinking that is kept makes the prompt longer, but says nothing about how much a step has done.
+func TestStepSizeLeavesThinkingOut(t *testing.T) {
 	s := &Session{Messages: []Message{
 		{Role: "user", Content: "EXECUTION phase: go"},
 		{Role: "assistant", Thinking: strings.Repeat("abcd", 30_000), PromptTokens: 1_000, ToolUses: []ToolUse{{Name: "x"}}},
 		{Role: "assistant", Thinking: "short", PromptTokens: 33_000, ToolUses: []ToolUse{{Name: "x"}}},
 	}}
-	if from, calls, first, last := s.stepSpan(); from != 1 || calls != 2 || first != 1_000 || last != 3_000 {
-		t.Errorf("stepSpan = %d, %d, %d, %d; want 1, 2, 1000, 3000", from, calls, first, last)
+	if first, last := s.stepSize(); first != 1_000 || last != 3_000 {
+		t.Errorf("stepSize = %d, %d; want 1000, 3000", first, last)
 	}
 }
 

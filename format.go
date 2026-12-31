@@ -1,11 +1,16 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
+	"time"
 )
 
 // Every formatter runs as a stdin/stdout filter, never on the path: over ACP the
@@ -64,31 +69,134 @@ type formatResult struct {
 	detail string
 }
 
-// formatGuarded formats only when the pre-edit source was already canonical:
-// reformatting an unformatted file would bury the real change in a noisy diff.
-// A new content the formatter cannot read is left alone here: parseRefusal refuses it.
-func (a *agent) formatGuarded(sid, path, oldContent, newContent string) string {
-	cwd := ""
-	if sess := a.getSession(sid); sess != nil {
-		cwd = sess.Cwd
-	}
+// formatted is the text in the formatter's layout; not ok without a formatter, or when it cannot
+// read the text.
+func formatted(path, cwd, text string) (string, bool) {
 	argv := formatterCmd(path, cwd)
 	if argv == nil {
-		return newContent
+		return "", false
 	}
-	dir := filepath.Dir(path)
-	oldRes := runFilter(argv, oldContent, dir)
-	if !oldRes.parsed || oldRes.text != oldContent {
-		return newContent
-	}
-	formattedNew := runFilter(argv, newContent, dir)
-	if formattedNew.parsed {
-		return formattedNew.text
-	}
-	return newContent
+	res := runFilter(argv, text, filepath.Dir(path))
+	return res.text, res.parsed
 }
 
-// parseRefusal is the guard beside formatGuarded: content that no longer parses must
+// formatLater marks a file the model is about to change for the formatter at the end of the turn: a
+// new one, or one already in the formatter's layout. In any other the real change would drown in a
+// noisy diff. The mark is made at the first change and outlives a cancelled turn, since the model's
+// own layout would count as unformatted from then on.
+func (a *agent) formatLater(sess *Session, path, old string) {
+	if formatterCmd(path, sess.Cwd) == nil || a.scratch(sess.ID, path) {
+		return
+	}
+	sess.rt.mu.Lock()
+	_, known := sess.rt.toFormat[path]
+	sess.rt.mu.Unlock()
+	if known {
+		return
+	}
+	clean := old == ""
+	if !clean {
+		out, ok := formatted(path, sess.Cwd, old)
+		clean = ok && out == old
+	}
+	sess.rt.mu.Lock()
+	defer sess.rt.mu.Unlock()
+	if sess.rt.toFormat == nil {
+		sess.rt.toFormat = map[string]bool{}
+	}
+	sess.rt.toFormat[path] = clean
+}
+
+// formatPending puts the files the model changed into the formatter's layout: when the turn ends,
+// and before the model commits. Not after each edit: the formatter changed 22 of 28 files a model
+// had just written, unknown to it, so 6 of 19 failed edits quoted text that was right when written.
+func (a *agent) formatPending(ctx context.Context, sess *Session) {
+	sess.rt.mu.Lock()
+	marks := sess.rt.toFormat
+	sess.rt.toFormat = nil
+	sess.rt.mu.Unlock()
+	var paths []string
+	for path, clean := range marks {
+		if clean {
+			paths = append(paths, path)
+		}
+	}
+	if len(paths) == 0 {
+		return
+	}
+	slices.Sort(paths)
+	sess.mu.Lock()
+	cmd, tree := sess.check.goodCmd, sess.check.goodTree
+	sess.mu.Unlock()
+	passed, wrote := tree != "" && sess.unchangedSince(tree), false
+	for _, path := range paths {
+		text, err := fsRead(a, ctx, sess.ID, path)
+		if err != nil {
+			slog.Debug("format: not read, so left as it is", "path", path, "err", err)
+			continue
+		}
+		out, ok := formatted(path, sess.Cwd, text)
+		if !ok {
+			sess.rt.mu.Lock() // half-finished code: once it parses again
+			if sess.rt.toFormat == nil {
+				sess.rt.toFormat = map[string]bool{}
+			}
+			sess.rt.toFormat[path] = true
+			sess.rt.mu.Unlock()
+			continue
+		}
+		if out == text {
+			continue
+		}
+		v := a.view(sess, path, text)
+		before, _ := os.Stat(path)
+		tcId := a.StartToolCall(ctx, sess.ID, "Formatting: "+path, "edit", []ToolCallLocation{{Path: path}})
+		if err := fsWrite(a, ctx, sess.ID, path, out); err != nil {
+			a.FailToolCall(ctx, sess.ID, tcId, err.Error())
+			continue
+		}
+		wrote = true
+		a.CompleteToolCall(ctx, sess.ID, tcId, []ToolCallContent{DiffContent(path, &text, out)})
+		if v.seen == text {
+			v.seen = out
+		} else if seen, ok := formatted(path, sess.Cwd, v.seen); ok {
+			v.seen = seen // what came from outside stays unseen
+		}
+		sess.setView(path, v)
+		if after, err := os.Stat(path); err == nil && before != nil {
+			sess.rt.mu.Lock()
+			if sess.rt.laidOut == nil {
+				sess.rt.laidOut = map[string]layoutOnly{}
+			}
+			sess.rt.laidOut[path] = layoutOnly{was: before.ModTime(), is: after.ModTime()}
+			sess.rt.mu.Unlock()
+		}
+	}
+	// The same code still passes: the next turn need not run the check again to know.
+	if passed && wrote {
+		if _, err := a.saveGoodState(sess, cmd, "formatted"); err != nil {
+			slog.Warn("format: could not save the passing state", "sid", sess.ID, "err", err)
+		}
+	}
+}
+
+// layoutOnly: the formatter wrote the file at is, and its code is from was.
+type layoutOnly struct{ was, is time.Time }
+
+// codeTime is when the file's code last changed, whatever the formatter did to it since.
+func (s *Session) codeTime(path string, mod time.Time) time.Time {
+	s.rt.mu.Lock()
+	defer s.rt.mu.Unlock()
+	if l, ok := s.rt.laidOut[path]; ok && l.is.Equal(mod) {
+		return l.was
+	}
+	return mod
+}
+
+// gitRecordRe is a command that puts the files as they are into git.
+var gitRecordRe = regexp.MustCompile(`\bgit\s+(?:-\S+\s+(?:[^-\s]\S*\s+)?)*(?:add|commit|stage)\b`)
+
+// parseRefusal is the guard on every edit: content that no longer parses must
 // not reach the disk. It refuses only when the file parsed BEFORE this write, so a
 // source that was already broken is never blamed for staying as it is. The language's
 // own parser answers first; a formatter that is also a parser is the fallback, and a
@@ -118,7 +226,7 @@ func (a *agent) parseRefusal(sid, path, oldContent, newContent string) string {
 		return ""
 	}
 	dir := filepath.Dir(path)
-	if oldRes := runFilter(argv, oldContent, dir); !oldRes.parsed || oldRes.text != oldContent {
+	if !runFilter(argv, oldContent, dir).parsed {
 		return ""
 	}
 	newRes := runFilter(argv, newContent, dir)

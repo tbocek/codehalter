@@ -360,46 +360,6 @@ func TestConcurrentSessionWritesAreRaceFree(t *testing.T) {
 	}
 }
 
-func TestExternalChangeDrift(t *testing.T) {
-	s := &Session{}
-	const path = "/w/proj/src/app.js"
-
-	s.checkExternalChange(path, "whatever")
-	if note := s.takeDriftNote(path); note != "" {
-		t.Errorf("untracked file produced a note: %q", note)
-	}
-
-	s.recordWrite(path, "let a = 1;\n")
-	s.checkExternalChange(path, "let a = 1;\n")
-	if note := s.takeDriftNote(path); note != "" {
-		t.Errorf("unchanged file produced a note: %q", note)
-	}
-
-	s.checkExternalChange(path, "let  a  =  1;\n")
-	note := s.takeDriftNote(path)
-	if note == "" {
-		t.Fatal("a file rewritten behind us produced no note")
-	}
-	if again := s.takeDriftNote(path); again != "" {
-		t.Errorf("note delivered twice: %q", again)
-	}
-	s.checkExternalChange(path, "let  a  =  1;\n")
-	if n := s.takeDriftNote(path); n != "" {
-		t.Errorf("already-reported drift reported again: %q", n)
-	}
-	s.checkExternalChange(path, "let a = 2;\n")
-	if n := s.takeDriftNote(path); n == "" {
-		t.Error("a second, distinct external change produced no note")
-	}
-
-	s.recordWrite(path, "let a = 3;\n")
-	s.checkExternalChange(path, "let a = 4;\n")
-	s.recordWrite(path, "let a = 5;\n")
-	if n := s.takeDriftNote(path); n != "" {
-		t.Errorf("pending note survived our own write: %q", n)
-	}
-}
-
 // The repaired text must decode from JSON to what the broken original did: the server
 // sees the same text. Not the same bytes: the encoder escapes a bad byte and sends
 // the valid rune raw.
