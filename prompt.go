@@ -52,6 +52,9 @@ const maxIdleRounds = 3
 // without a gain is enough, and runs told to "keep improving until the session ends" quoted that
 // sentence and stopped after a third of their time, once after a round of tests only. worked is
 // there because a model has no clock: "for 2 hours" means nothing without it.
+//
+// The sentence on limits: a run measured mixed and random data, guessed 18 s for plain text, and
+// lost its best result to a file that took 71 s of the 58 the request allowed.
 func (s *Session) completionCheckText(request string, worked time.Duration) string {
 	clock := fmt.Sprintf("You have worked on it for %d minutes.", int(worked.Minutes()))
 	quote := "<request>\n" + request + "\n</request>"
@@ -64,6 +67,7 @@ func (s *Session) completionCheckText(request string, worked time.Duration) stri
 	}
 	return completionCheckMark + ": every subtask passed and the turn is about to end. The user's request, word for word:\n\n" + quote + "\n\n" +
 		"Read it once more. Before you decide, use the result once yourself with `run_command` (a page: with `screenshot`), the way the user will, on something no test or earlier command has tried: the case most likely to be wrong. What the executor says is no proof.\n" +
+		"If the request sets a limit (time, memory, size), measure every kind of input at full size, do not estimate. Run at most as many at a time as this machine has processors and memory for, fewer if the program uses several processors itself. If one is over the limit, run it once more alone.\n" +
 		"- Something the request asks for is not done, or the executor named work as not done, not completed or a next step: call `submit_plan` with the `subtasks` for exactly that, without redoing what is done, and with `request_quote`: the words of the request this work serves, copied exactly. codehalter checks that they are there. Name all that is missing now, in one plan: a round for each part costs far more than the part.\n" +
 		"- The request sets no end. " + clock + " If it says to go on until it is stopped or for a time (\"until the session ends\", \"for 2 hours\"), never answer \"done\" before that: plan the next improvement. If it asks for the best result (\"as small as possible\"), it is fulfilled only when three different ideas in a row brought no gain, each measured on the user's real data; tests and clean-up are not ideas. When small changes stop helping, plan a different approach, not another small change.\n" +
 		"- The request is fulfilled, and your own try shows it: call `submit_plan` with no subtasks and `answer` set to \"done\".\n" +

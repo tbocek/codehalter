@@ -857,7 +857,7 @@ func TestCompletionCheckTellsTheTimeAndLetsTheUserSetTheEnd(t *testing.T) {
 	const request = "Keep improving it for 2 hours."
 	s.AddUser(request)
 	first := s.completionCheckText(request, 16*time.Minute+40*time.Second)
-	for _, want := range []string{"for 16 minutes", "until the session ends", "never answer \"done\" before that", "three different ideas"} {
+	for _, want := range []string{"for 16 minutes", "until the session ends", "never answer \"done\" before that", "three different ideas", "measure every kind of input at full size"} {
 		if !strings.Contains(first, want) {
 			t.Errorf("the first check lacks %q", want)
 		}
