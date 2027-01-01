@@ -50,27 +50,3 @@ func TestPlanTokenNudgeAsksForANewAngle(t *testing.T) {
 		t.Errorf("nudges = %d, want exactly 1", nudges)
 	}
 }
-
-// An answer alone is checked once: "same" keeps it, subtasks replace it.
-func TestPlanAnswerIsCheckedOnce(t *testing.T) {
-	answer := `{"answer":"Planned a subtask that runs ./slow.sh and reports the number."}`
-	t.Run("kept", func(t *testing.T) {
-		a, s, mock := planPhaseAgent(t, sseToolCall("p1", submitPlanToolName, `{"answer":"Format(5) returns 0.05 €."}`),
-			sseToolCall("p2", submitPlanToolName, `{"answer":"same"}`))
-		plan, err := a.runPlanPhase(context.Background(), s.ID, "")
-		if err != nil || plan == nil || plan.answer != "Format(5) returns 0.05 €." || mock.callCount() != 2 {
-			t.Fatalf("plan %+v, err %v, calls %d: want the first answer kept after one check", plan, err, mock.callCount())
-		}
-		if last := fmt.Sprint(mock.request(1)["messages"]); !strings.Contains(last, "no `subtasks`, so nothing will run") {
-			t.Errorf("the check did not reach the planner: %s", last)
-		}
-	})
-	t.Run("replaced", func(t *testing.T) {
-		a, s, _ := planPhaseAgent(t, sseToolCall("p1", submitPlanToolName, answer),
-			sseToolCall("p2", submitPlanToolName, `{"subtasks":[{"description":"run ./slow.sh","verify":["it printed a number"]}]}`))
-		plan, err := a.runPlanPhase(context.Background(), s.ID, "")
-		if err != nil || plan == nil || len(plan.Subtasks) != 1 {
-			t.Fatalf("plan %+v, err %v: want the subtasks the check produced", plan, err)
-		}
-	})
-}

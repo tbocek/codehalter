@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -11,11 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 )
-
-// specTestReviewTimeout bounds the one review call; the main model may think first.
-const specTestReviewTimeout = 10 * time.Minute
 
 // Caps on what the review is shown: the round's test diff, and the names of the other test files.
 const (
@@ -79,18 +74,10 @@ func (r *specRun) reviewTests(ctx context.Context, item, base string, ch specCha
 		"{{sent_back}}", sentBack, "{{id}}", item, "{{section}}", r.idx.slice(item, r.cfg.SpecDir).Text,
 		"{{diff}}", clipBytes(string(out), specTestReviewDiffBytes), "{{tests}}", names,
 	})
-	tctx, cancel := context.WithTimeout(ctx, specTestReviewTimeout)
-	defer cancel()
-	reply, _, _, err := r.a.llmStream(tctx, r.sid, conn, []llmMessage{{Role: "user", Content: prompt}}, nil, nil, nil)
 	var v struct {
 		Findings []specTestFinding `json:"findings"`
 	}
-	if err == nil {
-		if err = json.Unmarshal([]byte(trimJSON(reply)), &v); err != nil {
-			err = fmt.Errorf("the reply holds no readable JSON object (%v): %q", err, clipBytes(strings.TrimSpace(reply), 400))
-		}
-	}
-	if err != nil {
+	if err := r.askJSON(ctx, conn, prompt, &v); err != nil {
 		r.a.logSession(r.sid, "TESTS", "%s: no review: %v", item, err)
 		r.say(ctx, fmt.Sprintf("⚠ test review of %s could not be had, so it holds nothing back: %v\n", item, err))
 		return nil

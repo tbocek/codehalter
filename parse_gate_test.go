@@ -96,11 +96,8 @@ func TestParseGateThroughTheTools(t *testing.T) {
 	})
 
 	t.Run("a brand new unparsable file is allowed: nothing was broken", func(t *testing.T) {
-		if _, err := exec.LookPath("rustfmt"); err != nil {
-			t.Skip("rustfmt not available")
-		}
-		path := filepath.Join(s.Cwd, "brand.rs")
-		tu := callTool(t, a, s.ID, "write_file", fmt.Sprintf(`{"path":%q,"content":"fn main() { let x = 1;\n"}`, path))
+		path := filepath.Join(s.Cwd, "brand.sh")
+		tu := callTool(t, a, s.ID, "write_file", fmt.Sprintf(`{"path":%q,"content":"if true; then\n"}`, path))
 		if tu.Failed {
 			t.Errorf("a new file cannot have been broken by this write, so it must be written: %q", tu.Output)
 		}

@@ -206,11 +206,11 @@ var fileTools = []Tool{
 		}), Execute: func(ctx context.Context, a *agent, sid string, rawArgs string) (string, bool) {
 		args := parseArgs(rawArgs)
 		if args.wrongType("content") {
-			return "error: `content` must be a JSON string. You sent a non-string value, which would be coerced to an empty string and ERASE the file. Resend with the full file content as a quoted string.", false
+			return "error: `content` must be a JSON string. You sent a non-string value, which would be coerced to an empty string and ERASE the file. Resend with the full file content as a quoted string.", true
 		}
 		path, err := a.resolvePath(sid, args.str("path"))
 		if err != nil {
-			return "error: " + err.Error(), false
+			return "error: " + err.Error(), true
 		}
 		if refusal := a.specFenceRefusal(sid, path); refusal != "" {
 			return refusal, true
@@ -257,11 +257,11 @@ var fileTools = []Tool{
 		}), Execute: func(ctx context.Context, a *agent, sid string, rawArgs string) (string, bool) {
 		args := parseArgs(rawArgs)
 		if args.wrongType("old_text") || args.wrongType("new_text") {
-			return "error: `old_text` and `new_text` must be JSON strings; a non-string value is coerced to \"\" and would mis-edit the file. Resend them quoted (use \"\" only to intentionally delete old_text).", false
+			return "error: `old_text` and `new_text` must be JSON strings; a non-string value is coerced to \"\" and would mis-edit the file. Resend them quoted (use \"\" only to intentionally delete old_text).", true
 		}
 		path, err := a.resolvePath(sid, args.str("path"))
 		if err != nil {
-			return "error: " + err.Error(), false
+			return "error: " + err.Error(), true
 		}
 		if refusal := a.specFenceRefusal(sid, path); refusal != "" {
 			return refusal, true
@@ -280,7 +280,7 @@ var fileTools = []Tool{
 				}
 				e := toolArgs(m)
 				if e.wrongType("old_text") || e.wrongType("new_text") {
-					return fmt.Sprintf("error: edit %d of %d: `old_text` and `new_text` must be JSON strings. Nothing was written.", i+1, len(list)), false
+					return fmt.Sprintf("error: edit %d of %d: `old_text` and `new_text` must be JSON strings. Nothing was written.", i+1, len(list)), true
 				}
 				edits = append(edits, editSpec{e.str("old_text"), e.str("start"), e.str("end"), e.str("new_text")})
 			}
@@ -305,7 +305,7 @@ var fileTools = []Tool{
 		content, err := fsRead(a, ctx, sid, path)
 		if err != nil {
 			a.FailToolCall(ctx, sid, tcId, err.Error())
-			return "error reading file: " + err.Error(), false
+			return "error reading file: " + err.Error(), true
 		}
 		sess := a.getSession(sid)
 		if sess == nil {

@@ -333,11 +333,7 @@ func (a *agent) initSession(cwd string, s *Session, mcpOffer []acpMCPServer) (er
 	}
 	// Always rebuild: a loaded session may carry one from another host, and a fix
 	// card must not send an LLM call with it.
-	if sp, err := a.systemPrompt(s.ID); err != nil {
-		slog.Warn("initSession: systemPrompt build failed", "sid", s.ID, "err", err)
-	} else {
-		s.SystemPrompt = sp
-	}
+	s.SystemPrompt = a.systemPrompt(s)
 	settings, err := loadSettings(cwd)
 	if err != nil {
 		return err

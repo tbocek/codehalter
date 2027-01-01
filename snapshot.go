@@ -27,9 +27,7 @@ func snapGit(cwd string, args ...string) (string, error) {
 	c.Dir = cwd
 	// The user's hooks, signing and ignore rules are for their repository, not this store.
 	c.Env = append(os.Environ(),
-		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null",
-		"GIT_AUTHOR_NAME=codehalter", "GIT_AUTHOR_EMAIL=codehalter@localhost",
-		"GIT_COMMITTER_NAME=codehalter", "GIT_COMMITTER_EMAIL=codehalter@localhost")
+		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
 	out, err := c.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("git %s: %w: %s", args[0], err, truncate(strings.TrimSpace(string(out)), 300))

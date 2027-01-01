@@ -177,7 +177,7 @@ func TestEnsureDockerfileLine(t *testing.T) {
 }
 
 // The problem is a question whose accepted branch installs; the card itself defaults to
-// No (askNoYesWithCard), so only an explicit yes installs.
+// No, so only an explicit yes installs.
 func TestSyntaxToolProblemAsks(t *testing.T) {
 	a, s := newTestAgent(t)
 	p := syntaxToolProblem(a, s.Cwd, []syntaxTool{{bin: "rustfmt"}, {bin: "zig"}})

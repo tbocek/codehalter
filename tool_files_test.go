@@ -382,9 +382,9 @@ func TestSystemPromptNamesTheBriefForRules(t *testing.T) {
 		if name == "AGENTS.md" {
 			writeTree(t, s.Cwd, map[string]string{name: "# Brief\n"})
 		}
-		p, err := a.systemPrompt(s.ID)
-		if err != nil || !strings.Contains(p, "add it to `"+name+"` as one line") || strings.Contains(p, "{{agent_file}}") {
-			t.Errorf("%s is not named as the place for a rule (err %v)", name, err)
+		p := a.systemPrompt(s)
+		if !strings.Contains(p, "add it to `"+name+"` as one line") || strings.Contains(p, "{{agent_file}}") {
+			t.Errorf("%s is not named as the place for a rule", name)
 		}
 	}
 }

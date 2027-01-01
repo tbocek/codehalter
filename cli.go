@@ -335,14 +335,22 @@ func (c *cliClient) openSession(resume bool, resumeID string) error {
 	return c.startSession()
 }
 
-func (c *cliClient) startSession() error {
-	raw, err := c.conn.request("session/new", NewSessionRequest{Cwd: c.cwd})
-	if err != nil {
-		return fmt.Errorf("session/new failed: %w", err)
+// callAgent sends one request and reads its answer.
+func callAgent[R any](c *cliClient, method string, params any) (res R, err error) {
+	raw, err := c.conn.request(method, params)
+	if err == nil {
+		err = json.Unmarshal(raw, &res)
 	}
-	var res NewSessionResponse
-	if err := json.Unmarshal(raw, &res); err != nil {
-		return fmt.Errorf("session/new returned nonsense: %w", err)
+	if err != nil {
+		err = fmt.Errorf("%s failed: %w", method, err)
+	}
+	return res, err
+}
+
+func (c *cliClient) startSession() error {
+	res, err := callAgent[NewSessionResponse](c, "session/new", NewSessionRequest{Cwd: c.cwd})
+	if err != nil {
+		return err
 	}
 	if res.SessionId == "" {
 		return errors.New("session/new returned no session id")
@@ -352,13 +360,8 @@ func (c *cliClient) startSession() error {
 }
 
 func (c *cliClient) loadSession(id string) error {
-	raw, err := c.conn.request("session/load", LoadSessionRequest{SessionId: id, Cwd: c.cwd})
-	if err != nil {
-		return fmt.Errorf("session/load failed: %w", err)
-	}
-	var res LoadSessionResponse
-	if err := json.Unmarshal(raw, &res); err != nil {
-		return fmt.Errorf("session/load returned nonsense: %w", err)
+	if _, err := callAgent[LoadSessionResponse](c, "session/load", LoadSessionRequest{SessionId: id, Cwd: c.cwd}); err != nil {
+		return err
 	}
 	c.adopt(id)
 	return nil
@@ -366,13 +369,9 @@ func (c *cliClient) loadSession(id string) error {
 
 // UpdatedAt is ISO 8601, so string order is time order. Re-sorted rather than trusting the agent.
 func (c *cliClient) storedSessions() ([]SessionInfo, error) {
-	raw, err := c.conn.request("session/list", ListSessionsRequest{Cwd: c.cwd})
+	list, err := callAgent[ListSessionsResponse](c, "session/list", ListSessionsRequest{Cwd: c.cwd})
 	if err != nil {
-		return nil, fmt.Errorf("session/list failed: %w", err)
-	}
-	var list ListSessionsResponse
-	if err := json.Unmarshal(raw, &list); err != nil {
-		return nil, fmt.Errorf("session/list returned nonsense: %w", err)
+		return nil, err
 	}
 	slices.SortFunc(list.Sessions, func(x, y SessionInfo) int { return strings.Compare(y.UpdatedAt, x.UpdatedAt) })
 	return list.Sessions, nil
@@ -460,6 +459,7 @@ func (c *cliClient) repl() int {
 		}
 		c.waitMu.Lock()
 		waiting := c.waiting
+		c.waiting = nil // one line each: the next may belong to the next question or to the chat
 		c.waitMu.Unlock()
 		if waiting != nil {
 			waiting <- ln // the open question's answer
@@ -849,7 +849,7 @@ func (c *cliClient) turn(text string, images []ContentBlock) bool {
 	c.ui.Begin()
 	stop := c.startTicker()
 
-	raw, err := c.conn.request("session/prompt", PromptRequest{
+	res, err := callAgent[PromptResponse](c, "session/prompt", PromptRequest{
 		SessionId: c.sessionID(),
 		Content:   promptBlocks(text, images),
 	})
@@ -860,11 +860,6 @@ func (c *cliClient) turn(text string, images []ContentBlock) bool {
 
 	if err != nil {
 		c.ui.Note(ansiRed, "  turn failed: "+err.Error())
-		return false
-	}
-	var res PromptResponse
-	if err := json.Unmarshal(raw, &res); err != nil {
-		c.ui.Note(ansiRed, "  turn returned nonsense: "+err.Error())
 		return false
 	}
 	switch res.StopReason {
@@ -979,23 +974,12 @@ func (c *cliClient) sessionUpdate(params json.RawMessage) {
 }
 
 func blockText(b ContentBlock) string {
-	switch b.Type {
-	case "text":
-		return b.Text
-	case "image":
+	if b.Type == "image" {
 		return "[image " + b.MimeType + "]"
-	case "resource_link":
-		return "[" + b.URI + "]"
-	case "resource":
-		if b.Resource != nil && b.Resource.Text != "" {
-			return b.Resource.Text
-		}
 	}
 	return b.Text
 }
 
-// Only the choice and text fields codehalter sends are supported; any other form is declined
-// so the agent gets an answer instead of a hang.
 // elicitOption is a pick-one or tick-several entry of an elicitation schema.
 type elicitOption struct {
 	Const string `json:"const"`
@@ -1008,10 +992,14 @@ type elicitProperty struct {
 	OneOf []elicitOption `json:"oneOf"`
 	Items struct {
 		AnyOf []elicitOption `json:"anyOf"`
-		Enum  []string       `json:"enum"`
 	} `json:"items"`
 }
 
+// Only the choice and text fields codehalter sends are supported; any other form is declined
+// so the agent gets an answer instead of a hang.
+//
+// No context: a blocked stdin read cannot be abandoned without handing the half-typed line to
+// the next reader, so a cancelled question stays until Enter (the agent has stopped waiting).
 func (c *cliClient) elicit(params json.RawMessage) (any, error) {
 	var p struct {
 		Message         string `json:"message"`
@@ -1025,8 +1013,6 @@ func (c *cliClient) elicit(params json.RawMessage) (any, error) {
 	return c.elicitFields(p.Message, p.RequestedSchema.Properties)
 }
 
-// No context: a blocked stdin read cannot be abandoned without handing the half-typed line to
-// the next reader, so a cancelled question stays until Enter (the agent has stopped waiting).
 // elicitFields asks a form's fields one after another, in key order (ask_user names
 // them so that this is question order). A field's own "_text" box is offered with it.
 func (c *cliClient) elicitFields(message string, props map[string]elicitProperty) (any, error) {
@@ -1059,16 +1045,9 @@ func (c *cliClient) elicitFields(message string, props map[string]elicitProperty
 		if single {
 			title = message
 		}
-		var opts []elicitOption
-		switch {
-		case f.Type == "array" && len(f.Items.AnyOf) > 0:
+		opts := f.OneOf
+		if f.Type == "array" {
 			opts = f.Items.AnyOf
-		case f.Type == "array":
-			for _, e := range f.Items.Enum {
-				opts = append(opts, elicitOption{Const: e})
-			}
-		default:
-			opts = f.OneOf
 		}
 		labels := make([]string, len(opts))
 		for i, o := range opts {
@@ -1112,7 +1091,11 @@ func (c *cliClient) askChoicesOrText(question string, labels []string, allowText
 	defer c.askMu.Unlock()
 
 	c.ui.Suspend()
-	defer c.ui.Resume()
+	defer func() {
+		if c.turnActive.Load() { // else there is no work to show
+			c.ui.Resume()
+		}
+	}()
 
 	c.ui.Note(ansiBold, "\n? "+strings.TrimSpace(question))
 	for i, l := range labels {
@@ -1133,17 +1116,9 @@ func (c *cliClient) askChoicesOrText(question string, labels []string, allowText
 	next := func() (string, error) { return c.in.ReadString('\n') }
 	c.waitMu.Lock()
 	lines, ended := c.inputs, c.inputEnded
-	if lines != nil && !c.inCommand {
-		// The repl's reader owns stdin and the repl hands this question the next line. Parked in a
-		// client command it hands on nothing, so there the question takes the lines itself.
-		lines = make(chan cliLine, 1)
-		c.waiting = lines
-		defer func() {
-			c.waitMu.Lock()
-			c.waiting = nil
-			c.waitMu.Unlock()
-		}()
-	}
+	// The repl's reader owns stdin and the repl hands this question the next line. Parked in a
+	// client command it hands on nothing, so there the question takes the lines itself.
+	handed := lines != nil && !c.inCommand
 	c.waitMu.Unlock()
 	if lines != nil {
 		next = func() (string, error) {
@@ -1167,6 +1142,12 @@ func (c *cliClient) askChoicesOrText(question string, labels []string, allowText
 		return []int{0}, ""
 	}
 	for attempt := 0; attempt < 3; attempt++ {
+		if handed {
+			lines = make(chan cliLine, 1)
+			c.waitMu.Lock()
+			c.waiting = lines
+			c.waitMu.Unlock()
+		}
 		c.ui.Ask(hint)
 		line, err := next()
 		ans := strings.TrimSpace(line)

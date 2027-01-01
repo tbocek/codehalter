@@ -68,26 +68,23 @@ var screenshotTool = Tool{
 // `selector` need none; else tell the user, who can fix the config, rather than burn a
 // browser launch.
 func screenshotExecuteFallback(ctx context.Context, a *agent, sid string, rawArgs string) (string, bool) {
-	if !a.imagesSupported.Load() {
-		args := parseArgs(rawArgs)
-		if selector := strings.TrimSpace(args.str("selector")); selector != "" {
-			rel, abs, bin, bad := screenshotTarget(a, sid, args)
-			if bad != "" {
-				return bad, true
-			}
-			if bin != "" {
-				_, note, err := renderPage(ctx, bin, abs, selector,
-					clampDimension(args, "width", screenshotDefaultWidth, screenshotMaxWidth), clampDimension(args, "height", screenshotDefaultHeight, screenshotMaxHeight))
-				if err != nil {
-					return "screenshot: " + err.Error(), true
-				}
-				return "[" + rel + " rendered; this LLM takes no images, so only the numbers.]" + note, false
-			}
+	args := parseArgs(rawArgs)
+	if selector := strings.TrimSpace(args.str("selector")); selector != "" {
+		rel, abs, bin, bad := screenshotTarget(a, sid, args)
+		if bad != "" {
+			return bad, true
 		}
-		a.say(ctx, sid, "❕ The model asked for a screenshot, but this LLM reports no image support, so it can't be shown one. If your model does accept images, set `image_support = true` on its [[llm]] entry in settings.toml.\n")
-		return "screenshot: this LLM doesn't accept image inputs, so the rendering can't be delivered (the user has been told). Verify it as a NUMBER instead: pass `selector` and it returns the position and size of every match.", true
+		if bin != "" {
+			_, note, err := renderPage(ctx, bin, abs, selector,
+				clampDimension(args, "width", screenshotDefaultWidth, screenshotMaxWidth), clampDimension(args, "height", screenshotDefaultHeight, screenshotMaxHeight))
+			if err != nil {
+				return "screenshot: " + err.Error(), true
+			}
+			return "[" + rel + " rendered; this LLM takes no images, so only the numbers.]" + note, false
+		}
 	}
-	return "screenshot: internal: dispatch missed the intercept. Try once more; if it persists, verify the rendering as a number instead.", true
+	a.say(ctx, sid, "❕ The model asked for a screenshot, but this LLM reports no image support, so it can't be shown one. If your model does accept images, set `image_support = true` on its [[llm]] entry in settings.toml.\n")
+	return "screenshot: this LLM doesn't accept image inputs, so the rendering can't be delivered (the user has been told). Verify it as a NUMBER instead: pass `selector` and it returns the position and size of every match.", true
 }
 
 // dispatchScreenshot's text is both ToolUse.Output and parts[0], so a replay

@@ -154,10 +154,7 @@ func TestSystemPromptCarriesPhaseGuidance(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	sp, err := a.systemPrompt(s.ID)
-	if err != nil {
-		t.Fatalf("systemPrompt: %v", err)
-	}
+	sp := a.systemPrompt(s)
 	for _, want := range []string{"PLAN_SENTINEL", "EXEC_SENTINEL"} {
 		if !strings.Contains(sp, want) {
 			t.Errorf("system prompt missing %q: phase guidance not carried in the prefix", want)
@@ -204,10 +201,7 @@ func TestSystemPromptIncludesAgentsFile(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(s.Cwd, "AGENTS.md"), []byte("Always use tabs."), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	sp, err := a.systemPrompt(s.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	sp := a.systemPrompt(s)
 	if !strings.Contains(sp, "## Project instructions (AGENTS.md)") || !strings.Contains(sp, "Always use tabs.") {
 		t.Errorf("system prompt should fold in AGENTS.md:\n%s", sp)
 	}
@@ -218,7 +212,7 @@ func TestSystemPromptIncludesAgentsFile(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(s.Cwd, "AGENTS.md"), []byte(long), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if sp, _ = a.systemPrompt(s.ID); !strings.Contains(sp, "KB now, over its 12 KB budget") {
+	if sp = a.systemPrompt(s); !strings.Contains(sp, "KB now, over its 12 KB budget") {
 		t.Error("an oversized brief was not flagged")
 	}
 }

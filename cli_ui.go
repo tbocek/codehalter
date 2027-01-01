@@ -6,10 +6,12 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -812,4 +814,23 @@ func (u *cliUI) diffLines(path string, oldText *string, newText string) []string
 	emit(rm, "-", ansiRed)
 	emit(add, "+", ansiGreen)
 	return out
+}
+
+// watchResize re-reads the size when the terminal changes it. A /spec loop is one turn
+// that runs for hours: read only per turn, a narrowed or shortened window was drawn at the
+// old size all along, and a live region taller than the screen left rows behind.
+func (u *cliUI) watchResize() {
+	if !u.tty {
+		return
+	}
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGWINCH)
+	go func() {
+		for range ch {
+			u.refreshSize()
+			u.mu.Lock()
+			u.drawLive()
+			u.mu.Unlock()
+		}
+	}()
 }

@@ -107,18 +107,18 @@ func (a *agent) runSpecTurn(ctx context.Context, sid string, sess *Session, args
 // a cancel first and the text after, and the user hears it once.
 func (s *Session) requestSpecStop() (already bool) { return s.rt.specStop.Swap(true) }
 
-func (s *Session) setSpecHandoff(cmd string) {
+func (s *Session) setSpecRedo(ids []string) {
 	s.rt.mu.Lock()
-	s.rt.specHandoff = cmd
+	s.rt.specRedo = ids
 	s.rt.mu.Unlock()
 }
 
-func (s *Session) takeSpecHandoff() string {
+func (s *Session) takeSpecRedo() []string {
 	s.rt.mu.Lock()
-	cmd := s.rt.specHandoff
-	s.rt.specHandoff = ""
-	s.rt.mu.Unlock()
-	return cmd
+	defer s.rt.mu.Unlock()
+	ids := s.rt.specRedo
+	s.rt.specRedo = nil
+	return ids
 }
 
 func (s *Session) takeSpecStop() bool { return s.rt.specStop.Swap(false) }
@@ -204,14 +204,14 @@ type specRoundResult struct {
 	Debt     string
 }
 
-// specDecide counts the attempt in cfg.Attempts, so a cancelled and resumed /spec gives no fresh budget.
-// prev is what the item's last attempt failed; fails is what this one failed.
-// A second failure of another kind earns one more attempt: the item moved.
 // testNoiseRe is what differs between two runs of the same failure: counts, timings,
 // pids, and the hash cargo puts in a test binary's name. A digit inside a name stays
 // (sec05_cut_1 and sec05_cut_2 are different tests).
 var testNoiseRe = regexp.MustCompile(`[0-9a-f]{12,}|\b\d+(?:\.\d+)?`)
 
+// specDecide counts the attempt in cfg.Attempts, so a cancelled and resumed /spec gives no fresh budget.
+// prev is what the item's last attempt failed; fails is what this one failed.
+// A second failure of another kind earns one more attempt: the item moved.
 func specDecide(cfg *specConfig, item string, r specRoundResult, prev string) (done, block bool, reason, fails string) {
 	if r.Question != "" {
 		return false, true, "the planner asked a question instead of guessing", ""
@@ -503,7 +503,6 @@ func (r *specRun) testCmd() string {
 func (a *agent) runSpec(ctx context.Context, sid string, sess *Session, args string, pendingFixes []fixProblem) (PromptResponse, error) {
 	end := PromptResponse{StopReason: "end_turn"}
 	runStart := time.Now() // the jobs started from here on are the run's: an abort stops them
-	// Taken first so an early return below cannot leave it for a later turn.
 	cfg, cmd, ok := a.specResolve(ctx, sid, sess, args)
 	if !ok {
 		return end, nil
@@ -522,7 +521,7 @@ func (a *agent) runSpec(ctx context.Context, sid string, sess *Session, args str
 		return a.specVerify(ctx, r)
 	}
 	if cmd == "redo" {
-		// The audit's submit_plan `redo` goes through orchestrate, which leaves "redo <ids>" as a handoff.
+		// The audit's submit_plan `redo` goes through orchestrate, which keeps the ids for here.
 		if !r.preflight(ctx) {
 			return end, nil
 		}
@@ -533,16 +532,13 @@ func (a *agent) runSpec(ctx context.Context, sid string, sess *Session, args str
 		if isCancelled(turnErr) {
 			return PromptResponse{StopReason: "cancelled"}, nil
 		}
-		handoff := sess.takeSpecHandoff()
-		if !strings.HasPrefix(handoff, "redo ") {
+		redo := sess.takeSpecRedo()
+		if len(redo) == 0 {
 			r.say(ctx, "Nothing was reopened: the audit found every finished item delivering.\n")
 			return end, nil
 		}
-		cmd = handoff
-	}
-	if strings.HasPrefix(cmd, "redo ") {
 		// The ids come from the model: one misremembered id must not discard the rest.
-		ids, unknown := specRedoTargets(cfg, r.idx, strings.Fields(strings.TrimPrefix(cmd, "redo ")))
+		ids, unknown := specRedoTargets(r.idx, redo)
 		if len(unknown) > 0 {
 			r.say(ctx, fmt.Sprintf("⚠ not in `%s/`, skipped: %s\n", cfg.SpecDir, strings.Join(unknown, ", ")))
 		}
@@ -812,12 +808,7 @@ func (r *specRun) preflight(ctx context.Context) bool {
 		return true
 	}
 	r.say(ctx, "**/spec pre-flight**\n\n- "+strings.Join(problems, "\n- ")+"\n\n")
-	ok, tcId, err := r.a.askYesNoWithCard(ctx, r.sid, "Start the spec loop anyway?", "think", "Start anyway", "Stop")
-	if err != nil {
-		r.a.FailToolCall(ctx, r.sid, tcId, err.Error())
-		return false
-	}
-	r.a.CompleteToolCall(ctx, r.sid, tcId, []ToolCallContent{TextContent(map[bool]string{true: "Starting", false: "Stopped"}[ok])})
+	ok := r.a.confirm(ctx, r.sid, false, "Start the spec loop anyway?", "Start anyway", "Stop", "Starting", "Stopped")
 	if ok && len(markers) > 0 {
 		cfg.AcceptOpenMarkers = true
 		r.save(ctx)
@@ -1005,12 +996,13 @@ func (r *specRun) roundRanGreen(uses []ToolUse, cmd string, since time.Time) boo
 			evs = append(evs, event{at: j.ended, green: green(echo, j.code == 0, out), since: j.started})
 		}
 	}
+	jobRuns := len(r.sess.rt.jobRuns)
 	r.sess.rt.mu.Unlock()
 	slices.SortStableFunc(evs, func(x, y event) int { return x.at.Compare(y.at) })
 	// Why a round's own run did not count, said once per round: one green run was run again
 	// though everything checked out by hand.
 	if len(evs) == 0 {
-		slog.Info("spec: test run not reused: no matching run this round", "cmd", cmd, "jobRuns", len(r.sess.rt.jobRuns))
+		slog.Info("spec: test run not reused: no matching run this round", "cmd", cmd, "jobRuns", jobRuns)
 		return false
 	}
 	if last := evs[len(evs)-1]; !last.green {
@@ -1362,6 +1354,9 @@ func (r *specRun) finishRound(ctx context.Context, w specWork, turnErr error, ma
 	sha := ""
 	if res.TurnErr == "" {
 		sha = r.a.specCommit(ctx, r.sid, r.sess.Cwd, cfg, r.idx, item, w.Mode)
+		if sha == "" && ctx.Err() != nil {
+			return false, false, ctx.Err()
+		}
 		res.Committed = sha != ""
 	}
 	// A round that reformats the whole project buries its own change: one ran `cargo fmt`, and its
@@ -1647,7 +1642,7 @@ func (r *specRun) inspect(ctx context.Context, w specWork, uses []ToolUse, start
 		len(res.Unreachable)+len(res.StandIns)+len(res.Lint)+len(res.Oversize)+len(res.PicturesDiffer)+len(res.PicturesBroken) == 0 {
 		res.Unproven = r.unprovenHunks(ctx, item, res.CoveredBy, ch)
 	}
-	return nil
+	return ctx.Err() // a check cut short found nothing, which is no verdict
 }
 
 func (a *agent) specRoundPrompt(sid string, cfg *specConfig, idx *specIndex, w specWork, testCmd, lintCmd string) (prompt, head string) {
@@ -2127,8 +2122,16 @@ func (a *agent) specCommit(ctx context.Context, sid, cwd string, cfg *specConfig
 		a.say(ctx, sid, "⚠ /spec: git add failed: "+firstLine(out)+"\n")
 		return ""
 	}
-	if _, err := git("diff", "--cached", "--quiet"); err == nil {
-		return "" // nothing staged
+	// Named again for the commit: the user may have staged other files. Only those with a change,
+	// since git refuses a path it knows no file in.
+	var changed []string
+	for _, p := range paths {
+		if _, err := git("diff", "--cached", "--quiet", "--", p); err != nil {
+			changed = append(changed, p)
+		}
+	}
+	if len(changed) == 0 {
+		return ""
 	}
 	msg := "spec: " + item
 	switch {
@@ -2144,7 +2147,7 @@ func (a *agent) specCommit(ctx context.Context, sid, cwd string, cfg *specConfig
 	if mode == specModeChange {
 		msg = strings.Replace(msg, "spec: ", "spec: update ", 1)
 	}
-	if out, err := git("commit", "-q", "-m", msg); err != nil {
+	if out, err := git(append([]string{"commit", "-q", "-m", msg, "--"}, changed...)...); err != nil {
 		a.say(ctx, sid, "⚠ /spec: git commit failed, the work stays uncommitted: "+firstLine(out)+"\n")
 		return ""
 	}
@@ -2193,15 +2196,6 @@ func (a *agent) suggestSpecTarget(ctx context.Context, sid, entry string) (outDi
 			target = ""
 		}
 	}
-	if outDir == "" || target == "" {
-		gOut, gTarget := specGuessTarget(entry)
-		if outDir == "" {
-			outDir = gOut
-		}
-		if target == "" {
-			target = gTarget
-		}
-	}
 	return outDir, target
 }
 
@@ -2241,11 +2235,8 @@ func (a *agent) specSetupDialog(ctx context.Context, sid string, sess *Session) 
 	var described []string
 	for _, d := range outOpts {
 		desc := "new"
-		if lang, deps := manifestStack(filepath.Join(sess.Cwd, d)); lang != "" {
+		if lang := manifestLang(filepath.Join(sess.Cwd, d)); lang != "" {
 			desc = "existing " + lang
-			if len(deps) > 0 {
-				desc += " project: " + strings.Join(deps, ", ")
-			}
 		}
 		described = append(described, "`"+d+"/` ("+desc+")")
 	}
@@ -2259,15 +2250,15 @@ func (a *agent) specSetupDialog(ctx context.Context, sid string, sess *Session) 
 		a.FailToolCall(ctx, sid, tcId2, err.Error())
 		return "", "", "", false
 	}
-	outDir = filepath.Clean(strings.Trim(strings.TrimSpace(answer2), "`\"/ "))
-	if outDir == "" || outDir == "." {
+	outDir = filepath.Clean(strings.Trim(answer2, "`\" \t\n"))
+	if outDir == "." || outDir == "/" {
 		a.FailToolCall(ctx, sid, tcId2, "no directory given")
 		say("⚠ /spec: nothing to build into. Run `/spec` again when you know where it should go.\n")
 		return "", "", "", false
 	}
 	a.CompleteToolCall(ctx, sid, tcId2, []ToolCallContent{TextContent("Building into " + outDir + "/")})
 
-	targetOpts := specTargetOptions(sess.Cwd, outDir, gTarget, entry)
+	targetOpts := specTargetOptions(sess.Cwd, outDir, gTarget)
 	tcId3 := a.StartToolCall(ctx, sid, "Build it with what?", "think", nil)
 	answer3, err := a.askFormAuto(ctx, sid, tcId3, "Build `"+outDir+"/` with what? Pick one, or type the language and toolkit.", targetOpts, true)
 	if err != nil {

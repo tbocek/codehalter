@@ -14,6 +14,11 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
+func setupFailed(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, format+"\n", args...)
+	os.Exit(1)
+}
+
 // runSetup exits the process with status 1 on any error.
 func runSetup() {
 	fmt.Println("=== codehalter LLM Setup ===")
@@ -25,13 +30,11 @@ func runSetup() {
 		fmt.Print(prompt)
 		line, err := reader.ReadString('\n')
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error reading input: %v\n", err)
-			os.Exit(1)
+			setupFailed("Error reading input: %v", err)
 		}
 		line = strings.TrimSpace(line)
 		if line == "" && required != "" {
-			fmt.Fprintln(os.Stderr, required)
-			os.Exit(1)
+			setupFailed("%s", required)
 		}
 		return line
 	}
@@ -55,8 +58,7 @@ func runSetup() {
 	switch {
 	case !result.Reachable:
 		c := &settings.LLM[0]
-		fmt.Fprintf(os.Stderr, "Connection failed: neither %s nor %s answered with 200. Check the URL and the API key.\n", c.endpoint("/v1/models"), c.endpoint("/props"))
-		os.Exit(1)
+		setupFailed("Connection failed: neither %s nor %s answered with 200. Check the URL and the API key.", c.endpoint("/v1/models"), c.endpoint("/props"))
 	case !result.ModelKnown:
 		fmt.Println("Connection successful, but the server does not list its models, so the model name could not be checked.")
 	case !result.ModelLoaded:
@@ -69,13 +71,11 @@ func runSetup() {
 
 	configPath, err := globalSettingsPath()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Could not determine home directory: %v\n", err)
-		os.Exit(1)
+		setupFailed("Could not determine home directory: %v", err)
 	}
 	configDir := filepath.Dir(configPath)
 	if err := os.MkdirAll(configDir, 0755); err != nil {
-		fmt.Fprintf(os.Stderr, "Could not create config directory: %v\n", err)
-		os.Exit(1)
+		setupFailed("Could not create config directory: %v", err)
 	}
 
 	// 0600 for the backup and the file: both can hold an api_key.
@@ -87,22 +87,16 @@ func runSetup() {
 		}
 	}
 
-	f, err := os.OpenFile(configPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	data, err := toml.Marshal(settings)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Could not create settings.toml: %v\n", err)
-		os.Exit(1)
+		setupFailed("Could not write settings.toml: %v", err)
 	}
-	// OpenFile keeps the mode of a file that already exists.
-	if err := f.Chmod(0o600); err != nil {
+	// WriteFile keeps the mode of a file that already exists.
+	if err := os.Chmod(configPath, 0o600); err != nil && !os.IsNotExist(err) {
 		fmt.Fprintf(os.Stderr, "Warning: could not restrict settings.toml to your user: %v\n", err)
 	}
-	if err := toml.NewEncoder(f).Encode(settings); err != nil {
-		fmt.Fprintf(os.Stderr, "Could not write settings.toml: %v\n", err)
-		os.Exit(1)
-	}
-	if err := f.Close(); err != nil {
-		fmt.Fprintf(os.Stderr, "Could not write settings.toml: %v\n", err)
-		os.Exit(1)
+	if err := os.WriteFile(configPath, data, 0o600); err != nil {
+		setupFailed("Could not write settings.toml: %v", err)
 	}
 
 	fmt.Println()

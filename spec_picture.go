@@ -8,14 +8,29 @@ import (
 	"encoding/json"
 	"fmt"
 	"image"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 )
 
-// specPictureTimeout bounds one look; the main model may think before it answers.
-const specPictureTimeout = 10 * time.Minute
+// specAskTimeout bounds one call that judges; the main model may think before it answers.
+const specAskTimeout = 10 * time.Minute
+
+// askJSON makes one call without tools and reads the JSON object of its reply into v.
+func (r *specRun) askJSON(ctx context.Context, conn *LLMConnection, content, v any) error {
+	ctx, cancel := context.WithTimeout(ctx, specAskTimeout)
+	defer cancel()
+	out, _, _, err := r.a.llmStream(ctx, r.sid, conn, []llmMessage{{Role: "user", Content: content}}, nil, nil, nil)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal([]byte(trimJSON(out)), v); err != nil {
+		return fmt.Errorf("the reply holds no readable JSON object (%v): %q", err, clipBytes(strings.TrimSpace(out), 400))
+	}
+	return nil
+}
 
 // specPictureSpecBytes caps the spec text sent with the two images: a whole chapter fits.
 const specPictureSpecBytes = 64 * 1024
@@ -189,29 +204,16 @@ func (r *specRun) lookAtPicture(ctx context.Context, conn *LLMConnection, pic, r
 	if c, _, err := image.DecodeConfig(bytes.NewReader(renderData)); err == nil {
 		size = fmt.Sprintf(" (%dx%d px)", c.Width, c.Height)
 	}
-	mime := "image/png"
-	switch strings.ToLower(filepath.Ext(pic)) {
-	case ".jpg", ".jpeg":
-		mime = "image/jpeg"
-	case ".webp":
-		mime = "image/webp"
-	}
 	prompt := r.a.renderSpecPrompt(r.sid, "SPEC-PICTURE.md", []string{"{{picture}}", pic, "{{render}}", renderRel, "{{section}}", section})
-	msgs := []llmMessage{{Role: "user", Content: []any{
+	content := []any{
 		map[string]any{"type": "text", "text": prompt},
 		map[string]any{"type": "text", "text": "1. The spec's picture, " + pic + ":"},
-		imageURLPart(mime, downscalePNG(picData, attachMaxSide)),
+		imageURLPart(http.DetectContentType(picData), downscalePNG(picData, attachMaxSide)),
 		map[string]any{"type": "text", "text": "2. The program's render, " + renderRel + size + ":"},
 		imageURLPart("image/png", downscalePNG(renderData, attachMaxSide)),
-	}}}
-	tctx, cancel := context.WithTimeout(ctx, specPictureTimeout)
-	defer cancel()
-	out, _, _, err := r.a.llmStream(tctx, r.sid, conn, msgs, nil, nil, nil)
-	if err != nil {
-		return v, err
 	}
-	if err := json.Unmarshal([]byte(trimJSON(out)), &v); err != nil {
-		return v, fmt.Errorf("the reply holds no readable JSON object (%v): %q", err, clipBytes(strings.TrimSpace(out), 400))
+	if err := r.askJSON(ctx, conn, content, &v); err != nil {
+		return v, err
 	}
 	if !strings.EqualFold(v.Verdict, "MATCH") && !strings.EqualFold(v.Verdict, "MISMATCH") {
 		return v, fmt.Errorf("the verdict is %q, neither MATCH nor MISMATCH", v.Verdict)

@@ -15,15 +15,10 @@ var viewImageTool = Tool{
 		[]string{"id"}, map[string]any{
 			"id": prop("string", "Such as `img_a1b2c3d4e5f60718`."),
 		}),
-	// Only a fallback: real success goes through dispatchViewImage.
-	Execute: viewImageExecuteFallback,
-}
-
-func viewImageExecuteFallback(ctx context.Context, a *agent, sid string, rawArgs string) (string, bool) {
-	if !a.imagesSupported.Load() {
+	// Reached only when the LLM takes no images; else dispatchViewImage answers.
+	Execute: func(context.Context, *agent, string, string) (string, bool) {
 		return "view_image: this LLM doesn't support image inputs; call run_command to inspect the attachment indirectly.", true
-	}
-	return "view_image: internal error: dispatch missed the intercept. Try again.", true
+	},
 }
 
 func dispatchViewImage(sess *Session, rawArgs string) (string, []any, bool) {

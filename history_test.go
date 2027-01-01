@@ -120,7 +120,7 @@ func TestPrefixStableAcrossTurns(t *testing.T) {
 	}
 	a := &agent{sessions: map[string]*Session{s.ID: s}}
 
-	sysPrompt, _ := a.systemPrompt(s.ID)
+	sysPrompt := a.systemPrompt(s)
 	if sysPrompt == "" {
 		t.Fatal("expected non-empty systemPrompt: SKILL seed didn't take effect")
 	}

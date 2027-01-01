@@ -257,12 +257,11 @@ func TestSpecRedoReopens(t *testing.T) {
 		cfg.Items[id] = specLedger{Hash: specItemHash(idx, id)}
 		covered[id] = "tests/all.rs"
 	}
-	byFile := idx.docs[idx.items[idx.order[0]].Doc].rel
-	ids, unknown := specRedoTargets(cfg, idx, []string{"spec/" + byFile, idx.order[len(idx.order)-1]})
+	ids, unknown := specRedoTargets(idx, []string{idx.order[0], idx.order[len(idx.order)-1]})
 	if len(unknown) != 0 || len(ids) < 2 {
 		t.Fatalf("targets = %v unknown = %v", ids, unknown)
 	}
-	if _, unknown := specRedoTargets(cfg, idx, []string{"F9.9", byFile}); len(unknown) != 1 || unknown[0] != "F9.9" {
+	if _, unknown := specRedoTargets(idx, []string{"F9.9", idx.order[0]}); len(unknown) != 1 || unknown[0] != "F9.9" {
 		t.Errorf("unknown = %v, want the typo alone", unknown)
 	}
 	// A paraphrased slug resolves by its number; a number the file lacks does not.
@@ -278,11 +277,11 @@ func TestSpecRedoReopens(t *testing.T) {
 	}
 	stem := section[:strings.Index(section, "#")+1]
 	num := strings.SplitN(section[len(stem):], "-", 2)[0]
-	got, unknown := specRedoTargets(cfg, idx, []string{stem + num + "-something-else"})
+	got, unknown := specRedoTargets(idx, []string{stem + num + "-something-else"})
 	if len(unknown) != 0 || len(got) != 1 || got[0] != section {
 		t.Errorf("paraphrased section = %v %v, want %q", got, unknown, section)
 	}
-	if _, unknown := specRedoTargets(cfg, idx, []string{stem + "99-nothing"}); len(unknown) != 1 {
+	if _, unknown := specRedoTargets(idx, []string{stem + "99-nothing"}); len(unknown) != 1 {
 		t.Errorf("a section number the file lacks resolved: %v", unknown)
 	}
 
@@ -582,13 +581,6 @@ func TestSpecSetupDetection(t *testing.T) {
 	if rel != "README.md" || !strings.Contains(entry, "desktop editor") {
 		t.Errorf("entry page = %q (%d bytes), want README.md", rel, len(entry))
 	}
-	out, target := specGuessTarget(entry)
-	if out != "rust" || !strings.Contains(target, "gtk4-rs") {
-		t.Errorf("guess = %q / %q, want rust and gtk4-rs", out, target)
-	}
-	if out, target := specGuessTarget("# a spec with no stack in it\n"); out != "" || target != "" {
-		t.Errorf("a page naming no stack must guess nothing, got %q / %q", out, target)
-	}
 }
 
 // The section stops at the next heading of its level or above.
@@ -663,14 +655,10 @@ func TestSpecSetupOptions(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if lang, deps := manifestStack(filepath.Join(root, "rust")); lang != "rust" || strings.Join(deps, ",") != "gtk4,libadwaita,serde_json" {
-		t.Errorf("rust manifest = %q %v, want rust and the first three [dependencies]", lang, deps)
-	}
-	if lang, deps := manifestStack(filepath.Join(root, "gui")); lang != "go" || strings.Join(deps, ",") != "gotk4" {
-		t.Errorf("go manifest = %q %v, want go and gotk4 (indirect skipped)", lang, deps)
-	}
-	if lang, _ := manifestStack(filepath.Join(root, "spec")); lang != "" {
-		t.Errorf("a directory with no manifest reports %q", lang)
+	for dir, want := range map[string]string{"rust": "rust", "gui": "go", "spec": ""} {
+		if got := manifestLang(filepath.Join(root, dir)); got != want {
+			t.Errorf("manifestLang(%s) = %q, want %q", dir, got, want)
+		}
 	}
 
 	outs := specOutDirOptions(root, "spec", "rust")
@@ -681,14 +669,12 @@ func TestSpecSetupOptions(t *testing.T) {
 		t.Errorf("a suggested new directory must lead: %v", outs)
 	}
 
-	entry := "The rewrite targets Rust with gtk4-rs and libadwaita."
-	got := specTargetOptions(root, "rust", "rust with gtk4-rs (v4_14) and libadwaita", entry)
-	want := []string{"rust with gtk4-rs (v4_14) and libadwaita", "rust with gtk4, libadwaita, serde_json", "rust with gtk4-rs and libadwaita"}
-	if strings.Join(got, "|") != strings.Join(want, "|") {
+	got := specTargetOptions(root, "rust", "rust with gtk4-rs (v4_14) and libadwaita")
+	if want := []string{"rust with gtk4-rs (v4_14) and libadwaita", "rust"}; !slices.Equal(got, want) {
 		t.Errorf("target options = %v, want %v", got, want)
 	}
-	if got := specTargetOptions(root, "gui", "", entry); got[0] != "go with gotk4" {
-		t.Errorf("with no page suggestion the directory's own stack leads: %v", got)
+	if got := specTargetOptions(root, "gui", ""); !slices.Equal(got, []string{"go"}) {
+		t.Errorf("with no page suggestion the directory's own language is offered: %v", got)
 	}
 }
 

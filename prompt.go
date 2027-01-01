@@ -530,11 +530,7 @@ func (a *agent) Prompt(ctx context.Context, req PromptRequest) (PromptResponse, 
 	// Seeded before prepareChecks, whose LLM calls need a system prompt.
 	isFirstMessage := len(sess.Messages) == 0 && sess.Summary == ""
 	if sess.SystemPrompt == "" {
-		sysPrompt, err := a.systemPrompt(req.SessionId)
-		if err != nil {
-			return PromptResponse{}, err
-		}
-		sess.SystemPrompt = sysPrompt
+		sess.SystemPrompt = a.systemPrompt(sess)
 	}
 
 	// Fix cards are held until after the turn, so an accepted one can't jump
@@ -582,7 +578,7 @@ func (a *agent) Prompt(ctx context.Context, req PromptRequest) (PromptResponse, 
 	sess.addOrigin(originChat)
 	sess.saveOrLog()
 
-	slog.Info("Prompt", "sid", req.SessionId, "sessions", len(a.sessions))
+	slog.Info("Prompt", "sid", req.SessionId)
 
 	if err := a.runTurn(ctx, req.SessionId, true); err != nil {
 		if isCancelled(err) {
@@ -816,7 +812,7 @@ func (a *agent) orchestrate(ctx context.Context, sid string) (toolLoopResult, er
 	}
 	if audit && len(p.Redo) > 0 {
 		a.say(ctx, sid, fmt.Sprintf("The audit found %d item(s) recorded as done that do not deliver: %s\n\n", len(p.Redo), strings.Join(p.Redo, ", ")))
-		sess.setSpecHandoff("redo " + strings.Join(p.Redo, " "))
+		sess.setSpecRedo(p.Redo)
 		return toolLoopResult{Text: "handed over to /spec"}, nil
 	}
 	if len(p.Subtasks) == 0 {
@@ -1148,12 +1144,7 @@ func (a *agent) renderPlan(ctx context.Context, sid, header string, subtasks []s
 	a.say(ctx, sid, b.String())
 }
 
-func (a *agent) systemPrompt(sid string) (string, error) {
-	sess := a.getSession(sid)
-	if sess == nil {
-		return "", fmt.Errorf("no session found")
-	}
-
+func (a *agent) systemPrompt(sess *Session) string {
 	var b strings.Builder
 	if skills := loadSkills(sess.Cwd, skillSet(sess.Cwd)); skills != "" {
 		b.WriteString(skills)
@@ -1180,13 +1171,13 @@ func (a *agent) systemPrompt(sid string) (string, error) {
 	// EXECUTE.md first: every request starts there. With PLAN.md first the model asked
 	// itself in 25 of 27 turns whether it was planning.
 	for _, f := range []string{"EXECUTE.md", "PLAN.md"} {
-		if text := a.loadPromptFile(sid, f); text != "" {
+		if text := a.loadPromptFile(sess.ID, f); text != "" {
 			b.WriteString("\n\n")
 			b.WriteString(strings.ReplaceAll(text, "{{agent_file}}", name))
 		}
 	}
 
-	return b.String(), nil
+	return b.String()
 }
 
 // An existing file wins even when empty: an empty DOCUMENT.md turns the document phase off.

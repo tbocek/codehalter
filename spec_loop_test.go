@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -1281,6 +1282,11 @@ func TestSpecCommit(t *testing.T) {
 	if sha := a.specCommit(t.Context(), sess.ID, cwd, cfg, idx, "F0.1", specModeItem); sha != "" {
 		t.Errorf("nothing changed, got commit %s", sha)
 	}
+	writeTree(t, cwd, map[string]string{"staged.txt": "mine too\n"})
+	git("add", "staged.txt")
+	if sha := a.specCommit(t.Context(), sess.ID, cwd, cfg, idx, "F0.1", specModeItem); sha != "" {
+		t.Errorf("only the user's own file is staged, got commit %s", sha)
+	}
 	for _, c := range []struct {
 		item string
 		mode specMode
@@ -1305,8 +1311,8 @@ func TestSpecCommit(t *testing.T) {
 			t.Errorf("%s committed:\n%s", c.want, got)
 		}
 	}
-	if got := git("status", "--porcelain"); got != "M notes.txt" {
-		t.Errorf("status after the commits = %q, want only the user's notes.txt modified", got)
+	if got := git("status", "--porcelain"); got != "M notes.txt\nA  staged.txt" {
+		t.Errorf("status after the commits = %q, want the user's two files as they were", got)
 	}
 
 	// A scratch project built under the output dir: its sources go in, its build output does not.
@@ -1589,5 +1595,26 @@ func TestFinishRoundReusesACleanPass(t *testing.T) {
 	done, _, err := r.finishRound(t.Context(), specWork{Item: "F0.1", Mode: specModeItem}, nil, sess.toolMark(), time.Now(), clean)
 	if err != nil || !done {
 		t.Fatalf("done %v, err %v: want the clean pass to decide", done, err)
+	}
+}
+
+// Stopped while a round is checked, the item is neither done nor failed.
+func TestFinishRoundRecordsNothingWhenStopped(t *testing.T) {
+	a, sess := newTestAgent(t)
+	writeTree(t, sess.Cwd, map[string]string{"spec/01.md": "# 01\n\n## F0.1 thing\n\nText.\n", "rust/a.txt": "x\n"})
+	gitInit(t, sess.Cwd)
+	idx, err := scanSpec(filepath.Join(sess.Cwd, "spec"), defaultSpecIDPatterns, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &specConfig{SpecDir: "spec", OutDir: "rust", TestCmd: "true", LintCmd: "off", Items: map[string]specLedger{}}
+	r := &specRun{a: a, sid: sess.ID, sess: sess, cfg: cfg, idx: idx, outAbs: filepath.Join(sess.Cwd, "rust"), reasons: map[string]string{}, blocked: map[string]string{}}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, clean := range []*specRoundResult{nil, {Mode: specModeItem, Covered: true, TestsPass: true, CoveredBy: "f0_1_thing"}} {
+		done, block, err := r.finishRound(ctx, specWork{Item: "F0.1", Mode: specModeItem}, nil, sess.toolMark(), time.Now(), clean)
+		if done || block || !errors.Is(err, context.Canceled) || len(cfg.Items) > 0 {
+			t.Errorf("clean %v: done %v, block %v, err %v, items %v", clean != nil, done, block, err, cfg.Items)
+		}
 	}
 }

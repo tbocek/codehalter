@@ -38,7 +38,7 @@ func (a *agent) ensureDevcontainer(ctx context.Context, cwd string, sid string) 
 		".devcontainer/Dockerfile and .devcontainer/devcontainer.json for you to edit, then you can reopen the project in the container.\n\n")
 
 	distros := []string{"Alpine", "Arch", "Debian", "Fedora", "Ubuntu"}
-	choice, tcId, err := a.askCard(ctx, sid, "Write .devcontainer/Dockerfile and devcontainer.json?", "think", choiceOptions(distros))
+	choice, tcId, err := a.askCard(ctx, sid, "Write .devcontainer/Dockerfile and devcontainer.json?", choiceOptions(distros))
 	fail := func(err error) bool {
 		a.FailToolCall(ctx, sid, tcId, err.Error())
 		a.sendUpdateAndAbort(ctx, sid, "codehalter requires a sandbox. "+restart)
@@ -66,14 +66,14 @@ func (a *agent) ensureDevcontainer(ctx context.Context, cwd string, sid string) 
 	gitReadonly := false
 	// Only a .git directory: a .git file (worktree/submodule link) can't back the bind mount.
 	if info, err := os.Stat(filepath.Join(cwd, ".git")); err == nil && info.IsDir() {
-		gitReadonly = a.confirm(ctx, sid, a.askNoYesWithCard, "Make the repo's .git read-only inside the container? By default it is writable, so git commit/push work (codehalter still only commits when you ask).",
+		gitReadonly = a.confirm(ctx, sid, true, "Make the repo's .git read-only inside the container? By default it is writable, so git commit/push work (codehalter still only commits when you ask).",
 			"Yes, read-only", "No, keep writable", "Will mount .git read-only.", ".git stays writable.")
 	}
-	gitconfig := hostHasGitconfig() && a.confirm(ctx, sid, a.askYesNoWithCard, "Mount your ~/.gitconfig (read-only) into the container, so git uses your identity?",
+	gitconfig := hostHasGitconfig() && a.confirm(ctx, sid, false, "Mount your ~/.gitconfig (read-only) into the container, so git uses your identity?",
 		"Yes, mount", "No", "Will mount ~/.gitconfig read-only.", "Not mounting ~/.gitconfig.")
 	// Opt-in, No first: forwarding the agent hands the container every key
 	// loaded on the host, so a scripted run must not pick it.
-	sshAgent := hostSSHAgentAvailable() && a.confirm(ctx, sid, a.askNoYesWithCard, "Forward your host SSH agent into the container? Lets git push / ssh use your host SSH keys.",
+	sshAgent := hostSSHAgentAvailable() && a.confirm(ctx, sid, true, "Forward your host SSH agent into the container? Lets git push / ssh use your host SSH keys.",
 		"Yes, forward SSH agent", "No", "Will forward the host SSH agent.", "Not forwarding the SSH agent.")
 
 	// First, so a failure leaves no half-written .devcontainer behind.
@@ -190,28 +190,15 @@ func ensureSettingsGitignored(cwd string) bool {
 
 func (a *agent) ensureGitignore(ctx context.Context, cwd string, sid string) {
 	gitignorePath := filepath.Join(cwd, ".gitignore")
-	ignoreInfo, ignoreErr := os.Stat(gitignorePath)
-	hasGitignore := ignoreErr == nil && !ignoreInfo.IsDir()
+	data, err := os.ReadFile(gitignorePath)
+	hasGitignore, content := err == nil, string(data)
 	if !gitManaged(cwd) && !hasGitignore {
 		return
 	}
-
-	var content string
-	if hasGitignore {
-		data, err := os.ReadFile(gitignorePath)
-		if err != nil {
-			a.say(ctx, sid, "Failed to read .gitignore: "+err.Error()+"\n")
+	for _, line := range strings.Split(content, "\n") {
+		// The settings-only entry is not the whole-dir decision and must not suppress the prompt.
+		if strings.TrimSpace(line) != gitignoreSettingsEntry && strings.Contains(strings.ToLower(line), "codehalter") {
 			return
-		}
-		content = string(data)
-		for _, line := range strings.Split(content, "\n") {
-			// The settings-only entry is not the whole-dir decision and must not suppress the prompt.
-			if strings.TrimSpace(line) == gitignoreSettingsEntry {
-				continue
-			}
-			if strings.Contains(strings.ToLower(line), "codehalter") {
-				return
-			}
 		}
 	}
 
@@ -221,7 +208,7 @@ func (a *agent) ensureGitignore(ctx context.Context, cwd string, sid string) {
 		title = "No .gitignore found: create one for .codehalter/?"
 		labels = []string{"Add .gitignore, ignore .codehalter", "Add .gitignore, track .codehalter"}
 	}
-	choice, tcId, err := a.askCard(ctx, sid, title, "think", choiceOptions(labels))
+	choice, tcId, err := a.askCard(ctx, sid, title, choiceOptions(labels))
 	if err != nil {
 		a.FailToolCall(ctx, sid, tcId, err.Error())
 		return

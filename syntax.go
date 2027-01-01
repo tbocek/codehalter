@@ -41,7 +41,7 @@ func syntaxProbe(path string) []string {
 	case ".rb":
 		return lookCmd("ruby", "-c")
 	case ".mjs", ".cjs":
-		// node --check takes a file, never stdin: probeParses writes the candidate out.
+		// node --check takes a file, never stdin: runProbe writes the candidate out.
 		// .js is deliberately not probed: node picks the module kind from the nearest
 		// package.json, and a temp copy cannot carry that, so valid ESM in a .js would be
 		// refused as "Cannot use import statement outside a module". .mjs/.cjs are
@@ -76,12 +76,6 @@ var tomlProbe = sync.OnceValue(func() []string {
 	return argv
 })
 
-type syntaxVerdict struct {
-	ok     bool
-	detail string
-	have   bool
-}
-
 // firstErrorLine drops a Python traceback's preamble and quotes the exception line,
 // which is the part that says what is wrong. Other tools are already down to one line.
 func firstErrorLine(tool, detail string) string {
@@ -97,28 +91,21 @@ func firstErrorLine(tool, detail string) string {
 	return detail
 }
 
-// probeParses answers whether content can be read by the language's own parser.
-// have=false means nothing here can tell (no probe for the extension, or its tool is
-// not installed): the write must go through, never blocked for a missing tool.
-func probeParses(path, content string) syntaxVerdict {
-	argv := syntaxProbe(path)
-	if argv == nil {
-		return syntaxVerdict{}
-	}
+// runProbe asks argv, from syntaxProbe, whether content parses.
+func runProbe(argv []string, path, content string) formatResult {
 	if probeNeedsFile(argv) {
 		tmp, err := os.MkdirTemp("", "codehalter-probe-")
 		if err != nil {
-			return syntaxVerdict{have: true}
+			return formatResult{}
 		}
 		defer os.RemoveAll(tmp)
 		file := filepath.Join(tmp, "probe"+strings.ToLower(filepath.Ext(path)))
 		if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
-			return syntaxVerdict{have: true}
+			return formatResult{}
 		}
 		argv, content = append(argv, file), ""
 	}
-	res := runFilter(argv, content, filepath.Dir(path))
-	return syntaxVerdict{ok: res.parsed, detail: res.detail, have: true}
+	return runFilter(argv, content, filepath.Dir(path))
 }
 
 // runFilter runs argv with src on stdin, keeping stdout and stderr's telling line.

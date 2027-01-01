@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -538,5 +539,29 @@ func TestLauncherCreatesSettingsMountSource(t *testing.T) {
 				t.Errorf("settings.toml created = %v, want %v", err == nil, c.created)
 			}
 		})
+	}
+}
+
+// A failed build is tried again at the next start: the stamp is written only after `up` worked.
+func TestLauncherBuildsAgainAfterAFailedStart(t *testing.T) {
+	bin := t.TempDir()
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	ws := writeConfig(t, map[string]string{".devcontainer/devcontainer.json": `{"build":{"dockerfile":"Dockerfile"}}`, ".devcontainer/Dockerfile": "FROM alpine\n"})
+	for i, c := range []struct{ upFails, builds bool }{{true, true}, {false, true}, {false, false}} {
+		calls := filepath.Join(bin, fmt.Sprint("calls", i))
+		exit := "0"
+		if c.upFails {
+			exit = "1"
+		}
+		script := "#!/bin/sh\necho \"$@\" >> " + calls + "\ncase \" $* \" in *' up '*) exit " + exit + ";; esac\n"
+		if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		code, _ := launchInDevcontainer(ws, nil, false)
+		log, _ := os.ReadFile(calls)
+		if (code != 0) != c.upFails || strings.Contains(string(log), "--build") != c.builds {
+			t.Errorf("start %d: exit %d, want a build %v, calls:\n%s", i+1, code, c.builds, log)
+		}
 	}
 }

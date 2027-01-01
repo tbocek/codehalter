@@ -64,10 +64,8 @@ func (a *agent) foldHistory(ctx context.Context, sess *Session, keepFrom int) bo
 	sess.resetCacheLineage()
 	sess.forgetViews()
 	// Only compaction may change the prefix, so refresh the system prompt here.
-	if sysPrompt, err := a.systemPrompt(sess.ID); err == nil {
-		sess.SystemPrompt = sysPrompt
-		sess.promptSkills = skillSet(sess.Cwd)
-	}
+	sess.SystemPrompt = a.systemPrompt(sess)
+	sess.promptSkills = skillSet(sess.Cwd)
 	if err := sess.Save(); err != nil {
 		a.say(ctx, sess.ID, fmt.Sprintf("⚠ Compacted in-memory but persisting failed: %s. Archive %s is on disk; the live session file will diverge until the next Save.\n\n", err.Error(), archiveID))
 	} else {
@@ -202,10 +200,10 @@ func (a *agent) noteTurns(ctx context.Context, sess *Session, conn *LLMConnectio
 			instr += ", from the user message that begins \"" + clipUTF8(strings.TrimSpace(msgs[from].Content), 200) + "\" on; what comes before it is recorded already"
 		}
 		instr += ". Where it holds several requests of the user, write one such note for each, in order. Call `respond` with the notes as its message; nothing ends."
-		note, err := a.askForNotes(ctx, sess, conn, a.contextBefore(sess, cut, true), a.tools.defs(), instr)
+		note, err := a.askForNotes(ctx, sess, conn, a.contextBefore(sess, cut, true), instr)
 		if isContextFull(err) && slices.ContainsFunc(msgs, hasPicture) {
 			// A server also refuses a request for its number of pictures; the text alone fits then.
-			note, err = a.askForNotes(ctx, sess, conn, a.contextBefore(sess, cut, false), a.tools.defs(), instr)
+			note, err = a.askForNotes(ctx, sess, conn, a.contextBefore(sess, cut, false), instr)
 		}
 		if err != nil {
 			a.logSession(sess.ID, "SUMMARISE", "%v: pasting the transcript instead", err)
@@ -247,15 +245,14 @@ func promptSize(msgs []Message, i int) int {
 
 // askForNotes sends the conversation the server has cached plus one instruction. The notes come
 // as the message of a respond call: asked for plain text in the middle of a step, the model went
-// on with its next tool call in 8 of 13 cases. tools are the foreground's, or the prefix diverges.
-func (a *agent) askForNotes(ctx context.Context, sess *Session, conn *LLMConnection, messages []llmMessage, tools []map[string]any, instruction string) (string, error) {
+// on with its next tool call in 8 of 13 cases. The tools are sent as well, or the prefix diverges.
+func (a *agent) askForNotes(ctx context.Context, sess *Session, conn *LLMConnection, messages []llmMessage, instruction string) (string, error) {
 	// tool_choice is a grammar, not part of the prompt; "none" makes Halogen render the prompt
 	// without the tools and read all of it again. No cap on the tokens: the reasoning used up a
 	// smaller one before the notes were written.
 	ask := conn.withBody("tool_choice", nil) // a copy; the key is removed below
 	delete(ask.Params, "tool_choice")
-	ask.cacheLineage = false
-	notes, calls, _, err := a.llmStream(ctx, sess.ID, ask, append(slices.Clone(messages), llmMessage{Role: "user", Content: instruction}), tools, nil, nil)
+	notes, calls, _, err := a.llmStream(ctx, sess.ID, ask, append(slices.Clone(messages), llmMessage{Role: "user", Content: instruction}), a.tools.defs(), nil, nil)
 	if err != nil {
 		return "", err
 	}
@@ -286,7 +283,7 @@ func (a *agent) summariseSlice(ctx context.Context, sess *Session, conn *LLMConn
 			if len(m.ToolUses) > 0 {
 				turnBuf.WriteString("\n<tool_calls>\n")
 				for _, tu := range m.ToolUses {
-					fmt.Fprintf(&turnBuf, "- %s(%s) → %s\n", tu.Name, tu.Input, truncateForLLM(tu.Name, tu.Input, tu.Output))
+					fmt.Fprintf(&turnBuf, "- %s(%s) → %s\n", tu.Name, tu.Input, truncateForLLM(tu.Name, tu.Output))
 				}
 				turnBuf.WriteString("</tool_calls>")
 			}

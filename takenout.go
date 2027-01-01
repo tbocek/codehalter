@@ -2,20 +2,17 @@ package main
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"os"
 	"path/filepath"
-	"slices"
 	"time"
 )
 
-// takenOutFile notes the files a check has taken a change out of (the /spec
+// takenOutFile notes the file a check has taken a change out of (the /spec
 // mutants), so that a codehalter killed meanwhile does not leave the project without the change:
 // the next prompt puts it back.
 const takenOutFile = "taken-out.json"
@@ -27,12 +24,11 @@ type takenOut struct {
 	Files   []takenOutPath `json:"files"`
 }
 
-// Nil content is a file that is not there.
 type takenOutPath struct {
 	Path    string      `json:"path"`
 	With    []byte      `json:"with"`
 	Without []byte      `json:"without"`
-	Mode    os.FileMode `json:"mode,omitempty"`
+	Mode    os.FileMode `json:"mode"`
 }
 
 var processStarted = time.Now().Round(0)
@@ -57,23 +53,13 @@ func readTakenOut(cwd string) *takenOut {
 	return &t
 }
 
-// takeOut writes the files as they are in without, for a check of at most limit. The returned
-// function puts them back as they are in with.
-func takeOut(cwd string, limit time.Duration, with, without map[string]*fileState) (putBack func() error, err error) {
+// takeOut writes the file f.Path as it is in f.Without, for a check of at most limit. The
+// returned function puts it back as it is in f.With.
+func takeOut(cwd string, limit time.Duration, f takenOutPath) (putBack func() error, err error) {
 	if t := readTakenOut(cwd); t != nil {
 		return nil, errors.New("another check has a change taken out")
 	}
-	bytesOf := func(st *fileState) []byte {
-		if !st.exists {
-			return nil
-		}
-		return append([]byte{}, st.data...)
-	}
-	t := takenOut{PID: os.Getpid(), Started: processStarted, Until: time.Now().Add(limit + time.Minute)}
-	for _, path := range slices.Sorted(maps.Keys(with)) {
-		t.Files = append(t.Files, takenOutPath{Path: path, With: bytesOf(with[path]), Without: bytesOf(without[path]), Mode: with[path].mode})
-	}
-	data, err := json.Marshal(t)
+	data, err := json.Marshal(takenOut{PID: os.Getpid(), Started: processStarted, Until: time.Now().Add(limit + time.Minute), Files: []takenOutPath{f}})
 	if err != nil {
 		return nil, err
 	}
@@ -85,22 +71,13 @@ func takeOut(cwd string, limit time.Duration, with, without map[string]*fileStat
 		return nil, err
 	}
 	putBack = func() error {
-		var errs []error
-		for path, st := range with {
-			errs = append(errs, putState(path, st))
-		}
-		if err := errors.Join(errs...); err != nil {
+		if err := os.WriteFile(f.Path, f.With, f.Mode); err != nil {
 			return err // the note stays: the next prompt tries again
 		}
-		if err := os.Remove(note); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		return nil
+		return os.Remove(note)
 	}
-	for path, st := range without {
-		if err := putState(path, st); err != nil {
-			return nil, errors.Join(err, putBack())
-		}
+	if err := os.WriteFile(f.Path, f.Without, f.Mode); err != nil {
+		return nil, errors.Join(err, putBack())
 	}
 	return putBack, nil
 }
@@ -113,20 +90,18 @@ func (a *agent) restoreTakenOut(ctx context.Context, sid, cwd string) {
 		return
 	}
 	for _, f := range t.Files {
-		now := readState(f.Path)
-		is := func(b []byte) bool { return now != nil && now.exists == (b != nil) && bytes.Equal(now.data, b) }
+		now, err := os.ReadFile(f.Path)
 		switch {
-		case is(f.With):
-		case is(f.Without):
-			if err := putState(f.Path, &fileState{data: f.With, exists: f.With != nil, mode: f.Mode}); err != nil {
+		case err == nil && bytes.Equal(now, f.With):
+		case err == nil && bytes.Equal(now, f.Without):
+			if err := os.WriteFile(f.Path, f.With, f.Mode); err != nil {
 				a.say(ctx, sid, fmt.Sprintf("⚠ could not put back `%s`, which a stopped check had changed: %v\n", f.Path, err))
 				return
 			}
 			a.say(ctx, sid, fmt.Sprintf("🧪 put back `%s`: codehalter was stopped while a check had a change taken out of it\n", f.Path))
-		case f.With == nil: // the change had deleted it, and it was edited since: it stays
 		default:
 			kept := filepath.Join(cwd, sessionDir, "taken-out-"+filepath.Base(f.Path))
-			if err := os.WriteFile(kept, f.With, cmp.Or(f.Mode, 0o644)); err != nil {
+			if err := os.WriteFile(kept, f.With, f.Mode); err != nil {
 				a.say(ctx, sid, fmt.Sprintf("⚠ could not keep the earlier version of `%s`: %v\n", f.Path, err))
 				return
 			}

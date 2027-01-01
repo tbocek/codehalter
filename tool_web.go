@@ -29,6 +29,7 @@ type Browser struct {
 	mu      sync.Mutex
 	nextID  atomic.Int64
 	pending map[int64]chan json.RawMessage
+	gone    chan struct{} // closed when the connection ends
 }
 
 type bidiRequest struct {
@@ -46,7 +47,13 @@ type bidiResponse struct {
 }
 
 func StartBrowser(ctx context.Context, initialURL string) (*Browser, error) {
-	port := 9222 + int(browserPortCounter.Add(1))
+	// A free port: another codehalter in this container has a Firefox of its own.
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	l.Close()
 	firefoxPath, err := findFirefox()
 	if err != nil {
 		return nil, err
@@ -83,6 +90,7 @@ func StartBrowser(ctx context.Context, initialURL string) (*Browser, error) {
 		profileDir: profileDir,
 		port:       port,
 		pending:    make(map[int64]chan json.RawMessage),
+		gone:       make(chan struct{}),
 	}
 
 	if err := b.waitReady(ctx); err != nil {
@@ -170,6 +178,8 @@ func (b *Browser) Send(ctx context.Context, method string, params any) (json.Raw
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	case <-b.gone:
+		return nil, errors.New("firefox closed the connection")
 	case raw := <-ch:
 		var resp bidiResponse
 		if err := json.Unmarshal(raw, &resp); err != nil {
@@ -214,6 +224,7 @@ func (b *Browser) Close() {
 }
 
 func (b *Browser) readLoop() {
+	defer close(b.gone)
 	for {
 		_, data, err := b.conn.Read(context.Background())
 		if err != nil {
@@ -285,8 +296,6 @@ func findFirefox() (string, error) {
 }
 
 const maxWebSearchResults = 10
-
-var browserPortCounter atomic.Int32
 
 var webTools = []Tool{
 	{Def: define("web_search",
@@ -385,66 +394,46 @@ func webReadExecute(ctx context.Context, a *agent, sid string, rawArgs string) (
 	// Any supplied `limit` means a slice, even one clamped: presence is the signal.
 	rangeRequest := offset > 0 || args.has("limit")
 
+	sess := a.getSession(sid)
+	if sess == nil {
+		return "error: no session", true
+	}
 	// A cached body skips a second Firefox launch; a repeat without a range gets
 	// the same bytes the first call returned.
-	if sess := a.getSession(sid); sess != nil {
-		if body, ok := sess.recallWebBody(targetURL); ok {
-			tcId := a.StartToolCall(ctx, sid, "Web Read (cached): "+targetURL, "search", nil)
-			if rangeRequest {
-				slice := sliceWebBody(body, offset, limit)
-				a.CompleteToolCallTitled(ctx, sid, tcId,
-					fmt.Sprintf("Web Read (cached): %s [%d:%d of %d]", targetURL, offset, offset+len(slice), len(body)),
-					[]ToolCallContent{TextContent(fmt.Sprintf("returned %d chars from cache (offset %d, body %d)", len(slice), offset, len(body)))})
-				a.logSession(sid, "WEB", "range from cache: url=%s offset=%d limit=%d returned=%d body=%d", targetURL, offset, limit, len(slice), len(body))
-				return slice, false
-			}
-			out := firstPage(body)
-			a.CompleteToolCallTitled(ctx, sid, tcId,
-				"Web Read (cached): "+targetURL,
-				[]ToolCallContent{TextContent(fmt.Sprintf("returned cached result (%d chars, no re-fetch)", len(out)))})
-			a.logSession(sid, "WEB", "result from cache: url=%s returned=%d", targetURL, len(out))
-			return out, false
+	text, cached := sess.recallWebBody(targetURL)
+	icon, msg := "✅", "from cache"
+	tcId := a.StartToolCall(ctx, sid, "Web Read: "+targetURL, "search", nil)
+	if !cached {
+		a.logSession(sid, "WEB", "open URL: %s", targetURL)
+		browser, err := StartBrowser(ctx, targetURL)
+		if err != nil {
+			a.FailToolCall(ctx, sid, tcId, err.Error())
+			return "error starting browser: " + err.Error(), false
+		}
+		defer browser.Close()
+		if text, err = browser.EvalJS(ctx, "document.body.innerText"); err != nil {
+			a.logSession(sid, "WEB", "page text error: %s", err.Error())
+			a.FailToolCall(ctx, sid, tcId, "page text error: "+err.Error())
+			return "error getting page text: " + err.Error(), false
+		}
+		a.logSession(sid, "WEB", "page text (%d chars):\n%s", len(text), text)
+		// The card is completed, not failed, even on ❌: the model may retry, and Zed
+		// would bury a failed card collapsed in red. What was blocked is not kept, for that retry.
+		if msg = pageIssue(text); msg != "" {
+			icon = "❌"
+		} else {
+			// The full text, so range reads can reach past the cap.
+			msg = "Page loaded"
+			sess.rememberWebBody(targetURL, text)
 		}
 	}
-
-	a.logSession(sid, "WEB", "open URL: %s", targetURL)
-
-	tcId := a.StartToolCall(ctx, sid, "Web Read: "+targetURL, "search", nil)
-
-	browser, err := StartBrowser(ctx, targetURL)
-	if err != nil {
-		a.FailToolCall(ctx, sid, tcId, err.Error())
-		return "error starting browser: " + err.Error(), false
-	}
-	defer browser.Close()
-
-	text, err := browser.EvalJS(ctx, "document.body.innerText")
-	if err != nil {
-		a.logSession(sid, "WEB", "page text error: %s", err.Error())
-		a.FailToolCall(ctx, sid, tcId, "page text error: "+err.Error())
-		return "error getting page text: " + err.Error(), false
-	}
-
-	// Cache the full text BEFORE truncation, so range reads can reach past the cap.
-	if sess := a.getSession(sid); sess != nil {
-		sess.rememberWebBody(targetURL, text)
-	}
-
-	// The card is completed, not failed, even on ❌: the model may retry, and Zed
-	// would bury a failed card collapsed in red.
-	icon, msg := "✅", "Page loaded"
-	if issue := pageIssue(text); issue != "" {
-		icon, msg = "❌", issue
-	}
-	a.CompleteToolCallTitled(ctx, sid, tcId, "Web Read: "+targetURL+" "+icon,
-		[]ToolCallContent{TextContent(icon + " " + msg)})
-
-	a.logSession(sid, "WEB", "page text (%d chars):\n%s", len(text), text)
-
+	out := firstPage(text)
 	if rangeRequest {
-		return sliceWebBody(text, offset, limit), false
+		out = sliceWebBody(text, offset, limit)
+		msg += fmt.Sprintf(", %d of %d characters from %d", len(out), len(text), offset)
 	}
-	return firstPage(text), false
+	a.CompleteToolCallTitled(ctx, sid, tcId, "Web Read: "+targetURL+" "+icon, []ToolCallContent{TextContent(icon + " " + msg)})
+	return out, false
 }
 
 func firstPage(body string) string {

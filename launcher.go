@@ -601,6 +601,20 @@ func containerTool() string {
 	return ""
 }
 
+// launchFailed says why on stderr and is launchInDevcontainer's result: exit status 1, handled.
+func launchFailed(format string, args ...any) (int, bool) {
+	fmt.Fprintf(os.Stderr, format, args...)
+	return 1, true
+}
+
+// noticeStyle is empty where stdout takes no colors.
+func noticeStyle() (bold, dim, reset string) {
+	if !stdoutStyled() {
+		return "", "", ""
+	}
+	return ansiBold, ansiDim, ansiReset
+}
+
 // launchInDevcontainer returns handled=false when the caller should run in-process (no
 // devcontainer.json, or no container runtime).
 func launchInDevcontainer(workspace string, inner []string, rebuild bool) (int, bool) {
@@ -617,8 +631,7 @@ func launchInDevcontainer(workspace string, inner []string, rebuild bool) (int, 
 	}
 	if path, err := globalSettingsPath(); err == nil && cfg.bindsSource(path) {
 		if err := ensureGlobalSettings(); err != nil {
-			fmt.Fprintf(os.Stderr, "creating the mount source: %v\n", err)
-			return 1, true
+			return launchFailed("creating the mount source: %v\n", err)
 		}
 	}
 	rt := containerTool()
@@ -637,28 +650,22 @@ func launchInDevcontainer(workspace string, inner []string, rebuild bool) (int, 
 			// It is the editor's, so it is never rebuilt or stopped here.
 			id, running := f[0], f[1] == "running"
 			if rebuild {
-				fmt.Fprintf(os.Stderr, "Your editor's container %s runs this project, and --rebuild would build a second one "+
+				return launchFailed("Your editor's container %s runs this project, and --rebuild would build a second one "+
 					"beside it. Rebuild it from the editor, or remove it (%s rm -f %s) and run --rebuild again.\n", id, rt, id)
-				return 1, true
 			}
-			bold, dim, reset := ansiBold, ansiDim, ansiReset
-			if !stdoutStyled() {
-				bold, dim, reset = "", "", ""
-			}
+			bold, dim, reset := noticeStyle()
 			fmt.Printf("%scodehalter cli%s\n%s  using the container your editor started for this project: %s%s\n", bold, reset, dim, id, reset)
 			if !running {
 				start := exec.Command(rt, "start", id)
 				start.Stdout, start.Stderr = nil, os.Stderr
 				if err := start.Run(); err != nil {
-					fmt.Fprintf(os.Stderr, "%s start %s failed: %v\n", rt, id, err)
-					return 1, true
+					return launchFailed("%s start %s failed: %v\n", rt, id, err)
 				}
 			}
 			if err := resolveContainerEnv(cfg.RemoteEnv, func() ([]byte, error) {
 				return exec.Command(rt, "exec", id, "env").Output()
 			}); err != nil {
-				fmt.Fprintf(os.Stderr, "reading the container's environment, which remoteEnv is written in terms of: %v\n", err)
-				return 1, true
+				return launchFailed("reading the container's environment, which remoteEnv is written in terms of: %v\n", err)
 			}
 			args := []string{"exec", "-i"}
 			if stdinIsTTY() {
@@ -673,25 +680,25 @@ func launchInDevcontainer(workspace string, inner []string, rebuild bool) (int, 
 
 	project := composeProject(workspace)
 	files := cfg.ComposeFiles
+	stampPath, stamp := "", ""
 	if files == nil {
 		body, err := cfg.composeFile()
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "%s: %v\n", cfg.path, err)
-			return 1, true
+			return launchFailed("%s: %v\n", cfg.path, err)
 		}
 		dir := filepath.Join(cacheDir(), "launcher", project)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			fmt.Fprintf(os.Stderr, "creating %s: %v\n", dir, err)
-			return 1, true
+			return launchFailed("creating %s: %v\n", dir, err)
 		}
 		path := filepath.Join(dir, "compose.yaml")
 		if err := os.WriteFile(path, body, 0o644); err != nil {
-			fmt.Fprintf(os.Stderr, "writing %s: %v\n", path, err)
-			return 1, true
+			return launchFailed("writing %s: %v\n", path, err)
 		}
 		files = []string{path}
 		// Compose never rebuilds an existing image, so fingerprint the Dockerfile to catch edits.
-		rebuild = rebuild || stampChanged(filepath.Join(dir, "stamp"), body, cfg)
+		stampPath, stamp = filepath.Join(dir, "stamp"), imageStamp(body, cfg)
+		built, err := os.ReadFile(stampPath)
+		rebuild = rebuild || err != nil || stamp == "" || string(built) != stamp
 	}
 
 	notice(rt, project, cfg, rebuild)
@@ -716,8 +723,13 @@ func launchInDevcontainer(workspace string, inner []string, rebuild bool) (int, 
 		}
 	}
 	if err := compose(up...).Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "\n%s compose up failed: %v\n", rt, err)
-		return 1, true
+		return launchFailed("\n%s compose up failed: %v\n", rt, err)
+	}
+	// Only now: after a failed build the old image would pass for the new one.
+	if stampPath != "" {
+		if err := os.WriteFile(stampPath, []byte(stamp), 0o644); err != nil {
+			slog.Debug("launcher: cannot write stamp", "err", err)
+		}
 	}
 
 	if err := resolveContainerEnv(cfg.RemoteEnv, func() ([]byte, error) {
@@ -725,8 +737,7 @@ func launchInDevcontainer(workspace string, inner []string, rebuild bool) (int, 
 		cmd.Stdin, cmd.Stdout = nil, nil
 		return cmd.Output()
 	}); err != nil {
-		fmt.Fprintf(os.Stderr, "reading the container's environment, which remoteEnv is written in terms of: %v\n", err)
-		return 1, true
+		return launchFailed("reading the container's environment, which remoteEnv is written in terms of: %v\n", err)
 	}
 
 	args := []string{"exec"}
@@ -814,10 +825,7 @@ func resolveContainerEnv(remoteEnv map[string]string, read func() ([]byte, error
 }
 
 func notice(rt, project string, cfg *devcontainerConfig, building bool) {
-	bold, dim, reset := ansiBold, ansiDim, ansiReset
-	if !stdoutStyled() {
-		bold, dim, reset = "", "", ""
-	}
+	bold, dim, reset := noticeStyle()
 	from := cfg.Image
 	if from == "" {
 		from = filepath.Base(cfg.abs(cfg.Build.Dockerfile))
@@ -846,24 +854,19 @@ func notice(rt, project string, cfg *devcontainerConfig, building bool) {
 	}
 }
 
-// stampChanged records the current build inputs even when they match.
-func stampChanged(path string, compose []byte, cfg *devcontainerConfig) bool {
+// imageStamp is the fingerprint of what the image is built from, "" when that cannot be read.
+func imageStamp(compose []byte, cfg *devcontainerConfig) string {
 	h := sha256.New()
 	h.Write(compose)
 	if df := cfg.Build.Dockerfile; df != "" {
 		body, err := os.ReadFile(cfg.abs(df))
 		if err != nil {
 			slog.Debug("launcher: cannot fingerprint dockerfile", "err", err)
-			return true
+			return ""
 		}
 		h.Write(body)
 	}
-	want := hex.EncodeToString(h.Sum(nil))
-	got, err := os.ReadFile(path)
-	if err := os.WriteFile(path, []byte(want), 0o644); err != nil {
-		slog.Debug("launcher: cannot write stamp", "err", err)
-	}
-	return err != nil || string(got) != want
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func cacheDir() string {

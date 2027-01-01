@@ -2,12 +2,20 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
+
+	"github.com/coder/websocket"
 )
 
 // A range read never yields invalid UTF-8, wherever the cuts land.
@@ -100,5 +108,53 @@ func TestFirefoxLeavesTheHomeAlone(t *testing.T) {
 	b.Close()
 	if left, err := os.ReadDir(home); err != nil || len(left) > 0 {
 		t.Errorf("left in the home: %v (%v)", left, err)
+	}
+}
+
+// A call that waits for Firefox's answer ends when the connection does.
+func TestBrowserSendEndsWithTheConnection(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if c, err := websocket.Accept(w, r, nil); err == nil {
+			_, _, _ = c.Read(r.Context())
+			_ = c.CloseNow()
+		}
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &Browser{conn: conn, pending: map[int64]chan json.RawMessage{}, gone: make(chan struct{})}
+	go b.readLoop()
+	if _, err := b.Send(ctx, "session.status", nil); err == nil || ctx.Err() != nil {
+		t.Errorf("Send = %v (context %v), want an error at once", err, ctx.Err())
+	}
+}
+
+// A blocked page is fetched again at the next call, a good one comes from the cache.
+func TestWebReadKeepsNoBlockedPage(t *testing.T) {
+	if _, err := findFirefox(); err != nil {
+		t.Skipf("no firefox: %v", err)
+	}
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/p" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		if hits.Add(1) > 1 {
+			fmt.Fprint(w, "<p>"+strings.Repeat("real text ", 50)+"</p>")
+		}
+	}))
+	defer srv.Close()
+	a, s := newTestAgent(t)
+	for i, want := range []int32{1, 2, 2} {
+		out, _ := webReadExecute(t.Context(), a, s.ID, `{"url":"`+srv.URL+`/p"}`)
+		if hits.Load() != want || strings.Contains(out, "real text") != (i > 0) {
+			t.Fatalf("read %d: %d fetches, want %d; got %q", i+1, hits.Load(), want, out)
+		}
 	}
 }

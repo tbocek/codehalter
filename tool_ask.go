@@ -5,17 +5,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
 
-// askCard carries the card's title and kind in the request itself, so a client
+// askCard carries the card's title in the request itself, so a client
 // that dropped the tool_call update (session-registration race) still shows it.
-func (a *agent) askCard(ctx context.Context, sid, title, kind string, options []permissionOption) (choice, tcId string, err error) {
-	tcId = a.StartToolCall(ctx, sid, title, kind, nil)
+func (a *agent) askCard(ctx context.Context, sid, title string, options []permissionOption) (choice, tcId string, err error) {
+	tcId = a.StartToolCall(ctx, sid, title, "think", nil)
 	choice, err = a.doPermissionRequest(ctx, permissionRequest{
 		SessionId: sid,
-		ToolCall:  permissionToolCall{ToolCallId: tcId, Title: title, Kind: kind, Status: "in_progress"},
+		ToolCall:  permissionToolCall{ToolCallId: tcId, Title: title, Kind: "think", Status: "in_progress"},
 		Message:   title,
 		Options:   options,
 	})
@@ -25,29 +26,21 @@ func (a *agent) askCard(ctx context.Context, sid, title, kind string, options []
 	return choice, tcId, nil
 }
 
-func (a *agent) askYesNoWithCard(ctx context.Context, sid, title, kind, yesLabel, noLabel string) (bool, string, error) {
-	choice, tcId, err := a.askCard(ctx, sid, title, kind, []permissionOption{
-		{OptionId: "yes", Name: yesLabel, Kind: "allow_once"},
-		{OptionId: "no", Name: noLabel, Kind: "reject_once"},
-	})
+// askYesNo lists No first with noFirst, for opt-in prompts (the host SSH agent, a read-only .git):
+// a scripted run whose input ran out takes the first option.
+func (a *agent) askYesNo(ctx context.Context, sid, title, yes, no string, noFirst bool) (bool, string, error) {
+	options := []permissionOption{{OptionId: "yes", Name: yes, Kind: "allow_once"}, {OptionId: "no", Name: no, Kind: "reject_once"}}
+	if noFirst {
+		slices.Reverse(options)
+	}
+	choice, tcId, err := a.askCard(ctx, sid, title, options)
 	return choice == "yes", tcId, err
 }
 
-// askNoYesWithCard is askYesNoWithCard with No listed first, for opt-in prompts
-// (the host SSH agent, a read-only .git): a scripted run whose input ran out
-// takes the first option, so these default to No.
-func (a *agent) askNoYesWithCard(ctx context.Context, sid, title, kind, yesLabel, noLabel string) (bool, string, error) {
-	choice, tcId, err := a.askCard(ctx, sid, title, kind, []permissionOption{
-		{OptionId: "no", Name: noLabel, Kind: "reject_once"},
-		{OptionId: "yes", Name: yesLabel, Kind: "allow_once"},
-	})
-	return choice == "yes", tcId, err
-}
-
-// confirm asks with one of the two cards above and closes it with the line for the answer.
-// A card that failed counts as no.
-func (a *agent) confirm(ctx context.Context, sid string, ask func(ctx context.Context, sid, title, kind, yes, no string) (bool, string, error), title, yes, no, onYes, onNo string) bool {
-	ok, tcId, err := ask(ctx, sid, title, "think", yes, no)
+// confirm is askYesNo that closes the card with the line for the answer. A card that failed
+// counts as no.
+func (a *agent) confirm(ctx context.Context, sid string, noFirst bool, title, yes, no, onYes, onNo string) bool {
+	ok, tcId, err := a.askYesNo(ctx, sid, title, yes, no, noFirst)
 	if err != nil {
 		a.FailToolCall(ctx, sid, tcId, err.Error())
 		return false

@@ -563,8 +563,6 @@ func TestBlockText(t *testing.T) {
 	}{
 		{ContentBlock{Type: "text", Text: "hello"}, "hello"},
 		{ContentBlock{Type: "image", MimeType: "image/png"}, "[image image/png]"},
-		{ContentBlock{Type: "resource_link", URI: "file:///a.go"}, "[file:///a.go]"},
-		{ContentBlock{Type: "resource", Resource: &EmbeddedResource{Text: "inline"}}, "inline"},
 	}
 	for _, c := range cases {
 		if got := blockText(c.in); got != c.want {
@@ -587,11 +585,11 @@ func TestAdoptSwitchesSession(t *testing.T) {
 
 // replFor runs the repl on piped input the test writes; it returns the writer and a
 // channel closed when the repl returns.
-func replFor(t *testing.T) (*cliClient, *peer, io.Writer, chan struct{}) {
+func replFor(t *testing.T, interactive bool) (*cliClient, *peer, io.Writer, chan struct{}) {
 	t.Helper()
 	pr, pw := io.Pipe()
 	c, p, _ := newCLIHarness(t, "")
-	c.in = bufio.NewReader(pr)
+	c.in, c.interactive = bufio.NewReader(pr), interactive
 	c.setSessionID("s1")
 	done := make(chan struct{})
 	go func() {
@@ -632,7 +630,7 @@ func within(t *testing.T, p *peer) map[string]any {
 // A /spec loop is one turn that runs for hours: a line typed while it runs reaches the
 // agent at once, as a second prompt it folds into the turn, not after the turn ends.
 func TestTypingDuringATurnSteersIt(t *testing.T) {
-	_, p, in, done := replFor(t)
+	_, p, in, done := replFor(t, false)
 	fmt.Fprintln(in, "/spec")
 	turn := p.recv()
 	if turn["method"] != "session/prompt" {
@@ -657,22 +655,26 @@ func TestTypingDuringATurnSteersIt(t *testing.T) {
 // With the repl's reader owning stdin, the line typed while a question is open answers it
 // and starts no turn.
 func TestALineAnswersTheOpenQuestion(t *testing.T) {
-	c, p, in, done := replFor(t)
+	c, p, in, done := replFor(t, true)
 	p.send(map[string]any{"jsonrpc": "2.0", "id": 7, "method": "elicitation/create", "params": map[string]any{
 		"message": "Start the spec loop anyway?", "requestedSchema": map[string]any{"properties": map[string]any{elicitChoiceKey: map[string]any{"type": "string",
 			"oneOf": []map[string]any{{"const": "go", "title": "Start anyway"}, {"const": "no", "title": "Stop"}}}}}}})
-	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		c.waitMu.Lock()
-		up := c.waiting != nil
-		c.waitMu.Unlock()
-		if up {
-			break // the question is up before the answer is typed
+	var last chan cliLine
+	for _, line := range []string{"9", "2"} { // 9 is no option, so it is asked again
+		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			c.waitMu.Lock()
+			open := c.waiting
+			c.waitMu.Unlock()
+			if open != nil && open != last {
+				last = open
+				break // the question is up before the answer is typed
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("the question never opened")
+			}
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("the question never opened")
-		}
+		fmt.Fprintln(in, line)
 	}
-	fmt.Fprintln(in, "2")
 	resp := within(t, p)
 	if out, _ := json.Marshal(resp["result"]); resp["id"] != float64(7) || !strings.Contains(string(out), `"no"`) {
 		t.Fatalf("answer = %v %s", resp["id"], out)
@@ -977,7 +979,7 @@ func TestIsTerminalLeavesOutTheNullDevice(t *testing.T) {
 // its questions take their first option instead of waiting for a line that cannot come, and
 // only then does the CLI leave.
 func TestScriptedReplFinishesTheTurnAfterInputEnds(t *testing.T) {
-	c, p, in, done := replFor(t)
+	c, p, in, done := replFor(t, false)
 	fmt.Fprintln(in, "build it")
 	prompt := within(t, p)
 	if prompt["method"] != "session/prompt" {
@@ -1021,7 +1023,7 @@ func TestScriptedReplFinishesTheTurnAfterInputEnds(t *testing.T) {
 // The /resume picker runs inside the repl's own loop, which is what hands lines to a
 // question: it waited for a line nobody would pass on.
 func TestResumePickerInsideTheRepl(t *testing.T) {
-	c, p, in, done := replFor(t)
+	c, p, in, done := replFor(t, false)
 	fmt.Fprintln(in, "/resume")
 	req := within(t, p)
 	if req["method"] != "session/list" {

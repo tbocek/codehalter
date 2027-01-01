@@ -131,12 +131,15 @@ func (r *specRun) mutationCmd() string {
 // answers whether the tests passed without the change.
 func (r *specRun) tryMutant(ctx context.Context, h specHunk, n, of int, cmd string) (bool, error) {
 	path := filepath.Join(r.outAbs, h.file)
-	orig := readState(path)
-	if orig == nil || !orig.exists {
-		return false, fmt.Errorf("cannot read %s", path)
+	info, err := os.Stat(path)
+	if err != nil {
+		return false, err
 	}
-	undone := &fileState{data: []byte(h.undo(string(orig.data))), exists: true, mode: orig.mode}
-	putBack, err := takeOut(r.sess.Cwd, specTestTimeout, map[string]*fileState{path: orig}, map[string]*fileState{path: undone})
+	orig, err := os.ReadFile(path)
+	if err != nil {
+		return false, err
+	}
+	putBack, err := takeOut(r.sess.Cwd, specTestTimeout, takenOutPath{Path: path, With: orig, Without: []byte(h.undo(string(orig))), Mode: info.Mode().Perm()})
 	if err != nil {
 		return false, err
 	}

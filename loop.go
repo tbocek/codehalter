@@ -149,34 +149,6 @@ func planProblem(res toolLoopResult, p *planResult, parseErr error, audit, verif
 	return "", ""
 }
 
-// unwrapPlan: a plan put inside one wrapper key, as an object or as JSON text
-// (`{"plan": {...}}`, `{"plan": "[{...}]"}`), is the plan itself. Qwen3.8 did
-// this six rounds in a row, copying its own call from the history, and each
-// round read as an empty plan.
-func unwrapPlan(raw string) string {
-	var outer map[string]json.RawMessage
-	if json.Unmarshal([]byte(raw), &outer) != nil || len(outer) != 1 {
-		return raw
-	}
-	for _, inner := range outer {
-		var text string
-		if json.Unmarshal(inner, &text) == nil {
-			// Text that is cut off counts too: a stringified plan lost its closing brackets
-			// and its work, with the prose beside it passing for an answer.
-			inner = json.RawMessage(repairJSON(strings.TrimSpace(text)))
-		}
-		var list []json.RawMessage
-		if json.Unmarshal(inner, &list) == nil && len(list) == 1 {
-			inner = list[0]
-		}
-		var plan map[string]json.RawMessage
-		if json.Unmarshal(inner, &plan) == nil && (plan["subtasks"] != nil || plan["clear"] != nil || plan["answer"] != nil || plan["question"] != nil) {
-			return string(inner)
-		}
-	}
-	return raw
-}
-
 // jsonKindName says in schema words what a Go type decodes from.
 func jsonKindName(t reflect.Type) string {
 	switch t.Kind() {
@@ -203,7 +175,7 @@ func planFrom(res toolLoopResult) (*planResult, error) {
 		return &planResult{Clear: true, answer: strings.TrimSpace(res.Text)}, nil
 	}
 	var p planResult
-	if err := json.Unmarshal([]byte(unwrapPlan(trimJSON(res.Text))), &p); err != nil {
+	if err := json.Unmarshal([]byte(trimJSON(res.Text)), &p); err != nil {
 		return nil, err
 	}
 	// A question without work is what makes a plan unclear; the old `clear` argument a model
@@ -275,7 +247,6 @@ func (a *agent) runPlanPhase(ctx context.Context, sid string, replanContext stri
 		}
 	}
 
-	answerChecked := false
 	for asked := 0; ; asked++ {
 		sess.AddUser(marker)
 		sess.saveOrLog()
@@ -292,18 +263,6 @@ func (a *agent) runPlanPhase(ctx context.Context, sid string, replanContext stri
 				"sid", sid, "calledSubmitPlan", planRes.Terminal != "", "err", parseErr, "snippet", truncate(planRes.Text, 200))
 			if plan, err = retry(fmt.Sprintf("\n⚠ Planning went wrong! %s. Asking the planner to try again.\n", wrong), corrective); err != nil {
 				return nil, err
-			}
-		}
-
-		// An answer alone ends the turn with nothing done, and the planner has called that a plan.
-		if !answerChecked && !strings.HasPrefix(replanContext, completionCheckMark) && len(plan.Subtasks) == 0 && plan.answer != "" && strings.TrimSpace(plan.Question) == "" && !audit && !verify && sess.specFence() == "" {
-			answerChecked = true
-			kept := plan.answer
-			if plan, err = retry("", answerCheckText); err != nil {
-				return nil, err
-			}
-			if len(plan.Subtasks) == 0 && strings.TrimSpace(plan.Question) == "" && (plan.answer == "" || strings.EqualFold(strings.Trim(strings.TrimSpace(plan.answer), "\"."), "same")) {
-				plan.answer = kept
 			}
 		}
 
@@ -673,10 +632,8 @@ type repetitionTracker struct {
 	// A change to the project makes a command's answer new again (a re-check), but
 	// not a read's: re-reading a file the edit did not touch still says nothing new.
 	reads, runs repeatMemory
-	// cwd and sig: the project and its fingerprint after the last observed call;
-	// exact: git gave it, so it sees every change by content.
+	// cwd and sig: the project and its fingerprint after the last observed call.
 	cwd, sig string
-	exact    bool
 	// byState: runs memory per project state left this step. A step that flips a file
 	// back and forth (sed -i to try a variant, sed -i to undo it) changes the project on
 	// every call, yet it is back where it was, and the same call answers the same.
@@ -720,7 +677,7 @@ func newRepetitionTracker(cwd string) *repetitionTracker {
 	rt := &repetitionTracker{reads: newRepeatMemory(), runs: newRepeatMemory(), cwd: cwd,
 		byState: map[string]repeatMemory{}}
 	if cwd != "" {
-		rt.sig, rt.exact = projectSig(cwd)
+		rt.sig, _ = projectSig(cwd)
 	}
 	return rt
 }
@@ -795,7 +752,7 @@ func (rt *repetitionTracker) changedBy(tc toolCall, tu ToolUse) bool {
 	if changed {
 		rt.byState[rt.sig] = rt.runs
 	}
-	rt.sig, rt.exact = sig, exact
+	rt.sig = sig
 	return changed
 }
 
@@ -1375,48 +1332,8 @@ func (a *agent) runToolLoopSeeded(ctx context.Context, sid string, conn *LLMConn
 	}
 }
 
-// fileState is a file's content at one moment; exists is false for a file that is not there.
-type fileState struct {
-	data   []byte
-	exists bool
-	mode   os.FileMode // 0 when not known
-}
-
-// Files above this are not taken out for a check.
-const takeOutMaxBytes = 4 << 20
-
-// readState is nil for a file too large to keep or unreadable.
-func readState(path string) *fileState {
-	info, err := os.Stat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return &fileState{}
-	}
-	if err != nil || info.IsDir() || info.Size() > takeOutMaxBytes {
-		return nil
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil
-	}
-	return &fileState{data: data, exists: true, mode: info.Mode().Perm()}
-}
-
 // testRunRe: a command line that runs tests, in the common runners.
 var testRunRe = regexp.MustCompile(`(?i)\b(?:test|tests|pytest|jest|vitest|rspec|ctest|phpunit|mocha|unittest)\b`)
-
-// putState writes st back, or removes the file when st says it was not there.
-func putState(path string, st *fileState) error {
-	if !st.exists {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(path, st.data, cmp.Or(st.mode, 0o644))
-}
 
 func planTokenNudgeText(spent int) string {
 	return fmt.Sprintf("You have reasoned for %d tokens in this planning phase without a plan. Stop. Name in one line what is blocking you, then decide:\n"+
@@ -1425,10 +1342,3 @@ func planTokenNudgeText(spent int) string {
 		"- Otherwise: drop the approach you were on, and submit a plan that takes a different one.\n"+
 		"Call `submit_plan` in your next reply.", spent)
 }
-
-// answerCheckText goes back once when a plan has only an answer: the planner has written
-// "planned a subtask that runs it" into `answer` and sent no subtasks.
-const answerCheckText = "Your `submit_plan` has an `answer` and no `subtasks`, so nothing will run and the turn ends now. Read the user's request once more:\n" +
-	"- A question: call `submit_plan` with `answer` set to \"same\" to keep the answer you wrote.\n" +
-	"- A task its own conditions rule out: call `submit_plan` with `answer` set to \"same\".\n" +
-	"- Anything to do, run, start or change: call `submit_plan` with the `subtasks` that do it."

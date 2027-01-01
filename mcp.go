@@ -37,17 +37,10 @@ type MCPServerConfig struct {
 	Headers map[string]string `toml:"headers,omitempty"`
 }
 
+// mcpRequest without an id is a notification.
 type mcpRequest struct {
 	JSONRPC string `json:"jsonrpc"`
-	ID      int64  `json:"id"`
-	Method  string `json:"method"`
-	Params  any    `json:"params,omitempty"`
-	// headers are the modern-era HTTP header mirrors; unexported so they stay out of the JSON body.
-	headers map[string]string
-}
-
-type mcpNotification struct {
-	JSONRPC string `json:"jsonrpc"`
+	ID      int64  `json:"id,omitempty"`
 	Method  string `json:"method"`
 	Params  any    `json:"params,omitempty"`
 }
@@ -78,21 +71,19 @@ var legacyEraVersions = []string{"2024-11-05", "2025-03-26", "2025-06-18", "2025
 var mcpProbeTimeout = 5 * time.Second
 
 type mcpTransport interface {
-	send(ctx context.Context, req mcpRequest) (mcpResponse, error)
-	notify(ctx context.Context, n mcpNotification) error
+	// send's headers are the HTTP mirrors of the request; stdio has no use for them.
+	send(ctx context.Context, method string, params any, headers map[string]string) (json.RawMessage, error)
+	notify(ctx context.Context, method string, params any) error
 	close()
 }
 
-// One per [[server]]; send is safe for concurrent use (the transport demultiplexes by id).
+// One per [[server]]; send is safe for concurrent use (the transport numbers the calls).
 type MCPClient struct {
 	name      string
 	cfg       MCPServerConfig
 	transport mcpTransport
-	nextID    atomic.Int64
 	// modern is set once by the era probe, before the client is published.
 	modern bool
-	// initialized gates MCP-Protocol-Version, which legacy servers expect only after initialize.
-	initialized bool
 	// tools is written once before the client is published, so readers never race it.
 	tools []mcpTool
 }
@@ -111,7 +102,7 @@ func StartMCPClient(ctx context.Context, cfg MCPServerConfig, cwd string) (*MCPC
 			name:    cfg.Name,
 			url:     cfg.URL,
 			headers: cfg.Headers,
-			client:  &http.Client{Timeout: mcpStartTimeout},
+			client:  &http.Client{}, // no timeout: a tool call may take long, and the start has its own
 		}
 	case cfg.Command != "":
 		st, err := newStdioTransport(cfg, cwd)
@@ -169,17 +160,9 @@ func (c *MCPClient) detectEra(ctx context.Context) error {
 		"clientInfo":      map[string]any{"name": "codehalter", "version": version},
 	}, nil)
 	if err == nil {
-		err = c.transport.notify(ctx, mcpNotification{
-			JSONRPC: "2.0",
-			Method:  "notifications/initialized",
-			Params:  map[string]any{},
-		})
+		err = c.transport.notify(ctx, "notifications/initialized", map[string]any{})
 	}
-	if err != nil {
-		return err
-	}
-	c.initialized = true
-	return nil
+	return err
 }
 
 func supportsLegacyEra(data json.RawMessage) bool {
@@ -195,7 +178,6 @@ func supportsLegacyEra(data json.RawMessage) bool {
 }
 
 func (c *MCPClient) send(ctx context.Context, method string, params map[string]any, extraHeaders map[string]string) (json.RawMessage, error) {
-	req := mcpRequest{JSONRPC: "2.0", ID: c.nextID.Add(1), Method: method}
 	headers := map[string]string{}
 	if c.modern {
 		// No session, so version and identity ride in _meta on every modern request.
@@ -216,21 +198,13 @@ func (c *MCPClient) send(ctx context.Context, method string, params map[string]a
 			}
 		}
 		maps.Copy(headers, extraHeaders)
-	} else if c.initialized {
+	} else if method != "initialize" { // legacy servers expect it only after that
 		headers["MCP-Protocol-Version"] = mcpLegacyVersion
 	}
-	if params != nil {
-		req.Params = params
+	if params == nil {
+		return c.transport.send(ctx, method, nil, headers)
 	}
-	req.headers = headers
-	resp, err := c.transport.send(ctx, req)
-	if err != nil {
-		return nil, err
-	}
-	if resp.Error != nil {
-		return nil, resp.Error
-	}
-	return resp.Result, nil
+	return c.transport.send(ctx, method, params, headers)
 }
 
 func (c *MCPClient) Close() {
@@ -319,26 +293,26 @@ func newStdioTransport(cfg MCPServerConfig, cwd string) (*stdioTransport, error)
 	return t, nil
 }
 
-func (t *stdioTransport) send(ctx context.Context, req mcpRequest) (mcpResponse, error) {
-	raw, err := t.peer.sendRequest(ctx, req.Method, req.Params)
+func (t *stdioTransport) send(ctx context.Context, method string, params any, _ map[string]string) (json.RawMessage, error) {
+	raw, err := t.peer.sendRequest(ctx, method, params)
 	if errors.Is(err, errRPCClosed) {
 		// stderr is complete only once the process is gone, which one that merely closed its
 		// stdout is not.
 		select {
 		case <-t.done:
 		case <-ctx.Done():
-			return mcpResponse{}, ctx.Err()
+			return nil, ctx.Err()
 		}
 		err = errors.New("server exited before responding")
 		if se := t.stderr.String(); se != "" {
 			err = fmt.Errorf("server exited: %s", truncate(se, 400))
 		}
 	}
-	return mcpResponse{Result: raw}, err
+	return raw, err
 }
 
-func (t *stdioTransport) notify(_ context.Context, n mcpNotification) error {
-	return t.peer.notify(n.Method, n.Params)
+func (t *stdioTransport) notify(_ context.Context, method string, params any) error {
+	return t.peer.notify(method, params)
 }
 
 func (t *stdioTransport) close() {
@@ -358,28 +332,29 @@ type httpTransport struct {
 	url       string
 	headers   map[string]string
 	client    *http.Client
+	nextID    atomic.Int64
 	sessionMu sync.Mutex
 	sessionId string
 }
 
-func (t *httpTransport) send(ctx context.Context, req mcpRequest) (mcpResponse, error) {
+func (t *httpTransport) send(ctx context.Context, method string, params any, headers map[string]string) (json.RawMessage, error) {
+	resp, err := t.do(ctx, mcpRequest{JSONRPC: "2.0", ID: t.nextID.Add(1), Method: method, Params: params}, headers)
+	if err == nil && resp.Error != nil {
+		err = resp.Error
+	}
+	return resp.Result, err
+}
+
+func (t *httpTransport) notify(ctx context.Context, method string, params any) error {
+	_, err := t.do(ctx, mcpRequest{JSONRPC: "2.0", Method: method, Params: params}, map[string]string{"MCP-Protocol-Version": mcpLegacyVersion})
+	return err
+}
+
+func (t *httpTransport) do(ctx context.Context, req mcpRequest, headers map[string]string) (mcpResponse, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
 		return mcpResponse{}, err
 	}
-	return t.do(ctx, body, req.headers)
-}
-
-func (t *httpTransport) notify(ctx context.Context, n mcpNotification) error {
-	body, err := json.Marshal(n)
-	if err != nil {
-		return err
-	}
-	_, err = t.do(ctx, body, nil)
-	return err
-}
-
-func (t *httpTransport) do(ctx context.Context, body []byte, headers map[string]string) (mcpResponse, error) {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, t.url, bytes.NewReader(body))
 	if err != nil {
 		return mcpResponse{}, err
@@ -596,8 +571,6 @@ func (a *agent) registerMCPTools(c *MCPClient) {
 		if params == nil {
 			params = map[string]any{"type": "object"}
 		}
-		client := c
-		remoteName := t.Name
 		a.tools.add(Tool{
 			Def: map[string]any{
 				"type": "function",
@@ -609,7 +582,7 @@ func (a *agent) registerMCPTools(c *MCPClient) {
 			},
 			Execute: func(ctx context.Context, a *agent, sid string, rawArgs string) (string, bool) {
 				tcId := a.StartToolCall(ctx, sid, fullName, "search", nil)
-				output, isErr, err := client.callTool(ctx, remoteName, json.RawMessage(rawArgs))
+				output, isErr, err := c.callTool(ctx, t.Name, json.RawMessage(rawArgs))
 				if err != nil {
 					a.FailToolCall(ctx, sid, tcId, err.Error())
 					return "error: " + err.Error(), false

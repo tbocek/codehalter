@@ -349,9 +349,9 @@ func (a *agent) offerSelfUpdate(ctx context.Context, sess *Session, sid string) 
 	}
 	tcId := ""
 	if os.Getenv(envUpdate) != "yes" {
-		ok, id, err := a.askYesNoWithCard(ctx, sid,
+		ok, id, err := a.askYesNo(ctx, sid,
 			fmt.Sprintf("codehalter %s is available (running %s). Install it into this container?", tag, version),
-			"think", "Install", "Not now")
+			"Install", "Not now", false)
 		tcId = id
 		if err != nil {
 			a.FailToolCall(ctx, sid, tcId, err.Error())

@@ -885,6 +885,7 @@ func specLint(ctx context.Context, root, outAbs, cmd string, ch specChanges) (fi
 	argv := confined(root, specShell(), "-lc", oomVictim+"\n"+cmd)
 	c := exec.CommandContext(tctx, argv[0], argv[1:]...)
 	c.Dir = outAbs
+	ownProcessGroup(c)
 	raw, err := c.CombinedOutput()
 	out := string(raw)
 	var ee *exec.ExitError

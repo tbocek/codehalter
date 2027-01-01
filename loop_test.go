@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -234,24 +235,6 @@ func TestPlanRecoversFromMalformedSubmitPlanArguments(t *testing.T) {
 	}
 	if plan == nil || len(plan.Subtasks) != 1 || plan.Subtasks[0].Description != "do the thing" {
 		t.Fatalf("plan = %+v, want the retry's single subtask", plan)
-	}
-}
-
-// The shapes Qwen3.8 sent six rounds in a row: the plan inside a `plan` key, as
-// an object or as JSON text holding a list. They are the plan, with no retry.
-func TestPlanUnwrapsAWrappedPlan(t *testing.T) {
-	for _, args := range []string{
-		`{"plan": {"clear": true, "report_only": false, "subtasks": [{"description": "fix the compile break"}]}}`,
-		`{"plan": "[{\"clear\": true, \"report_only\": false, \"subtasks\": [{\"description\": \"fix the compile break\"}]}]"}`,
-	} {
-		a, s, mock := planPhaseAgent(t, sseToolCall("p1", submitPlanToolName, args))
-		plan, err := a.runPlanPhase(context.Background(), s.ID, "")
-		if err != nil || plan == nil || len(plan.Subtasks) != 1 || plan.Subtasks[0].Description != "fix the compile break" {
-			t.Errorf("%s: plan=%+v err=%v, want the wrapped subtask", args, plan, err)
-		}
-		if mock.callCount() != 1 {
-			t.Errorf("%s: %d calls, want 1 (no retry)", args, mock.callCount())
-		}
 	}
 }
 
@@ -1075,14 +1058,13 @@ func TestToolLoopParksForBackgroundJobs(t *testing.T) {
 // Needs no message text: a server that forces the tool call returns none.
 func TestPlanAnswerInArgument(t *testing.T) {
 	a, s, mock := planPhaseAgent(t, sseToolCall("p1", submitPlanToolName,
-		`{"clear":true,"report_only":true,"subtasks":[],"answer":"Only the Prepare page builds widgets; Cut, Narrate and Produce are bare."}`),
-		sseToolCall("p2", submitPlanToolName, `{"answer":"same"}`))
+		`{"clear":true,"report_only":true,"subtasks":[],"answer":"Only the Prepare page builds widgets; Cut, Narrate and Produce are bare."}`))
 	plan, err := a.runPlanPhase(context.Background(), s.ID, "")
 	if err != nil {
 		t.Fatalf("runPlanPhase: %v", err)
 	}
-	if got := mock.callCount(); got != 2 {
-		t.Errorf("an answer in the argument cost %d LLM calls, want 2 (the answer and its check)", got)
+	if got := mock.callCount(); got != 1 {
+		t.Errorf("an answer in the argument cost %d LLM calls, want 1", got)
 	}
 	if plan == nil || !strings.HasPrefix(plan.answer, "Only the Prepare page") || len(plan.Subtasks) != 0 {
 		t.Fatalf("plan = %+v, want the argument as the answer", plan)
@@ -1586,7 +1568,7 @@ func TestOrchestrateIgnoresRedoOutsideTheAudit(t *testing.T) {
 	if _, err := a.orchestrate(context.Background(), s.ID); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.takeSpecHandoff(); got != "" {
+	if got := s.takeSpecRedo(); got != nil {
 		t.Errorf("handoff = %q, want none", got)
 	}
 }
@@ -1598,7 +1580,7 @@ func TestOrchestrateAuditHandsOverRedo(t *testing.T) {
 	if _, err := a.orchestrate(context.Background(), s.ID); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.takeSpecHandoff(); got != "redo F0.9 F1.2" {
+	if got := s.takeSpecRedo(); !slices.Equal(got, []string{"F0.9", "F1.2"}) {
 		t.Errorf("handoff = %q", got)
 	}
 }
@@ -1662,25 +1644,10 @@ func TestRespondFailedFailsTheSubtask(t *testing.T) {
 	}
 }
 
-// From a replay: 8 of 39 submit_plan calls wrapped the plan, one as JSON text cut off at
-// the end. Its subtasks were lost and the prose beside it was shown as the answer.
-func TestPlanUnwrapsCutOffPlanText(t *testing.T) {
-	args, _ := json.Marshal(map[string]string{"plan": `{"clear": true, "subtasks": [{"description": "add count", "verify": ["go test"]}`})
-	a, s, mock := planPhaseAgent(t, sseContentThenToolCall("Repo is a small Go CLI.", "p1", submitPlanToolName, string(args)))
-	plan, err := a.runPlanPhase(context.Background(), s.ID, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if mock.callCount() != 1 || plan == nil || len(plan.Subtasks) != 1 {
-		t.Fatalf("calls %d, plan %+v: want its subtask", mock.callCount(), plan)
-	}
-}
-
 // A tool parser left the next argument inside `answer`, tag and all.
 func TestPlanAnswerDropsALeakedParameter(t *testing.T) {
 	args, _ := json.Marshal(map[string]string{"answer": "It cannot be done.\n<parameter=clear>\ntrue"})
-	a, s, _ := planPhaseAgent(t, sseToolCall("p1", submitPlanToolName, string(args)),
-		sseToolCall("p2", submitPlanToolName, `{"answer":"same"}`))
+	a, s, _ := planPhaseAgent(t, sseToolCall("p1", submitPlanToolName, string(args)))
 	plan, err := a.runPlanPhase(context.Background(), s.ID, "")
 	if err != nil || plan == nil || plan.answer != "It cannot be done." {
 		t.Fatalf("plan %+v, err %v", plan, err)

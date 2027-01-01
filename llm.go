@@ -194,20 +194,7 @@ func (c *LLMConnection) withBody(key string, v any) *LLMConnection {
 	return &cp
 }
 
-// Same renderers as a real turn, so its prompt is a byte-prefix of the next request.
-func (a *agent) warmCall(ctx context.Context, sess *Session, conn *LLMConnection, messages []llmMessage, tag string) error {
-	// A long prefix on a slow local model takes minutes to process.
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
-	// A turn starting mid-warm would otherwise count the warm's prefill as uncached.
-	warm := conn.withBody("max_tokens", 1)
-	warm.noTurnStats = true
-	start := time.Now()
-	_, _, _, err := a.llmStream(ctx, sess.ID, warm, messages, a.tools.defs(), nil, nil)
-	a.logSession(sess.ID, tag, "done in %s err=%v", time.Since(start).Round(time.Millisecond), err)
-	return err
-}
-
+// prewarm uses the renderers of a real turn, so its prompt is a byte-prefix of the next request.
 // Errors are only logged: the real turn reports an unreachable server.
 func (a *agent) prewarm(sess *Session) {
 	if !a.prewarmEnabled() {
@@ -221,8 +208,15 @@ func (a *agent) prewarm(sess *Session) {
 	if len(messages) == 0 {
 		return
 	}
-	err := a.warmCall(context.Background(), sess, conn, messages, "PREWARM")
-	slog.Debug("prewarm: done", "sid", sess.ID, "err", err)
+	// A long prefix on a slow local model takes minutes to process.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	// A turn starting mid-warm would otherwise count the warm's prefill as uncached.
+	warm := conn.withBody("max_tokens", 1)
+	warm.noTurnStats = true
+	start := time.Now()
+	_, _, _, err := a.llmStream(ctx, sess.ID, warm, messages, a.tools.defs(), nil, nil)
+	a.logSession(sess.ID, "PREWARM", "done in %s err=%v", time.Since(start).Round(time.Millisecond), err)
 }
 
 // wireMessages gives every replayed tool call well-formed arguments. A call the model
@@ -288,7 +282,7 @@ type streamResult struct {
 }
 
 // Never closes body. genChars is read concurrently by the status meter.
-func readSSEStream(body io.Reader, conn *LLMConnection, on, think func(string), genChars *int64) *streamResult {
+func readSSEStream(body io.Reader, on, think func(string), genChars *int64) *streamResult {
 	r := &streamResult{evaluatedTokens: -1, cachedTokens: -1}
 
 	scanner := bufio.NewScanner(body)
@@ -538,25 +532,15 @@ func requestLogDelta(prev, body []byte) string {
 	return head + strings.ToValidUTF8(string(rest[n:]), "")
 }
 
-// isEntry reports whether conn is the settings' [[llm]] entry; false for test mocks and
-// probes. Caller holds cfgMu.
-func (a *agent) isEntry(conn *LLMConnection) bool {
-	return len(a.settings.LLM) > 0 && a.settings.LLM[0].Server == conn.Server && a.settings.LLM[0].Model == conn.Model
-}
-
-// acquireConnSlot waits for a free call slot on the [[llm]] entry. limited is false for
-// test mocks and probes, which have no limit.
-func (a *agent) acquireConnSlot(ctx context.Context, sid string, conn *LLMConnection) (limited bool, release func(), err error) {
+// acquireConnSlot waits for a free call slot on the [[llm]] entry.
+func (a *agent) acquireConnSlot(ctx context.Context, sid string) (release func(), err error) {
 	// Release on this channel: a prepare phase can swap a.connSem meanwhile, and
 	// releasing on the new channel would block forever.
 	a.cfgMu.RLock()
-	var sem chan struct{}
-	if a.isEntry(conn) {
-		sem = a.connSem
-	}
+	sem := a.connSem
 	a.cfgMu.RUnlock()
 	if sem == nil {
-		return false, func() {}, nil
+		return func() {}, nil
 	}
 	select {
 	case sem <- struct{}{}:
@@ -566,10 +550,10 @@ func (a *agent) acquireConnSlot(ctx context.Context, sid string, conn *LLMConnec
 		case sem <- struct{}{}:
 		case <-ctx.Done():
 			a.setStatus(ctx, sid, "")
-			return true, nil, ctx.Err()
+			return nil, ctx.Err()
 		}
 	}
-	return true, func() { <-sem }, nil
+	return func() { <-sem }, nil
 }
 
 // llmHTTPErrorFrom prefers the OpenAI-style error.message over the raw body.
@@ -621,17 +605,14 @@ func (a *agent) llmStreamOnce(ctx context.Context, sid string, conn *LLMConnecti
 		return "", nil, "", fmt.Errorf("marshalling LLM request body: %w", err)
 	}
 
-	limited, release, err := a.acquireConnSlot(ctx, sid, conn)
+	release, err := a.acquireConnSlot(ctx, sid)
 	if err != nil {
 		return "", nil, "", err
 	}
 	defer release()
 
 	// The display index (llm[1] for background work).
-	slotLabel := "?"
-	if limited {
-		slotLabel = strconv.Itoa(conn.Slot)
-	}
+	slotLabel := strconv.Itoa(conn.Slot)
 
 	upLabel := humanBytes(len(body))
 	a.setStatus(ctx, sid, fmt.Sprintf("llm[%s] ↑%s sent", slotLabel, upLabel))
@@ -678,7 +659,7 @@ func (a *agent) llmStreamOnce(ctx context.Context, sid string, conn *LLMConnecti
 		return "", nil, "", a.llmHTTPErrorFrom(sid, connLabel, resp)
 	}
 
-	res := readSSEStream(resp.Body, conn, on, think, &genChars)
+	res := readSSEStream(resp.Body, on, think, &genChars)
 	a.recordStreamStats(sid, connLabel, conn, res)
 
 	err = a.streamOutcomeError(conn, reqBody, res)

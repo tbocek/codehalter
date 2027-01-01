@@ -478,12 +478,9 @@ func (a *agent) runToolCall(ctx context.Context, sid string, tc toolCall) (ToolU
 // caller does not feed it to the fail cap.
 func (a *agent) denyToolCall(ctx context.Context, sid, phase string, tc toolCall) (ToolUse, string) {
 	// Say what to do instead: a bare refusal gets the same call again.
-	hint := "it isn't allowed here; continue without it."
-	switch phase {
-	case "plan":
+	hint := "the documentation phase only wraps up: write the note and stop, don't re-plan."
+	if phase == "plan" {
 		hint = "planning is read-only; describe this change as a subtask in submit_plan and the executor will make it."
-	case "document":
-		hint = "the documentation phase only wraps up: write the note and stop, don't re-plan."
 	}
 	msg := fmt.Sprintf("error: %s is not available during the %s phase: %s", tc.Function.Name, phase, hint)
 	tcId := a.StartToolCall(withToolName(ctx, tc.Function.Name), sid, tc.Function.Name+" (not allowed this phase)", "tool", nil)
@@ -607,20 +604,12 @@ func liveToolOutput(toolName, args, content string) string {
 		// A shell read clipped to 600 + 600 chars was re-read 60% of the time, one
 		// window at a time. It gets read_file's allowance, still start and end.
 		if cmd := parseArgs(args).str("command"); onlyReads(cmd) {
-			return clipMiddle(toolName, args, dropOwnFiles(cmd, content), liveExemptCap, liveExemptCap/4)
+			return clipMiddle(toolName, dropOwnFiles(cmd, content), liveExemptCap, liveExemptCap/4)
 		}
 	case "read_file", "search", "continue_read", "web_search", "web_read":
-		if len(content) <= liveExemptCap {
-			return content
-		}
-		cut := strings.LastIndexByte(content[:liveExemptCap], '\n')
-		if cut <= 0 {
-			cut = liveExemptCap
-		}
-		return fmt.Sprintf("%s\n\n[... %d of %d chars omitted (oversized output capped at %d KB). %s]",
-			content[:cut], len(content)-cut, len(content), liveExemptCap/1024, truncationHint(toolName, args))
+		return clipMiddle(toolName, content, liveExemptCap, liveExemptCap)
 	}
-	return truncateForLLM(toolName, args, content)
+	return truncateForLLM(toolName, content)
 }
 
 // ownFileLineRe: a line a recursive grep or find printed for codehalter's own files
@@ -642,40 +631,28 @@ func dropOwnFiles(cmd, content string) string {
 	return content
 }
 
-func truncateForLLM(toolName, args, content string) string {
+func truncateForLLM(toolName, content string) string {
 	if len(content) <= truncateThreshold {
 		return content
 	}
-	return clipMiddle(toolName, args, content, truncateHeadChars+truncateTailChars, truncateHeadChars)
+	return clipMiddle(toolName, content, truncateHeadChars+truncateTailChars, truncateHeadChars)
 }
 
 // clipMiddle keeps head bytes of the start and the rest of max from the end.
-func clipMiddle(toolName, args, content string, max, head int) string {
+func clipMiddle(toolName, content string, max, head int) string {
 	if len(content) <= max {
 		return content
 	}
 	tail := max - head
 	return fmt.Sprintf("%s\n\n[... %d of %d chars omitted. %s]\n\n%s", clipUTF8(content, head), len(content)-head-tail, len(content),
-		truncationHint(toolName, args), tailUTF8(content, tail))
+		truncationHint(toolName), tailUTF8(content, tail))
 }
 
 // truncationHint: there is deliberately no tool that re-serves the cached full
 // output; advertising it cost more history than it saved.
-func truncationHint(toolName, args string) string {
-	a := parseArgs(args)
-	switch toolName {
-	case "web_read":
-		if u := a["url"]; u != "" {
-			return fmt.Sprintf("To see more: call %s again with url=%q offset=<n> limit=<m>. The full body is cached, so nothing is re-fetched.", toolName, u)
-		}
-		return "To see more: call this tool again with offset=<n> limit=<m>. The full body is cached, so nothing is re-fetched."
-	case "run_command":
+func truncationHint(toolName string) string {
+	if toolName == "run_command" {
 		return "To see more: re-run it with the output narrowed by `grep <pattern>`, or redirect it to a file and read the part you need (`sed -n '120,180p' <file>`). Do not pipe to head or tail: the cap already keeps the start and the end. If re-running is slow or has side effects, redirect to a file the FIRST time."
-	case "web_search":
-		return "To see more: refine the query (fewer, more specific terms) and search again, then web_read the most promising result."
-	case "search":
-		return "To see more: narrow `pattern`, `path` or `glob`, or lower `context`, and search again."
-	default:
-		return "To see more: call the tool again with narrower arguments."
 	}
+	return "To see more: call the tool again with narrower arguments."
 }

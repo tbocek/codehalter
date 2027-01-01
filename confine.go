@@ -141,10 +141,13 @@ func installsOnly(cmd string) bool {
 		case len(f) == 0:
 			continue
 		case slices.Contains(packageTools, f[0]):
-			if slices.ContainsFunc(f[1:], packageFlagRe.MatchString) {
+			// `rustup run` starts any program.
+			if slices.ContainsFunc(f[1:], packageFlagRe.MatchString) || f[0] == "rustup" && slices.Contains(f[1:], "run") {
 				return false
 			}
 			installs = true
+		case f[0] == "command" && (len(f) < 2 || f[1] != "-v" && f[1] != "-V"):
+			return false // it starts any program
 		case slices.Contains(besidePackages, f[0]) && !sudoRe.MatchString(seg):
 		case len(f) == 2 && !strings.Contains(f[0], "/") && (f[1] == "--version" || f[1] == "version") && !sudoRe.MatchString(seg):
 		default:

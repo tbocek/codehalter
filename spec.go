@@ -5,11 +5,9 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -233,9 +231,8 @@ func parseSpecArgs(args string) (cmd string, err error) {
 	return "", fmt.Errorf("usage: /spec (start or resume), /spec status, /spec stop (after the round in flight), /spec abort (at once), /spec redo, /spec verify")
 }
 
-// specRedoTargets takes an item id, a section id with a paraphrased slug, or a spec file
-// meaning every item it defines.
-func specRedoTargets(cfg *specConfig, idx *specIndex, targets []string) (ids, unknown []string) {
+// specRedoTargets takes item ids and section ids with a paraphrased slug.
+func specRedoTargets(idx *specIndex, targets []string) (ids, unknown []string) {
 	add := func(id string) {
 		if !slices.Contains(ids, id) {
 			ids = append(ids, id)
@@ -253,21 +250,7 @@ func specRedoTargets(cfg *specConfig, idx *specIndex, targets []string) (ids, un
 				continue
 			}
 		}
-		file := strings.TrimPrefix(strings.TrimPrefix(t, cfg.SpecDir+"/"), "./")
-		found := false
-		for d, doc := range idx.docs {
-			if doc.rel == file || strings.TrimSuffix(doc.rel, ".md") == file {
-				for _, id := range idx.order {
-					if idx.items[id].Doc == d {
-						add(id)
-					}
-				}
-				found = true
-			}
-		}
-		if !found {
-			unknown = append(unknown, t)
-		}
+		unknown = append(unknown, t)
 	}
 	return ids, unknown
 }
@@ -1051,12 +1034,12 @@ func detectSpecTestCmd(outAbs string) string {
 	return ""
 }
 
-// justRecipeParams finds a recipe in dir's justfile; params is what its line holds before the colon (`filter=""`).
 func justRecipe(dir, name string) bool {
 	_, ok := justRecipeParams(dir, name)
 	return ok
 }
 
+// justRecipeParams finds a recipe in dir's justfile; params is what its line holds before the colon (`filter=""`).
 func justRecipeParams(dir, name string) (params string, ok bool) {
 	for _, file := range []string{"justfile", "Justfile", ".justfile"} {
 		data, _ := os.ReadFile(filepath.Join(dir, file)) // absent: no lines
@@ -1077,14 +1060,9 @@ func specItemHash(idx *specIndex, id string) string {
 		return ""
 	}
 	// Not the round's slice: its linked sections would make an edit anywhere look like a change here.
-	text := ""
+	text := idx.docs[it.Doc].lines[it.Line]
 	if sec, ok := idx.sectionAt(it.Doc, it.Line); ok && sec.start == it.Line {
 		text = idx.text(it.Doc, sec.start, cmp.Or(it.End, sec.end))
-	} else if lines := idx.docs[it.Doc].lines; it.Line >= 0 && it.Line < len(lines) {
-		text = lines[it.Line]
-	}
-	if text == "" {
-		return ""
 	}
 	// An answer is spec text of the item: changing it rebuilds the item.
 	for _, q := range idx.questions[id] {
@@ -1293,131 +1271,32 @@ func specOutDirOptions(cwd, specDir, suggested string) []string {
 		if !e.IsDir() || skipWalkDir(e.Name()) {
 			continue
 		}
-		if lang, _ := manifestStack(filepath.Join(cwd, e.Name())); lang != "" {
+		if manifestLang(filepath.Join(cwd, e.Name())) != "" {
 			add(e.Name())
 		}
 	}
 	return out
 }
 
-func specTargetOptions(cwd, outDir, suggested, entry string) []string {
+func specTargetOptions(cwd, outDir, suggested string) []string {
 	var out []string
-	add := func(t string) {
-		t = strings.TrimSpace(t)
-		if t == "" || slices.Contains(out, t) || len(out) >= 3 {
-			return
+	for _, t := range []string{strings.TrimSpace(suggested), manifestLang(filepath.Join(cwd, outDir))} {
+		if t != "" && !slices.Contains(out, t) {
+			out = append(out, t)
 		}
-		out = append(out, t)
-	}
-	add(suggested)
-	if lang, deps := manifestStack(filepath.Join(cwd, outDir)); lang != "" {
-		if len(deps) > 0 {
-			add(lang + " with " + strings.Join(deps, ", "))
-		} else {
-			add(lang)
-		}
-	}
-	if _, guess := specGuessTarget(entry); guess != "" {
-		add(guess)
 	}
 	return out
 }
 
-// manifestStack is not a build-system parser: a manifest it cannot read yields no dependencies.
-func manifestStack(dir string) (lang string, deps []string) {
-	read := func(name string) (string, bool) {
-		b, err := os.ReadFile(filepath.Join(dir, name))
-		return string(b), err == nil
-	}
-	first3 := func(names []string) []string {
-		if len(names) > 3 {
-			names = names[:3]
-		}
-		return names
-	}
-	if s, ok := read("Cargo.toml"); ok {
-		var names []string
-		in := false
-		for _, line := range strings.Split(s, "\n") {
-			line = strings.TrimSpace(line)
-			if strings.HasPrefix(line, "[") {
-				in = line == "[dependencies]"
-				continue
-			}
-			if name, _, found := strings.Cut(line, "="); in && found && name != "" && !strings.HasPrefix(name, "#") {
-				names = append(names, strings.TrimSpace(name))
-			}
-		}
-		return "rust", first3(names)
-	}
-	if s, ok := read("go.mod"); ok {
-		var names []string
-		in := false
-		for _, line := range strings.Split(s, "\n") {
-			line = strings.TrimSpace(line)
-			switch {
-			case line == "require (":
-				in = true
-			case line == ")":
-				in = false
-			case strings.HasPrefix(line, "require "):
-				names = append(names, path.Base(strings.Fields(line)[1]))
-			case in && line != "" && !strings.HasPrefix(line, "//") && !strings.Contains(line, "// indirect"):
-				names = append(names, path.Base(strings.Fields(line)[0]))
-			}
-		}
-		return "go", first3(names)
-	}
-	if s, ok := read("package.json"); ok {
-		var pkg struct {
-			Dependencies map[string]string `json:"dependencies"`
-		}
-		var names []string
-		if json.Unmarshal([]byte(s), &pkg) == nil {
-			names = slices.Sorted(maps.Keys(pkg.Dependencies))
-		}
-		lang = "javascript"
-		if _, err := os.Stat(filepath.Join(dir, "tsconfig.json")); err == nil {
-			lang = "typescript"
-		}
-		return lang, first3(names)
-	}
-	if _, ok := read("pyproject.toml"); ok {
-		return "python", nil
-	}
-	if _, ok := read("CMakeLists.txt"); ok {
-		return "c", nil
-	}
-	if _, ok := read("build.zig"); ok {
-		return "zig", nil
-	}
-	return "", nil
-}
-
-// specTargetGuess is ordered: a spec that says "rust" and "gtk4-rs" is a GTK project.
-var specTargetGuess = []struct {
-	keywords []string
-	outDir   string
-	target   string
-}{
-	{[]string{"gtk4-rs", "gtk 4", "gtk4", "libadwaita"}, "rust", "rust with gtk4-rs and libadwaita"},
-	{[]string{"tauri"}, "src-tauri", "rust with tauri"},
-	{[]string{"cargo", "rust"}, "rust", "rust"},
-	{[]string{"go.mod", "golang", "goroutine"}, "go", "go"},
-	{[]string{"react", "typescript", "tsx"}, "web", "typescript with react"},
-	{[]string{"fastapi", "django", "python"}, "py", "python"},
-}
-
-func specGuessTarget(entry string) (outDir, target string) {
-	low := strings.ToLower(entry)
-	for _, g := range specTargetGuess {
-		for _, k := range g.keywords {
-			if strings.Contains(low, k) {
-				return g.outDir, g.target
-			}
+// manifestLang is the language the directory's build file stands for, "" without one.
+func manifestLang(dir string) string {
+	for _, m := range [][2]string{{"Cargo.toml", "rust"}, {"go.mod", "go"}, {"tsconfig.json", "typescript"}, {"package.json", "javascript"},
+		{"pyproject.toml", "python"}, {"CMakeLists.txt", "c"}, {"build.zig", "zig"}} {
+		if fileExists(dir, m[0]) {
+			return m[1]
 		}
 	}
-	return "", ""
+	return ""
 }
 
 // specSectionFromText reads a file recovered from git, not the live index.

@@ -2,7 +2,7 @@
 
 An [ACP](https://agentclientprotocol.com)-compatible AI coding agent that connects [Zed](https://zed.dev), and any other Agent Client Protocol editor, to any OpenAI-compatible LLM server. **Devcontainer-first and local-LLM-first**: it runs inside a devcontainer (**Alpine, Arch, Debian, Fedora, or Ubuntu**) against [llama.cpp](https://github.com/ggml-org/llama.cpp), Ollama or vLLM on the host. Your real `.git` is available in there, but the agent is **instructed never to commit, push, or rewrite history on its own**, only when you ask. It targets small to medium repositories.
 
-- **Small and auditable**: about 22k lines of Go without tests, comments and blank lines, two small dependencies, one static binary.
+- **Small and auditable**: about 21k lines of Go without tests, comments and blank lines, two small dependencies, one static binary.
 - **One protocol, two front ends**: ACP over stdio for Zed, JetBrains and VS Code, or `codehalter --cli` in a terminal.
 - **Sized to the request**: a question is answered, a small change is made and tested at once, work of several parts is planned first.
 - **Spec-driven development**: [`/spec`](#the-spec-loop) implements a directory of specification documents item by item, unattended, with a test for each item.
@@ -90,7 +90,7 @@ The prompts live in the binary, so an improved one reaches every project with th
 
 ### MCP servers
 
-`.codehalter/mcp.toml` lists `[[server]]` entries, either a command to start (`name`, `command`, `args`, `env`) or an address (`url`, `headers`). Their tools appear as `<server>__<tool>`. Changes apply at the next prompt, without a restart, and a server that fails to start shows a red card. Both the stateless 2026-07-28 protocol and the 2025-06-18 handshake are supported.
+`.codehalter/mcp.toml` lists `[[server]]` entries, either a command to start (`name`, `command`, `args`, `env`) or an address (`url`, `headers`). Their tools appear as `<server>__<tool>`. Changes apply at the next prompt, without a restart, and a server that fails to start shows a red card. A tool call may take as long as it needs; stopping the turn ends it. Both the stateless 2026-07-28 protocol and the 2025-06-18 handshake are supported.
 
 ### Example: a single 24 GB GPU
 
@@ -147,7 +147,7 @@ cache-type-v-draft = q8_0
 | `run_command` | runs a shell command. After 30 seconds it continues as a background job |
 | `run_background` | a long run that ends on its own, such as a test suite. The model gets the exit code and the last output when it ends |
 | `run_server` | a process that does not end, such as a dev server. With `port` the call returns once it accepts connections |
-| `web_search`, `web_read` | DuckDuckGo, and a page's text through headless Firefox |
+| `web_search`, `web_read` | DuckDuckGo, and a page's text through headless Firefox. A loaded page is kept for the session, a blocked or empty one is loaded again |
 | `screenshot`, `view_image` | a rendered HTML, SVG or image file, or a picture, when the model has vision. With a CSS `selector`, `screenshot` also measures the matches |
 | `ask_user` | asks you to pick from a list or type an answer |
 | `submit_plan`, `respond` | hand in a plan, or finish the step |
@@ -186,11 +186,11 @@ cache-type-v-draft = q8_0
 | `/spec` | start or resume |
 | `/spec status` | coverage per chapter, and what changed in the spec |
 | `/spec stop` | end after the current round (so does the stop button) |
-| `/spec abort` | stop at once, with its background jobs |
-| `/spec redo` | the model audits the program against the spec and rebuilds what does not deliver; with ids, exactly those items |
+| `/spec abort` | stop at once, with its background jobs; the work so far stays, and `/spec` goes on from it |
+| `/spec redo` | the model audits the program against the spec and rebuilds what does not deliver |
 | `/spec verify` | compare the edits made in chat since the last check with the spec, and report contradictions |
 
-**When an item is done.** A test that the round added or changed is named after the item (`f2_3_…`), and the whole suite passes. An item that starts with a user action also needs a test that uses the real widget. Each finished item is its own commit.
+**When an item is done.** A test that the round added or changed is named after the item (`f2_3_…`), and the whole suite passes. An item that starts with a user action also needs a test that uses the real widget. Each finished item is its own commit, of the output directory and `.devcontainer/` only: other files you have staged stay out of it.
 
 **The spec is the master.** Each item is recorded with a fingerprint of its text. Edit a section and the next round redoes that item, with the diff of your edit. Delete it and its code and tests are removed; if more than half of the items disappear at once, nothing is deleted. The spec directory is read-only for the model.
 
@@ -237,7 +237,7 @@ codehalter --cli [--cwd DIR] [--resume [SESSION_ID]] [--list] [-p PROMPT] [--reb
 
 The transcript is ordinary output, so scrollback, selection and copy work as usual; a small area at the bottom shows the running reply, plan, tools and status. Redirected output has no escape sequences. Logs go to `.codehalter/cli.log`.
 
-- You can type while a turn runs; the line steers it. `Ctrl+V` attaches a picture from the clipboard.
+- You can type while a turn runs; the line steers it. While a question is open, the next line is its answer. `Ctrl+V` attaches a picture from the clipboard.
 - `Ctrl+C` interrupts the turn, twice while idle leaves. `Ctrl+D` leaves.
 - `/help`, `/sessions`, `/new`, `/resume [id]`, `/cwd` and `/quit` belong to the client. Everything else starting with `/` goes to the agent.
 
@@ -245,7 +245,7 @@ The transcript is ordinary output, so scrollback, selection and copy work as usu
 
 ### The launcher
 
-On the host, in a project with a `devcontainer.json`, `codehalter --cli` starts the container itself with `docker compose` or `podman compose` and runs inside it. If an editor already started a container for the project, that one is used. The container keeps running afterwards, so the next start is fast; set `"shutdownAction": "stopContainer"` to stop it.
+On the host, in a project with a `devcontainer.json`, `codehalter --cli` starts the container itself with `docker compose` or `podman compose` and runs inside it. If an editor already started a container for the project, that one is used. The container keeps running afterwards, so the next start is fast; set `"shutdownAction": "stopContainer"` to stop it. The image is built again when `devcontainer.json` or the Dockerfile has changed since the last start that worked; `--rebuild` forces it, and is the only way with a compose file of your own.
 
 It is a launcher, not a full devcontainer implementation. It supports `image`, `build`, `runArgs`, `containerEnv`, `remoteEnv`, `containerUser`, `remoteUser`, `mounts`, `workspaceFolder`, `workspaceMount`, `forwardPorts`, `overrideCommand`, `init`, `privileged`, `capAdd`, `securityOpt`, `shutdownAction`, `dockerComposeFile` and the usual `${…}` variables. Ports are published on `127.0.0.1`. Editor-only keys are ignored. Anything else, such as `features` or `postCreateCommand`, is refused by name; use the devcontainer CLI then:
 
@@ -324,7 +324,7 @@ For an existing devcontainer, copy the mounts above into its `devcontainer.json`
 
 **Thinking goes back to the model.** The server's cache holds a reply with its thinking, so codehalter sends it back (`reasoning_content`) and the next call reads only what is new. A server that refuses the field is asked again without it. Some chat templates leave out the thinking of earlier turns; the server then reads that part again after each new user message, and the log says `prefix cache rewound`.
 
-**Tool calls are not forced** (`tool_choice: "auto"`): a forced call is chosen before the model has weighed what it was just told. A reply without the call a phase needs gets one correction. Lists that arrive as a string are decoded.
+**Tool calls are not forced** (`tool_choice: "auto"`): a forced call is chosen before the model has weighed what it was just told. A reply without the call a phase needs gets one correction, a plan that cannot be read up to three. Lists that arrive as a string are decoded.
 
 ## Glossary
 

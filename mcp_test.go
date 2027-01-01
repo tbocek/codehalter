@@ -81,20 +81,20 @@ func TestHTTPTransportRoundTrip(t *testing.T) {
 
 	ctx := context.Background()
 
-	resp1, err := tr.send(ctx, mcpRequest{JSONRPC: "2.0", ID: 1, Method: "ping"})
+	resp1, err := tr.send(ctx, "ping", nil, nil)
 	if err != nil {
 		t.Fatalf("first send: %v", err)
 	}
-	if string(resp1.Result) != `{"ok":1}` {
-		t.Fatalf("first result = %s", string(resp1.Result))
+	if string(resp1) != `{"ok":1}` {
+		t.Fatalf("first result = %s", string(resp1))
 	}
 
-	resp2, err := tr.send(ctx, mcpRequest{JSONRPC: "2.0", ID: 2, Method: "ping"})
+	resp2, err := tr.send(ctx, "ping", nil, nil)
 	if err != nil {
 		t.Fatalf("second send: %v", err)
 	}
-	if string(resp2.Result) != `{"ok":2}` {
-		t.Fatalf("sse result = %s", string(resp2.Result))
+	if string(resp2) != `{"ok":2}` {
+		t.Fatalf("sse result = %s", string(resp2))
 	}
 
 	tr.close()
@@ -247,6 +247,9 @@ func TestStartMCPClientLegacyHTTPFallback(t *testing.T) {
 			resp := mcpResponse{JSONRPC: "2.0", ID: &env.ID, Result: json.RawMessage(`{"protocolVersion":"2025-06-18"}`)}
 			_ = json.NewEncoder(w).Encode(resp)
 		case "notifications/initialized":
+			if got := r.Header.Get("MCP-Protocol-Version"); got != "2025-06-18" {
+				t.Errorf("initialized: MCP-Protocol-Version = %q, want the negotiated version", got)
+			}
 			w.WriteHeader(http.StatusAccepted)
 		case "tools/list":
 			if got := r.Header.Get("Mcp-Session-Id"); got != "s1" {
@@ -423,7 +426,7 @@ func TestStdioTransportSurfacesCrash(t *testing.T) {
 	if se := tr.stderr.String(); !strings.Contains(se, "boom") {
 		t.Errorf("stderr was not captured (would be swallowed): %q", se)
 	}
-	if _, err := tr.send(context.Background(), mcpRequest{JSONRPC: "2.0", ID: 1, Method: "initialize"}); err == nil {
+	if _, err := tr.send(context.Background(), "initialize", nil, nil); err == nil {
 		t.Error("send to a dead server should error fast, not hang")
 	}
 }
@@ -757,7 +760,7 @@ func TestStdioTransportCallEndsWithItsContext(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 		start := time.Now()
-		_, err = tr.send(ctx, mcpRequest{Method: "tools/call"})
+		_, err = tr.send(ctx, "tools/call", nil, nil)
 		cancel()
 		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 3*time.Second {
 			t.Errorf("%s: got %v after %s, want the deadline", name, err, time.Since(start))

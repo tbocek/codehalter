@@ -272,7 +272,7 @@ func (a *agent) ensureLLM(ctx context.Context, sess *Session, sid string) {
 			msg = fmt.Sprintf("LLM reachable but per-slot context window is only %d tokens; codehalter requires at least %d. Restart your server with a larger `-c N` (llama.cpp) / `--max-model-len N` (vLLM), or reduce the `parallel` slot count in settings.toml.", a.mainSlotTokens.Load(), minSlotTokens)
 		}
 		asked := time.Now()
-		_, tcId, err := a.askCard(ctx, sid, msg+" Then click Retry.", "think", []permissionOption{{OptionId: "ack", Name: "Retry", Kind: "allow_once"}})
+		_, tcId, err := a.askCard(ctx, sid, msg+" Then click Retry.", []permissionOption{{OptionId: "ack", Name: "Retry", Kind: "allow_once"}})
 		if err != nil {
 			a.FailToolCall(ctx, sid, tcId, err.Error())
 			return
@@ -468,12 +468,8 @@ func (a *agent) checkEnv(sess *Session, sid string) []fixProblem {
 		sess.promptSkills = skills
 	}
 	if sess.SystemPrompt == "" {
-		if sp, err := a.systemPrompt(sid); err != nil {
-			slog.Warn("prepare: systemPrompt build failed", "sid", sid, "err", err)
-		} else {
-			sess.SystemPrompt = sp
-			sess.promptSkills = skills
-		}
+		sess.SystemPrompt = a.systemPrompt(sess)
+		sess.promptSkills = skills
 	} else {
 		for _, name := range skills {
 			if slices.Contains(sess.promptSkills, name) {
@@ -509,13 +505,7 @@ func (a *agent) checkEnv(sess *Session, sid string) []fixProblem {
 
 	if len(missing) > 0 {
 		// Name the OS so the model need not rediscover it; "Linux" covers a container without os-release.
-		distro := osi.Fields["PRETTY_NAME"]
-		if distro == "" && osi.ID != "" {
-			distro = strings.ToUpper(osi.ID[:1]) + osi.ID[1:]
-		}
-		if distro == "" {
-			distro = "Linux"
-		}
+		distro := orElse(osi.Fields["PRETTY_NAME"], "Linux")
 		tools := strings.Join(missing, ", ")
 		probs = append(probs, fixProblem{
 			desc:   "🟡 Container setup: install " + tools,
@@ -569,9 +559,6 @@ func checkDone(cwd, name string) bool {
 }
 
 func markCheckDone(cwd, name string) {
-	if checkDone(cwd, name) {
-		return
-	}
 	path := filepath.Join(cwd, ".codehalter", checksDoneFile)
 	if err := appendFile(path, name+"\n"); err != nil {
 		slog.Warn("recording a completed check failed", "path", path, "err", err)
@@ -625,11 +612,7 @@ func (a *agent) notifyCapabilities(ctx context.Context, sess *Session, sid strin
 	}
 	b.WriteString(a.renderLLMStatus())
 
-	if kind := containerKind(); kind != "" {
-		fmt.Fprintf(&b, "✅ Container: %s\n\n", kind)
-	} else {
-		b.WriteString("🟡 Container: none (running on host: file edits and tasks hit your real filesystem)\n\n")
-	}
+	fmt.Fprintf(&b, "✅ Container: %s\n\n", containerKind())
 	if _, err := findFirefox(); err == nil {
 		b.WriteString("✅ Firefox: found (web_search, web_read, screenshot)\n\n")
 	} else {
@@ -654,13 +637,12 @@ func (a *agent) notifyCapabilities(ctx context.Context, sess *Session, sid strin
 		b.WriteString("Empty project: I'll ask about language and runner on your first message.\n\n")
 	}
 
-	if files := skillSet(sess.Cwd); len(files) > 0 {
-		names := make([]string, len(files))
-		for i, n := range files {
-			names[i] = strings.TrimSuffix(strings.TrimPrefix(n, "SKILL-"), ".md")
-		}
-		fmt.Fprintf(&b, "🧠 Skills: %s\n\n", strings.Join(names, ", "))
+	files := skillSet(sess.Cwd)
+	names := make([]string, len(files))
+	for i, n := range files {
+		names[i] = strings.TrimSuffix(strings.TrimPrefix(n, "SKILL-"), ".md")
 	}
+	fmt.Fprintf(&b, "🧠 Skills: %s\n\n", strings.Join(names, ", "))
 	// An override silently replaces the shipped text, and a stale one can name tools that no longer exist.
 	if over := overriddenBuiltins(sess.Cwd); len(over) > 0 {
 		fmt.Fprintf(&b, "🟡 .codehalter overrides %d built-in file(s): %s. Each replaces the shipped text; delete it to use the built-in.\n\n",
@@ -688,7 +670,7 @@ func (a *agent) proposeFix(ctx context.Context, sid string, p fixProblem) {
 	}
 	// No listed first: a scripted run takes the first option, and an unasked AGENT.md
 	// cost one of them 16 of its 196 requests.
-	if !a.confirm(ctx, sid, a.askNoYesWithCard, title, yes, no, doing, skipped) {
+	if !a.confirm(ctx, sid, true, title, yes, no, doing, skipped) {
 		return
 	}
 	if p.install != nil {

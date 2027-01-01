@@ -198,9 +198,8 @@ var gitRecordRe = regexp.MustCompile(`\bgit\s+(?:-\S+\s+(?:[^-\s]\S*\s+)?)*(?:ad
 
 // parseRefusal is the guard on every edit: content that no longer parses must
 // not reach the disk. It refuses only when the file parsed BEFORE this write, so a
-// source that was already broken is never blamed for staying as it is. The language's
-// own parser answers first; a formatter that is also a parser is the fallback, and a
-// style-only tool like prettier never refuses anything. An empty return means write it.
+// source that was already broken is never blamed for staying as it is. An empty return
+// means write it.
 func (a *agent) parseRefusal(sid, path, oldContent, newContent string) string {
 	// A file that is not on disk yet cannot have been broken by this write: a brand new
 	// unparsable file is written like any other, and the next edit to it is judged.
@@ -208,14 +207,22 @@ func (a *agent) parseRefusal(sid, path, oldContent, newContent string) string {
 	if _, err := os.Stat(path); err != nil && !a.clientCan("write") {
 		return ""
 	}
-	if verdict := probeParses(path, newContent); verdict.have {
-		if verdict.ok {
-			return ""
-		}
-		if before := probeParses(path, oldContent); !before.have || !before.ok {
-			return ""
-		}
-		return refuseUnparsable(path, verdict.detail)
+	parse := a.parserFor(sid, path)
+	if parse == nil {
+		return ""
+	}
+	now := parse(newContent)
+	if now.parsed || !parse(oldContent).parsed {
+		return ""
+	}
+	return refuseUnparsable(path, now.detail)
+}
+
+// parserFor is the language's own parser, else the project's formatter, which parses too; nil
+// when nothing here can tell.
+func (a *agent) parserFor(sid, path string) func(content string) formatResult {
+	if argv := syntaxProbe(path); argv != nil {
+		return func(content string) formatResult { return runProbe(argv, path, content) }
 	}
 	cwd := ""
 	if sess := a.getSession(sid); sess != nil {
@@ -223,17 +230,13 @@ func (a *agent) parseRefusal(sid, path, oldContent, newContent string) string {
 	}
 	argv := formatterCmd(path, cwd)
 	if argv == nil {
-		return ""
+		return nil
 	}
-	dir := filepath.Dir(path)
-	if !runFilter(argv, oldContent, dir).parsed {
-		return ""
+	return func(content string) formatResult {
+		res := runFilter(argv, content, filepath.Dir(path))
+		res.detail = firstLine(res.detail)
+		return res
 	}
-	newRes := runFilter(argv, newContent, dir)
-	if newRes.parsed {
-		return ""
-	}
-	return refuseUnparsable(path, firstLine(newRes.detail))
 }
 
 func refuseUnparsable(path, detail string) string {

@@ -9,56 +9,29 @@ import (
 	"time"
 )
 
-// Red before green and the /spec mutants run the tests with a change taken out. A codehalter
-// killed there used to leave the project without the change.
+// The /spec mutants run the tests with a change taken out. A codehalter killed there used to
+// leave the project without the change.
 func TestTakenOutIsPutBackAfterAKill(t *testing.T) {
 	a, s := newTestAgent(t)
-	p := func(name string) string { return filepath.Join(s.Cwd, name) }
-	read := func(name string) string {
-		b, err := os.ReadFile(p(name))
-		if err != nil {
-			return "none"
-		}
-		return string(b)
-	}
-	is := func(when string, want map[string]string) {
+	path, note := filepath.Join(s.Cwd, "fix.sh"), filepath.Join(s.Cwd, sessionDir, takenOutFile)
+	is := func(when, path, want string) {
 		t.Helper()
-		for name, w := range want {
-			if got := read(name); got != w {
-				t.Errorf("%s: %s = %q, want %q", when, name, got, w)
-			}
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Errorf("%s: %s = %q (%v), want %q", when, filepath.Base(path), got, err, want)
 		}
 	}
-	with := map[string]string{"fix.go": "fixed\n", "new.sh": "exit 0\n", "gone.go": "none", "empty.go": "", "edited.go": "fixed\n"}
-	without := map[string]string{"fix.go": "old\n", "new.sh": "none", "gone.go": "old\n", "empty.go": "old\n", "edited.go": "old\n"}
-	note := filepath.Join(sessionDir, takenOutFile)
 	take := func() func() error {
 		t.Helper()
-		states := func(m map[string]string) map[string]*fileState {
-			out := map[string]*fileState{}
-			for name, text := range m {
-				if text == "none" {
-					out[p(name)] = &fileState{}
-					continue
-				}
-				writeTree(t, s.Cwd, map[string]string{name: text})
-				if name == "new.sh" {
-					if err := os.Chmod(p(name), 0o755); err != nil {
-						t.Fatal(err)
-					}
-				}
-				out[p(name)] = readState(p(name))
-			}
-			return out
+		if err := os.WriteFile(path, []byte("fixed\n"), 0o755); err != nil {
+			t.Fatal(err)
 		}
-		before := states(without)
-		putBack, err := takeOut(s.Cwd, time.Minute, states(with), before)
+		putBack, err := takeOut(s.Cwd, time.Minute, takenOutPath{Path: path, With: []byte("fixed\n"), Without: []byte("old\n"), Mode: 0o755})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return putBack
 	}
-	// killed makes the note one of a process that is gone.
+	// killed makes the note one of a process that is gone, and lets the next prompt look at it.
 	killed := func() {
 		t.Helper()
 		n := readTakenOut(s.Cwd)
@@ -67,31 +40,48 @@ func TestTakenOutIsPutBackAfterAKill(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(p(note), data, 0o600); err != nil {
+		if err := os.WriteFile(note, data, 0o600); err != nil {
 			t.Fatal(err)
+		}
+		a.restoreTakenOut(context.Background(), s.ID, s.Cwd)
+		if _, err := os.Stat(note); !os.IsNotExist(err) {
+			t.Errorf("the note is left behind: %v", err)
 		}
 	}
 
 	putBack := take()
-	is("taken out", without)
+	is("taken out", path, "old\n")
 	a.restoreTakenOut(context.Background(), s.ID, s.Cwd)
-	is("while the check still runs", without)
-	if _, err := takeOut(s.Cwd, time.Minute, nil, nil); err == nil {
+	is("while the check still runs", path, "old\n")
+	if _, err := takeOut(s.Cwd, time.Minute, takenOutPath{Path: path}); err == nil {
 		t.Error("a second check took a change out over the first one's note")
 	}
 	if err := putBack(); err != nil {
 		t.Fatal(err)
 	}
-	is("after the check", with)
+	is("after the check", path, "fixed\n")
 
 	take()
 	killed()
-	writeTree(t, s.Cwd, map[string]string{"edited.go": "mine\n"})
-	a.restoreTakenOut(context.Background(), s.ID, s.Cwd)
-	with["edited.go"] = "mine\n"
-	is("after a kill", with)
-	is("after a kill", map[string]string{note: "none", filepath.Join(sessionDir, "taken-out-edited.go"): "fixed\n"})
-	if info, err := os.Stat(p("new.sh")); err != nil || info.Mode().Perm() != 0o755 {
-		t.Errorf("new.sh lost its mode: %v %v", info, err)
+	is("after a kill", path, "fixed\n")
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o755 {
+		t.Errorf("it lost its mode: %v %v", info, err)
+	}
+
+	kept := filepath.Join(s.Cwd, sessionDir, "taken-out-fix.sh")
+	for when, change := range map[string]func() error{
+		"edited after a kill":  func() error { return os.WriteFile(path, []byte("mine\n"), 0o755) },
+		"deleted after a kill": func() error { return os.Remove(path) },
+	} {
+		take()
+		if err := change(); err != nil {
+			t.Fatal(err)
+		}
+		killed()
+		is(when, kept, "fixed\n")
+		if got, _ := os.ReadFile(path); string(got) == "fixed\n" {
+			t.Errorf("%s: the user's change was overwritten", when)
+		}
+		os.Remove(kept)
 	}
 }

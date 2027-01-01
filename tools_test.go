@@ -106,32 +106,23 @@ func TestLiveToolOutput(t *testing.T) {
 	if got := liveToolOutput("run_command", "{}", big); got == big || !strings.Contains(got, "chars omitted") {
 		t.Errorf("liveToolOutput(run_command) should clip a non-exempt tool")
 	}
-	if got := truncateForLLM("run_command", "{}", big); got == big || !strings.Contains(got, "chars omitted") {
+	if got := truncateForLLM("run_command", big); got == big || !strings.Contains(got, "chars omitted") {
 		t.Errorf("truncateForLLM must clip a long non-exempt output")
 	}
-	if got := truncateForLLM("run_command", "{}", "small"); got != "small" {
+	if got := truncateForLLM("run_command", "small"); got != "small" {
 		t.Errorf("short content should pass through, got %q", got)
 	}
 }
 
-// An oversized exempt output is clipped at a line boundary, never mid-line.
+// An oversized exempt output is clipped too: the start stays and the hint says so.
 func TestLiveExemptCap(t *testing.T) {
-	line := strings.Repeat("a", 80) + "\n"
-	huge := strings.Repeat(line, liveExemptCap/len(line)+50)
-
+	huge := "START" + strings.Repeat("a", liveExemptCap+5000) + "END"
 	got := liveToolOutput("read_file", "{}", huge)
-	if got == huge {
-		t.Fatal("oversized read_file output should be capped, not passed whole")
-	}
-	if !strings.Contains(got, "chars omitted") || !strings.Contains(got, "capped") {
-		t.Errorf("capped output must report the omission, got tail %q", got[max(0, len(got)-160):])
-	}
-	if len(got) > liveExemptCap+512 { // body ≤ cap, plus the short hint footer
+	if len(got) > liveExemptCap+512 { // plus the short hint
 		t.Errorf("capped output too large: %d (cap %d)", len(got), liveExemptCap)
 	}
-	body := got[:strings.Index(got, "\n\n[...")]
-	if !strings.HasSuffix(body, "a") { // last kept char is real content, cut on a line boundary
-		t.Errorf("clip not line-aware: body ends %q", body[max(0, len(body)-5):])
+	if !strings.Contains(got, "chars omitted") || !strings.HasPrefix(got, "START") || strings.HasSuffix(got, "END") {
+		t.Errorf("want the start and the omission, got tail %q", got[max(0, len(got)-160):])
 	}
 }
 

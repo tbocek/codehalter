@@ -27,24 +27,11 @@ const failureSimilarityThreshold = 0.6
 const stuckOutputSimilarity = 0.9
 
 func issueBag(issues []string) map[string]bool {
-	bag := make(map[string]bool)
-	var cur strings.Builder
-	flush := func() {
-		if cur.Len() > 0 {
-			bag[cur.String()] = true
-			cur.Reset()
-		}
-	}
+	bag := map[string]bool{}
 	for _, iss := range issues {
-		for _, r := range strings.ToLower(iss) {
-			switch {
-			case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
-				cur.WriteRune(r)
-			default:
-				flush()
-			}
+		for _, w := range strings.FieldsFunc(strings.ToLower(iss), func(r rune) bool { return (r < 'a' || r > 'z') && (r < '0' || r > '9') }) {
+			bag[w] = true
 		}
-		flush()
 	}
 	return bag
 }
@@ -59,11 +46,7 @@ func jaccard(a, b map[string]bool) float64 {
 			inter++
 		}
 	}
-	union := len(a) + len(b) - inter
-	if union == 0 {
-		return 0
-	}
-	return float64(inter) / float64(union)
+	return float64(inter) / float64(len(a)+len(b)-inter)
 }
 
 // trimJSON extracts the first balanced JSON object: models wrap JSON in prose or
