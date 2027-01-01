@@ -56,7 +56,7 @@ const maxIdleRounds = 3
 // The sentence on limits: a run measured mixed and random data, guessed 18 s for plain text, and
 // lost its best result to a file that took 71 s of the 58 the request allowed.
 func (s *Session) completionCheckText(request string, worked time.Duration) string {
-	clock := fmt.Sprintf("You have worked on it for %d minutes.", int(worked.Minutes()))
+	clock := fmt.Sprintf("You have worked on it for %d minutes (not a limit).", int(worked.Minutes()))
 	quote := "<request>\n" + request + "\n</request>"
 	s.mu.Lock()
 	defer s.mu.Unlock()
